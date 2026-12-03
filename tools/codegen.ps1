@@ -20,48 +20,62 @@ function Get-CurrentInputs {
     return Get-CodegenInputStamp $Root $SdkDir (Get-CodegenInputItems $Root)
 }
 
-if ($Check -and $IfNeeded) { throw 'Use either -Check or -IfNeeded.' }
-if ($Check -and -not (Test-Path -LiteralPath $stampPath -PathType Leaf)) { throw 'No verified guest output. Run tools\codegen.ps1.' }
-$inputs = Get-CurrentInputs
-$identity = Get-GameIdentity $Root
-if ($Check -or $IfNeeded) {
+function Invoke-GuestCodegen {
+    if ($Check -and -not (Test-Path -LiteralPath $stampPath -PathType Leaf)) { throw 'No verified guest output. Run tools\codegen.ps1.' }
+    $inputs = Get-CurrentInputs
+    $identity = Get-GameIdentity $Root
+    if ($Check -or $IfNeeded) {
+        try {
+            Assert-CodegenOutputStamp $stampPath $inputs $output $identity (Read-RuntimeStamp $SdkDir).Values['inputs_sha256']
+            Write-Host "Codegen current (guest entry $($identity.EntryPoint))."
+            return
+        } catch {
+            if ($Check) { throw }
+            Write-Host $_.Exception.Message
+        }
+    }
+
+    $scratch = New-BuildScratch
     try {
-        Assert-CodegenOutputStamp $stampPath $inputs $output $identity
-        Write-Host "Verified guest image $($identity.ImageBase), entry $($identity.EntryPoint)."
-        return
-    } catch {
-        if ($Check) { throw }
-        Write-Host $_.Exception.Message
+        $items = Get-CodegenInputItems $Root
+        foreach ($key in $items.Keys) { [void](Copy-IfChanged $items[$key] (Confirm-LocalPath $scratch (Join-Path $scratch $key))) }
+        if ((Get-CodegenInputStamp $scratch $SdkDir (Get-CodegenInputItems $scratch)) -cne $inputs) {
+            throw 'Codegen inputs changed while being copied. Retry.'
+        }
+        $folder = Confirm-LocalPath $scratch (Join-Path $scratch $CodegenOutput)
+        $previous = Get-StampedCodegenOutputs $stampPath
+        Initialize-CodegenPartition $output $folder $previous
+        $log = Confirm-LocalPath $Root (Join-Path $Root 'generated/codegen.log')
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $log)) | Out-Null
+        Push-Location -LiteralPath $scratch
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $generator codegen --ignore-stamp $CodegenManifest 2>&1 |
+                ForEach-Object { "$_" } | Tee-Object -FilePath $log |
+                Where-Object { $_ -notmatch '^Codegen summary:' }
+            if ($LASTEXITCODE) { throw "ReXGlue codegen failed ($LASTEXITCODE). See $log" }
+        } finally {
+            $ErrorActionPreference = 'Stop'
+            Pop-Location
+        }
+        Assert-PlainScratchTree $scratch
+        $names = @(Get-CodegenOutputFiles $folder $identity)
+        if ($CodegenPartition -notin $names) { throw 'Missing generated partition sidecar.' }
+        if ((Get-CurrentInputs) -cne $inputs) { throw 'Codegen inputs changed while generating. Retry.' }
+        $stamp = Join-Path $scratch 'codegen-inputs.stamp'
+        [IO.File]::WriteAllText($stamp, (Get-CodegenStampText $inputs $folder $names))
+        $published = Publish-CodegenOutput $folder $output $names $previous $stamp $stampPath
+        Write-Host "Codegen publication: $($published.Written) written, $($published.Unchanged) unchanged, $($published.Deleted) deleted."
+    } finally {
+        Remove-BuildScratch $scratch
     }
 }
 
-$scratch = New-BuildScratch
+if ($Check -and $IfNeeded) { throw 'Use either -Check or -IfNeeded.' }
+$lock = [Threading.Mutex]::new($false, ('im2-codegen-' + (Get-TextSha256 $output.ToUpperInvariant())))
 try {
-    $items = Get-CodegenInputItems $Root
-    foreach ($key in $items.Keys) { Copy-IfChanged $items[$key] (Confirm-LocalPath $scratch (Join-Path $scratch $key)) }
-    if ((Get-CodegenInputStamp $scratch $SdkDir (Get-CodegenInputItems $scratch)) -cne $inputs) {
-        throw 'Codegen inputs changed while being copied. Retry.'
-    }
-    $folder = Join-Path $scratch $CodegenOutput
-    $log = Confirm-LocalPath $Root (Join-Path $Root 'generated/codegen.log')
-    [IO.Directory]::CreateDirectory((Split-Path -Parent $log)) | Out-Null
-    Push-Location -LiteralPath $scratch
-    try {
-        $ErrorActionPreference = 'Continue'
-        & $generator codegen --ignore-stamp $CodegenManifest 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log
-        if ($LASTEXITCODE) { throw "ReXGlue codegen failed ($LASTEXITCODE). See $log" }
-    } finally {
-        $ErrorActionPreference = 'Stop'
-        Pop-Location
-    }
-    Assert-PlainScratchTree $scratch
-    $names = @(Get-CodegenOutputFiles $folder $identity)
-    if ((Get-CurrentInputs) -cne $inputs) { throw 'Codegen inputs changed while generating. Retry.' }
-    $stamp = Join-Path $scratch 'codegen-inputs.stamp'
-    [IO.File]::WriteAllText($stamp, (Get-CodegenStampText $inputs $folder $names))
-    foreach ($name in $names) { Copy-IfChanged (Join-Path $folder $name) (Confirm-LocalPath $output (Join-Path $output $name)) }
-    Copy-IfChanged $stamp $stampPath
-    Write-Host "Published verified guest sources in $output. Entry $($identity.EntryPoint)."
+    try { [void]$lock.WaitOne() } catch [Threading.AbandonedMutexException] {}
+    try { Invoke-GuestCodegen } finally { $lock.ReleaseMutex() }
 } finally {
-    Remove-BuildScratch $scratch
+    $lock.Dispose()
 }

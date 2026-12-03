@@ -1,8 +1,4 @@
 function Get-BuildToolchain {
-    if (($env:PATHEXT -split ';') -notcontains '.EXE') {
-        $env:PATHEXT = ".EXE;$env:PATHEXT"
-        Write-Host 'Windows build environment: restored .EXE in PATHEXT.'
-    }
     if ($script:BuildToolchain) { return $script:BuildToolchain }
     $vsRoot = Get-VisualStudioRoot
     $llvm = Join-Path $vsRoot 'VC\Tools\Llvm\x64\bin'
@@ -34,15 +30,61 @@ function Restore-BuildEnvironment($Saved) {
 }
 
 function Import-BuildEnvironment($Toolchain) {
-    # Keep MSYS2's gcc, cmake and ninja out of the build.
-    $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and $_ -notmatch '\\msys64\\' -and $_ -notmatch '^C:\\msys64' }) -join ';'
-    # VsDevCmd calls vswhere.exe by bare name; cmd does not resolve it from the current folder.
-    $env:PATH = "$env:PATH;$(Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer')"
-    foreach ($line in (cmd.exe /c "`"$($Toolchain.VsDevCmd)`" -arch=x64 -host_arch=x64 -no_logo >nul && set")) {
-        if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
+    if (-not $Toolchain.ContainsKey('Environment')) {
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $start.Arguments = '/d /s /c ""' + $Toolchain.VsDevCmd + '" -arch=x64 -host_arch=x64 -no_logo >nul && set"'
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        # Keep cmd's environment expansions within its 8191-character limit.
+        $vars = $start.EnvironmentVariables
+        $vars.Clear()
+        foreach ($name in 'SystemRoot', 'SystemDrive', 'ComSpec', 'TEMP', 'TMP', 'ProgramFiles', 'ProgramFiles(x86)',
+            'ProgramW6432', 'CommonProgramFiles', 'CommonProgramFiles(x86)', 'ProgramData', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'PROCESSOR_ARCHITECTURE') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { $vars[$name] = $value }
+        }
+        $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+        $vars['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot;$installer"
+        $vars['PATHEXT'] = '.COM;.EXE;.BAT;.CMD'
+        $vars['VSCMD_SKIP_SENDTELEMETRY'] = '1'
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit()
+            $diagnostics = $stderr.Result.Trim()
+            if ($process.ExitCode -or $diagnostics) { throw "VsDevCmd.bat failed ($($process.ExitCode)): $diagnostics" }
+            $imported = @{}
+            foreach ($line in ($stdout.Result -split '\r?\n')) {
+                if ($line -match '^([^=]+)=(.*)$' -and ($Matches[1] -eq 'PATH' -or -not $vars.ContainsKey($Matches[1]) -or $vars[$Matches[1]] -cne $Matches[2])) {
+                    $imported[$Matches[1]] = $Matches[2]
+                }
+            }
+        } finally { $process.Dispose() }
+        if (-not $imported['VCToolsVersion'] -or $imported['VSCMD_ARG_TGT_ARCH'] -ne 'x64') {
+            throw 'VsDevCmd.bat did not set up the x64 environment'
+        }
+        $Toolchain.Environment = $imported
     }
-    if (-not $env:VCToolsVersion) { throw 'VsDevCmd.bat did not set up the x64 environment' }
-    $env:PATH = "$($Toolchain.LlvmBin);$(Split-Path $Toolchain.CMake);$(Split-Path $Toolchain.Ninja);$env:PATH"
+    $paths = @($Toolchain.LlvmBin, (Split-Path $Toolchain.CMake), (Split-Path $Toolchain.Ninja))
+    $paths += $Toolchain.Environment.PATH -split ';'
+    $paths += Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0'
+    $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($git) { $paths += Split-Path $git.Source }
+    foreach ($name in $Toolchain.Environment.Keys) {
+        if ($name -ne 'PATH') { [Environment]::SetEnvironmentVariable($name, $Toolchain.Environment[$name]) }
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $merged = (@($paths) + ($env:PATH -split ';') | Where-Object {
+        $_ -and $_ -notmatch '(?:^|[\\/])msys64(?:[\\/]|$)' -and $seen.Add($_.TrimEnd('\', '/'))
+    }) -join ';'
+    $env:PATH = if ($merged.Length -lt 8000) { $merged } else { $paths -join ';' }
+    if (($env:PATHEXT -split ';') -notcontains '.EXE') { $env:PATHEXT = ".EXE;$env:PATHEXT" }
+    $env:CC = $Toolchain.Clang
+    $env:CXX = $Toolchain.ClangXX
 }
 
 $script:BuildScratchPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -128,12 +170,62 @@ function Remove-BuildScratch([string]$Path) {
     [void]$script:BuildScratchPaths.Remove($full)
 }
 
+function Get-ChangedFileTime([string]$Target) {
+    $now = [DateTime]::UtcNow
+    if (Test-Path -LiteralPath $Target -PathType Leaf) {
+        $previous = [IO.File]::GetLastWriteTimeUtc($Target)
+        $next = $previous.AddTicks(-($previous.Ticks % [TimeSpan]::TicksPerSecond)).AddSeconds(1)
+        if ($next -gt $now) { return $next }
+    }
+    return $now
+}
+
+function Test-SameFileContent([string]$Source, [string]$Target) {
+    return (Test-Path -LiteralPath $Target -PathType Leaf) -and
+        (Get-Item -LiteralPath $Source).Length -eq (Get-Item -LiteralPath $Target).Length -and
+        (Get-FileSha256 $Source) -eq (Get-FileSha256 $Target)
+}
+
 function Copy-IfChanged([string]$Source, [string]$Target) {
-    if ((Test-Path -LiteralPath $Target -PathType Leaf) -and
-        (Get-FileSha256 $Source) -eq (Get-FileSha256 $Target)) { return }
+    Assert-PlainPath $Target
+    if (Test-SameFileContent $Source $Target) { return $false }
+    $time = Get-ChangedFileTime $Target
     [IO.Directory]::CreateDirectory((Split-Path -Parent $Target)) | Out-Null
     [IO.File]::Copy($Source, $Target, $true)
-    [IO.File]::SetLastWriteTimeUtc($Target, [DateTime]::UtcNow)
+    [IO.File]::SetLastWriteTimeUtc($Target, $time)
+    return $true
+}
+
+function Read-CMakeCache([string]$BuildDir) {
+    $entries = @{}
+    $path = Join-Path $BuildDir 'CMakeCache.txt'
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        foreach ($line in [IO.File]::ReadLines($path)) {
+            if ($line -match '^([^/#:=]+):[A-Z]+=(.*)$') { $entries[$Matches[1]] = $Matches[2] }
+        }
+    }
+    return $entries
+}
+
+function Test-CMakeCacheTool($Cache, [string]$BuildDir, [string]$Language, [string]$Tool) {
+    $key = "CMAKE_${Language}_COMPILER"
+    $cached = $Cache[$key]
+    if ($cached -and [IO.Path]::IsPathRooted($cached)) { return (Get-NormalizedPath $cached) -eq $Tool }
+    if (-not $Cache['CMAKE_CACHE_MAJOR_VERSION'] -or -not $cached) { return $false }
+    foreach ($folder in Get-ChildItem -LiteralPath (Join-Path $BuildDir 'CMakeFiles') -Directory -ErrorAction SilentlyContinue) {
+        $path = Join-Path $folder.FullName "CMake${Language}Compiler.cmake"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        foreach ($line in [IO.File]::ReadLines($path)) {
+            if ($line -match "^set\($key `"([^`"]+)`"\)" -and (Get-NormalizedPath $Matches[1]) -eq $Tool) { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-BuildGraphRunsCodegen([string]$BuildDir) {
+    $ninja = Join-Path $BuildDir 'build.ninja'
+    return (Test-Path -LiteralPath $ninja -PathType Leaf) -and
+        [bool](Select-String -LiteralPath $ninja -Pattern 'rexglue(\.exe)?["'']?\s+codegen\b' -Quiet)
 }
 
 $script:MaxAutoBuildJobs = 8

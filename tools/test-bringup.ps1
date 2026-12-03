@@ -124,7 +124,41 @@ set(GENERATED_SOURCES
         $names = @(Get-CodegenOutputFiles $metadata $identity)
         [IO.File]::WriteAllText($stamp, (Get-CodegenStampText 'test input' $metadata $names))
         Assert-CodegenOutputStamp $stamp 'test input' $metadata $identity
+        $legacy = "schema=1`nruntime=$('a' * 64)`nrexglue=$('b' * 64)"
+        $current = "schema=2`nrexglue=$('b' * 64)"
+        [IO.File]::WriteAllText($stamp, (Get-CodegenStampText $legacy $metadata $names))
+        Assert-CodegenOutputStamp $stamp $current $metadata $identity ('a' * 64)
+        Assert-Rejected { Assert-CodegenOutputStamp $stamp $current $metadata $identity ('e' * 64) } '*stale*'
+        Assert-Rejected { Assert-CodegenOutputStamp $stamp ($current.Replace('b', 'c')) $metadata $identity ('a' * 64) } '*stale*'
         Assert-Rejected { Assert-CodegenOutputStamp $stamp 'changed input' $metadata $identity } '*stale*'
+        $unrelated = Join-Path $metadata 'keep.txt'
+        $obsolete = 'iron_man_2_recomp.12.cpp'
+        [IO.File]::WriteAllText($unrelated, 'not a generated file')
+        [IO.File]::WriteAllText((Join-Path $metadata $obsolete), 'obsolete')
+        $previous = Get-StampedCodegenOutputs $stamp
+        $previous[$obsolete] = Get-FileSha256 (Join-Path $metadata $obsolete)
+        $next = (New-Item -ItemType Directory -Path (Join-Path $scratch 'next')).FullName
+        foreach ($name in $names) { [IO.File]::Copy((Join-Path $metadata $name), (Join-Path $next $name)) }
+        $part = 'iron_man_2_recomp.0.cpp'
+        $oldPart = Join-Path $metadata $part
+        $partTime = [IO.File]::GetLastWriteTimeUtc($oldPart)
+        [IO.File]::AppendAllText((Join-Path $next $part), ' changed')
+        $nextStamp = Join-Path $scratch 'next.stamp'
+        [IO.File]::WriteAllText($nextStamp, 'new stamp')
+        $heldStamp = [IO.File]::Open($stamp, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            Assert-Rejected { Publish-CodegenOutput $next $metadata $names $previous $nextStamp $stamp } '*codegen-inputs.stamp*'
+        } finally { $heldStamp.Dispose() }
+        if ((Get-FileSha256 $oldPart) -ne $previous[$part] -or [IO.File]::GetLastWriteTimeUtc($oldPart) -ne $partTime -or
+            -not (Test-Path -LiteralPath (Join-Path $metadata $obsolete))) { throw 'Publication did not roll back.' }
+        $pch = Join-Path $metadata 'iron_man_2_pch.h'
+        $mtime = [IO.File]::GetLastWriteTimeUtc($pch)
+        $published = Publish-CodegenOutput $next $metadata $names $previous
+        if ($published.Written -ne 1 -or $published.Deleted -ne 1 -or [IO.File]::GetLastWriteTimeUtc($pch) -ne $mtime -or
+            (Test-Path -LiteralPath (Join-Path $metadata $obsolete)) -or -not (Test-Path -LiteralPath $unrelated)) {
+            throw 'Publication changed an unchanged file or failed to remove a stamped obsolete output.'
+        }
+        [IO.File]::WriteAllText($stamp, (Get-CodegenStampText 'test input' $metadata $names))
         [IO.File]::AppendAllText((Join-Path $metadata 'iron_man_2_funcs.h'), ' changed')
         Assert-Rejected { Assert-CodegenOutputStamp $stamp 'test input' $metadata $identity } '*stale*'
         [IO.File]::WriteAllText($init, $table.Replace($identity.EntryPoint, '0x00000001'))
@@ -140,9 +174,72 @@ set(GENERATED_SOURCES
         [IO.File]::WriteAllText((Join-Path $sdk $RuntimeStampName), 'expected fingerprint')
         [IO.File]::WriteAllText((Join-Path $stage $RuntimeStampName), 'stale fingerprint')
         if (-not (@(Test-StagedRuntime $sdk $stage 'Release') -match 'rexruntime-patch.txt')) { throw 'Stale staged fingerprint was accepted.' }
-        [IO.File]::WriteAllText((Join-Path $stage $RuntimeStampName), 'expected fingerprint')
+        $plugin = Join-Path $stage 'rexgpu-xenos.dll'
+        $pluginTime = [IO.File]::GetLastWriteTimeUtc($plugin)
+        Sync-StagedRuntime $sdk $stage 'Release'
         if (@(Test-StagedRuntime $sdk $stage 'Release').Count) { throw 'Matching staged fingerprint was rejected.' }
+        if ([IO.File]::GetLastWriteTimeUtc($plugin) -ne $pluginTime) { throw 'Runtime staging touched an unchanged plugin.' }
+
+        $RuntimePatchDir = (New-Item -ItemType Directory -Path (Join-Path $scratch 'patches')).FullName
+        $gpu = Join-Path $RuntimePatchDir '0001-gpu.patch'
+        $loader = Join-Path $RuntimePatchDir '0002-loader.patch'
+        [IO.File]::WriteAllText($gpu, 'diff --git a/src/graphics/gpu.cpp b/src/graphics/gpu.cpp')
+        [IO.File]::WriteAllText($loader, 'diff --git a/src/system/xex_module.cpp b/src/system/xex_module.cpp')
+        $allPatches = Get-RuntimePatchSetSha256
+        $loaderPatches = Get-RuntimeCodegenPatchSha256
+        [IO.File]::AppendAllText($gpu, "`nGPU-only edit")
+        if ((Get-RuntimeCodegenPatchSha256) -ne $loaderPatches -or (Get-RuntimePatchSetSha256) -eq $allPatches) {
+            throw 'A GPU-only edit did not stay out of the codegen fingerprint.'
+        }
+        [IO.File]::AppendAllText($loader, "`nXEX loader edit")
+        if ((Get-RuntimeCodegenPatchSha256) -eq $loaderPatches) { throw 'An XEX loader edit was ignored.' }
     } finally { Remove-BuildScratch $scratch }
+}
+
+function Test-CodegenProcessFailure {
+    $scratch = New-BuildScratch
+    try {
+        $fixture = Join-Path $scratch 'fixture'
+        $temp = (New-Item -ItemType Directory -Path (Join-Path $scratch 'temp')).FullName
+        foreach ($name in 'tools/rexglue/win-amd64/bin', 'src', 'game/xex', $CodegenOutput) {
+            [IO.Directory]::CreateDirectory((Join-Path $fixture $name)) | Out-Null
+        }
+        foreach ($name in 'codegen.ps1', 'codegen-inputs.ps1', 'build-common.ps1', 'rexruntime-patch.ps1') {
+            [IO.File]::Copy((Join-Path $PSScriptRoot $name), (Join-Path $fixture "tools/$name"))
+        }
+        $sdk = Join-Path $fixture 'tools/rexglue/win-amd64'
+        $exe = Join-Path $sdk 'bin/rexglue.exe'
+        [IO.File]::Copy((Join-Path $env:SystemRoot 'System32/findstr.exe'), $exe)
+        [IO.File]::WriteAllText((Join-Path $sdk $RuntimeStampName), "$(Get-FileSha256 $exe)  bin/rexglue.exe`n")
+        [IO.File]::AppendAllText((Join-Path $fixture 'tools/rexruntime-patch.ps1'),
+            "`nfunction Test-PatchedRuntime { return @() }`nfunction Get-RuntimeCodegenPatchSha256 { return 'fixture' }`n")
+        $xex = Join-Path $fixture $CodegenXex
+        [IO.File]::WriteAllText($xex, 'synthetic executable input')
+        $digest = (Get-FileSha256 $xex) -replace '([a-f0-9]{2})', '0x$1, '
+        [IO.File]::WriteAllText((Join-Path $fixture 'src/game_manifest.h'),
+            "kXexSha256 = { $digest }; kImageBase = 0x82000000; kEntryPoint = 0x82000004;")
+        [IO.File]::WriteAllText((Join-Path $fixture $CodegenManifest), '# synthetic manifest')
+        $stamp = Join-Path $fixture $CodegenStamp
+        $outputFile = Join-Path $fixture "$CodegenOutput/iron_man_2_recomp.0.cpp"
+        [IO.File]::WriteAllText($stamp, 'previous stamp')
+        [IO.File]::WriteAllText($outputFile, 'previous guest source')
+        $mtime = [IO.File]::GetLastWriteTimeUtc($outputFile)
+        $oldTemp, $oldTmp = $env:TEMP, $env:TMP
+        try {
+            $env:TEMP = $env:TMP = $temp
+            Assert-Rejected { & (Join-Path $fixture 'tools/codegen.ps1') } '*ReXGlue codegen failed*'
+        } finally {
+            $env:TEMP = $oldTemp
+            $env:TMP = $oldTmp
+        }
+        if (([IO.File]::ReadAllText($stamp)) -cne 'previous stamp' -or
+            ([IO.File]::ReadAllText($outputFile)) -cne 'previous guest source' -or
+            [IO.File]::GetLastWriteTimeUtc($outputFile) -ne $mtime) { throw 'Failed codegen changed the previous output.' }
+        if (@(Get-ChildItem -LiteralPath $temp -Force).Count) { throw "Codegen left residual files under $temp" }
+    } finally {
+        if ($temp -and @(Get-ChildItem -LiteralPath $temp -Force).Count) { throw "Preserved scratch directory: $scratch" }
+        Remove-BuildScratch $scratch
+    }
 }
 
 function Test-DevFlow {
@@ -236,8 +333,17 @@ function Test-BuildEnvironment {
             if ($env:PATH -match 'msys64') { throw 'MSYS2 is still on PATH after the import.' }
             $lengths += $env:PATH.Length
             Restore-BuildEnvironment $saved
-            if ($env:PATH -cne $path -or $env:VCToolsVersion) { throw 'The environment was not restored.' }
+            if ($env:PATH -cne $path -or $env:VCToolsVersion -cne $saved['VCToolsVersion']) { throw 'The environment was not restored.' }
         }
+        $env:PATH += ';' + ('C:\im2-environment-' + ('x' * 240) + ';') * 35
+        $env:VCToolsVersion = 'stale'
+        $cold = $toolchain.Clone()
+        $cold.Remove('Environment')
+        Import-BuildEnvironment $cold
+        if ($env:PATH.Length -ge 8000 -or $env:VCToolsVersion -eq 'stale') { throw 'Unsafe inherited build environment.' }
+        $importedPath = $env:PATH
+        Import-BuildEnvironment $toolchain
+        if ($env:PATH -cne $importedPath) { throw 'Reimporting the build environment changed PATH.' }
     } finally { Restore-BuildEnvironment $saved }
     if ($lengths[0] -ne $lengths[1]) { throw "PATH grows between imports: $($lengths -join ' -> ')" }
     Write-Host "PATH is $($lengths[0]) characters after each import."

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -155,6 +155,26 @@ if ($Group -eq 'Environment') {
     . (Join-Path $PSScriptRoot 'build-common.ps1')
     . (Join-Path $PSScriptRoot 'test-bringup.ps1')
     Invoke-Check 'Visual Studio environment import and restore' { Test-BuildEnvironment }
+}
+
+if ($Group -eq 'Incremental') {
+    . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
+    . (Join-Path $PSScriptRoot 'build-common.ps1')
+    . (Join-Path $PSScriptRoot 'codegen-inputs.ps1')
+    . (Join-Path $PSScriptRoot 'test-bringup.ps1')
+    Invoke-Check 'Incremental publication, runtime staging and failure handling' { Test-BringUpFailures }
+    if (@($Results | Where-Object Status -eq 'FAIL').Count) { exit 1 }
+    Invoke-Check 'Codegen process failure' { Test-CodegenProcessFailure }
+    if (@($Results | Where-Object Status -eq 'FAIL').Count) { exit 1 }
+    Invoke-Check 'Memory-aware job selection' {
+        if ((Get-BuildJobLimit -AvailableMemoryMB 3500 -CpuCount 16).Jobs -ne 1 -or
+            (Get-BuildJobLimit -AvailableMemoryMB 9000 -CpuCount 16).Jobs -ne 4 -or
+            (Get-BuildJobLimit -AvailableMemoryMB 16384 -CpuCount 16).Jobs -ne 8 -or
+            (Get-BuildJobLimit -CpuCount 16 -EnvOverride '5').Jobs -ne 5 -or
+            (Get-BuildJobLimit -RequestedJobs 3 -EnvOverride '5').Jobs -ne 3) {
+            throw 'Unexpected job limit.'
+        }
+    }
 }
 
 if ($Group -eq 'Launcher') {

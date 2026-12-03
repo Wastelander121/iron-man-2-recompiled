@@ -26,7 +26,6 @@ $Root = (Resolve-Path -LiteralPath (Split-Path $PSScriptRoot -Parent)).ProviderP
 . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
 . (Join-Path $PSScriptRoot 'build-common.ps1')
 . (Join-Path $PSScriptRoot 'codegen-inputs.ps1')
-. (Join-Path $PSScriptRoot 'dev-media.ps1')
 
 $TrgRevision = 'b384a28c712c9320eea8f9d50639dec49981b6c1'
 $TrgUrl = 'https://github.com/TekRantGaming/trg-launcher.git'
@@ -64,9 +63,42 @@ function Get-Xex {
     if ((Get-FileSha256 $xex) -ne (Get-GameIdentity $Root).XexSha256) { throw "Unsupported XEX SHA-256: $xex" }
 }
 
+function Test-GameConfiguration($Toolchain) {
+    $cache = Read-CMakeCache $build
+    $graph = Join-Path $build 'build.ninja'
+    if (-not (Test-Path -LiteralPath $graph -PathType Leaf) -or (Test-BuildGraphRunsCodegen $build)) { return $false }
+    if ([IO.File]::GetLastWriteTimeUtc((Join-Path $Root 'CMakePresets.json')) -gt [IO.File]::GetLastWriteTimeUtc($graph)) {
+        return $false
+    }
+    $expected = @{
+        CMAKE_GENERATOR = 'Ninja'
+        CMAKE_BUILD_TYPE = $Config
+        CMAKE_HOME_DIRECTORY = $Root
+        IM2_BUILD_LAUNCHER = 'ON'
+        IM2_REQUIRE_GUEST = 'ON'
+        IM2_TRG_LAUNCHER_DIR = $trg
+        IM2_REXGLUE_SDK_DIR = $sdk
+        rexglue_DIR = Join-Path $sdk 'lib/cmake/rexglue'
+        BUILD_TESTING = 'OFF'
+    }
+    foreach ($key in $expected.Keys) {
+        if ("$($cache[$key])".Replace('/', '\') -ne "$($expected[$key])".Replace('/', '\')) { return $false }
+    }
+    return "$($cache['CMAKE_LINKER'])".Replace('/', '\') -eq $Toolchain.LldLink -and
+        (Test-CMakeCacheTool $cache $build 'C' $Toolchain.Clang) -and
+        (Test-CMakeCacheTool $cache $build 'CXX' $Toolchain.ClangXX)
+}
+
+function Assert-TrgRevision([string]$Path) {
+    $safe = $Path.Replace('\', '/')
+    $head = & git.exe -c "safe.directory=$safe" -C $Path --no-optional-locks rev-parse HEAD
+    if ($LASTEXITCODE -or $head -ne $TrgRevision) { throw "TRG Launcher at $Path must match $TrgRevision." }
+    $changes = & git.exe -c "safe.directory=$safe" -c core.excludesFile= -C $Path --no-optional-locks diff --no-ext-diff --no-textconv --name-only HEAD --
+    if ($LASTEXITCODE -or $changes) { throw "TRG Launcher at $Path could not be verified as unmodified." }
+}
+
 try {
     $trg = Find-TrgLauncher
-    Get-Xex
 } catch {
     Stop-Build 2 $_.Exception.Message
 }
@@ -83,8 +115,11 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $sdk 'lib/cmake/rexglue/rexglueConfig.cmake') -PathType Leaf)) {
         $shell = (Get-Process -Id $PID).Path
         Invoke-Native 'SDK setup' { & $shell @setup }
+    } else {
+        Write-Host "ReXGlue SDK $((Read-RuntimeBaseline).SDK_VERSION): current"
     }
     Update-PatchedRuntime $sdk $jobPlan.Jobs
+    Get-Xex
     & (Join-Path $PSScriptRoot 'codegen.ps1') -IfNeeded
 } catch {
     Stop-Build 1 $_.Exception.Message
@@ -97,18 +132,29 @@ try {
     Import-BuildEnvironment $toolchain
     Push-Location -LiteralPath $Root
     try {
-        Invoke-Native 'Game configure' {
-            cmake --preset $preset -DIM2_BUILD_LAUNCHER=ON -DIM2_REQUIRE_GUEST=ON "-DIM2_TRG_LAUNCHER_DIR=$trg" `
-                "-DIM2_REXGLUE_SDK_DIR=$sdk" -DBUILD_TESTING=OFF
+        if (Test-GameConfiguration $toolchain) {
+            Assert-TrgRevision $trg
+            Write-Host 'Game CMake configuration: current'
+        } else {
+            Invoke-Native 'Game configure' {
+                & $toolchain.CMake --preset $preset -DIM2_BUILD_LAUNCHER=ON -DIM2_REQUIRE_GUEST=ON "-DIM2_TRG_LAUNCHER_DIR=$trg" `
+                    "-DIM2_REXGLUE_SDK_DIR=$sdk" -DBUILD_TESTING=OFF
+            }
         }
         Write-Host "Building Iron Man 2 $Config ($($jobPlan.Jobs) compile job(s), $($jobPlan.Source))..."
         Invoke-Native 'Game build and runtime staging' {
-            cmake --build $build --target iron_man_2_ready --parallel $jobPlan.Jobs
+            & $toolchain.CMake --build $build --target iron_man_2_ready --parallel $jobPlan.Jobs
         }
     } finally {
         Pop-Location
     }
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Build output is missing $exe" }
+    $stagingIssues = @(Test-StagedRuntime $sdk $build $Config)
+    if ($stagingIssues.Count) {
+        Sync-StagedRuntime $sdk $build $Config
+        $stagingIssues = @(Test-StagedRuntime $sdk $build $Config)
+        if ($stagingIssues.Count) { throw ($stagingIssues -join "`n") }
+    }
 } catch {
     $failure = $_.Exception.Message
 } finally {

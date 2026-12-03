@@ -90,9 +90,10 @@ function Install-PatchedRuntime {
         ($gitDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "ReXGlue work directory is not a managed SDK clone: $src"
     }
-    $commit = "$(git -C $src rev-parse HEAD)".Trim()
+    $safe = $src.Replace('\', '/')
+    $commit = "$(git -c "safe.directory=$safe" -C $src rev-parse HEAD)".Trim()
     if ($commit -ne $Baseline.SDK_COMMIT) { throw "$src is at $commit; expected $($Baseline.SDK_TAG) $($Baseline.SDK_COMMIT)" }
-    $top = "$(git -C $src rev-parse --show-toplevel)".Trim()
+    $top = "$(git -c "safe.directory=$safe" -C $src rev-parse --show-toplevel)".Trim()
     if (-not $top -or [IO.Path]::GetFullPath($top) -ne $src) {
         throw "ReXGlue work directory is not the root of the managed SDK clone: $src"
     }
@@ -100,49 +101,79 @@ function Install-PatchedRuntime {
     if ((Get-Content -LiteralPath $marker -Raw) -ne $Baseline.SDK_COMMIT) {
         throw "Invalid ReXGlue work directory marker: $src"
     }
-    Invoke-Native 'restore SDK source' { git -C $src restore --source=HEAD --worktree -- . }
-    Invoke-Native 'remove stale SDK patch files' { git -C $src clean -fdq -- src include tests cmake }
+    $source = Update-SdkSource $src
+    if ($source.Current) {
+        Write-Host 'ReXGlue source: current'
+    } else {
+        Write-Host "ReXGlue source: $($source.Written) changed, $($source.Removed) removed"
+    }
 
     $mspack = Join-Path $src 'thirdparty\libmspack'
-    foreach ($line in (git -C $mspack ls-files -s)) {
+    foreach ($line in (git -c "safe.directory=$($mspack.Replace('\', '/'))" -C $mspack ls-files -s)) {
         if ($line -notmatch '^120000 \S+ \d\t(.+)$') { continue }
         $file = Join-Path $mspack $Matches[1]
         $item = Get-Item -LiteralPath $file
         if ($item.LinkType -or $item.Length -gt 260) { continue }
         $target = Join-Path (Split-Path $file) (Get-Content -LiteralPath $file -Raw).Trim()
-        if (Test-Path -LiteralPath $target -PathType Leaf) { Copy-Item -LiteralPath $target $file -Force }
+        if (Test-Path -LiteralPath $target -PathType Leaf) { [void](Copy-IfChanged $target $file) }
     }
 
-    $patches = Get-RuntimePatchFiles
-    foreach ($patch in $patches) {
-        & git -C $src apply --check $patch.FullName
-        if ($LASTEXITCODE) { throw "patches\rexglue-sdk\$($patch.Name) no longer applies to ReXGlue $($Baseline.SDK_TAG)" }
-        Invoke-Native "git apply $($patch.Name)" { git -C $src apply $patch.FullName }
-    }
-
-    Import-BuildEnvironment (Get-BuildToolchain)
     $flags = "$RuntimeBuildFlags -ffile-prefix-map=$srcCmake=."
     $presetName = 'win-amd64'
     $binDir = Join-Path $src "out\build\$presetName"
-    $configureArgs = @()
-    if (Test-ConfigureCacheStale $binDir $srcCmake) { $configureArgs += '--fresh' }
+    $pgo = (Get-RuntimePgo).Profile.Replace('\', '/')
+    $settings = [ordered]@{
+        CMAKE_C_FLAGS = $flags
+        CMAKE_CXX_FLAGS = $flags
+        CMAKE_EXE_LINKER_FLAGS = $RuntimeLinkerFlags
+        CMAKE_SHARED_LINKER_FLAGS = $RuntimeLinkerFlags
+        REXGPU_PGO_USE = $pgo
+        REXGLUE_ENABLE_TRACY = 'OFF'
+    }
+    $toolchain = Get-BuildToolchain
+    $savedEnv = Save-BuildEnvironment
     Push-Location $src
     try {
-        Invoke-Native 'ReXGlue configure' { cmake --preset $presetName @configureArgs "-DCMAKE_C_FLAGS=$flags" "-DCMAKE_CXX_FLAGS=$flags" "-DCMAKE_EXE_LINKER_FLAGS=$RuntimeLinkerFlags" "-DCMAKE_SHARED_LINKER_FLAGS=$RuntimeLinkerFlags" "-DREXGPU_PGO_USE=$((Get-RuntimePgo).Profile.Replace('\', '/'))" '-DREXGLUE_ENABLE_TRACY=OFF' }
-        if (Test-ConfigureCacheStale $binDir $srcCmake) { throw "ReXGlue configure: out\build\$presetName still has an incomplete CMake cache after reconfiguring" }
-        $parallel = @(if ($Jobs -gt 0) { '--parallel'; $Jobs } else { '--parallel' })
+        Import-BuildEnvironment $toolchain
+        $cache = Read-CMakeCache $binDir
+        $configure = -not (Test-Path -LiteralPath (Join-Path $binDir 'build.ninja') -PathType Leaf) -or
+            (Test-ConfigureCacheStale $binDir $srcCmake) -or
+            -not (Test-CMakeCacheTool $cache $binDir 'C' $toolchain.Clang) -or
+            -not (Test-CMakeCacheTool $cache $binDir 'CXX' $toolchain.ClangXX)
+        foreach ($key in $settings.Keys) {
+            if ($cache[$key] -cne $settings[$key]) { $configure = $true }
+        }
+        if ($configure) {
+            $args = @($settings.Keys | ForEach-Object { "-D$_=$($settings[$_])" })
+            if (Test-ConfigureCacheStale $binDir $srcCmake) {
+                $args += '-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG', '-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG',
+                    '-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g -DNDEBUG', '-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g -DNDEBUG'
+            }
+            Invoke-Native 'ReXGlue configure' {
+                & $toolchain.CMake --preset $presetName @args "-DCMAKE_C_COMPILER=$($toolchain.Clang)" "-DCMAKE_CXX_COMPILER=$($toolchain.ClangXX)"
+            }
+            if (Test-ConfigureCacheStale $binDir $srcCmake) { throw "ReXGlue configure: incomplete CMake cache in $binDir" }
+        } else {
+            Write-Host 'ReXGlue CMake configuration: current'
+        }
+        $jobPlan = Get-BuildJobLimit -RequestedJobs $Jobs -AvailableMemoryMB (Get-AvailableMemoryMB) -EnvOverride "$($env:IM2_BUILD_JOBS)"
         foreach ($config in $RuntimeBuildConfigs) {
             $targets = if ($config -eq 'Release') { $RuntimeBuildTargets + $RuntimeReleaseOnlyTargets } else { $RuntimeBuildTargets }
-            Invoke-Native "ReXGlue build ($config)" { cmake --build out/build/win-amd64 --config $config --target $targets @parallel }
+            Invoke-Native "ReXGlue build ($config)" { & $toolchain.CMake --build $binDir --config $config --target $targets --parallel $jobPlan.Jobs }
         }
-    } finally { Pop-Location }
+    } finally {
+        Pop-Location
+        Restore-BuildEnvironment $savedEnv
+    }
 
     $built = @{}
+    $hashes = @{}
     foreach ($leaf in $RuntimeFiles) {
         $config = if ($leaf -match 'rd\.') { 'RelWithDebInfo' } else { 'Release' }
         $path = Join-Path $src "out\win-amd64\$config\$(Split-Path $leaf -Leaf)"
         if (-not (Test-Path $path)) { throw "ReXGlue build output is missing $path" }
-        if ((Get-FileSha256 $path) -eq $Official[$leaf]) { throw "$leaf came out identical to the stock release; the patch was not built in" }
+        $hashes[$leaf] = Get-FileSha256 $path
+        if ($hashes[$leaf] -eq $Official[$leaf]) { throw "$leaf came out identical to the stock release; the patch was not built in" }
         $built[$leaf] = $path
     }
     foreach ($dll in 'bin/rexruntime.dll', 'bin/rexgpu-xenos.dll') {
@@ -152,13 +183,24 @@ function Install-PatchedRuntime {
         }
     }
 
-    Remove-Item -LiteralPath $StampPath -ErrorAction SilentlyContinue
-    foreach ($leaf in $RuntimeFiles) { Copy-Item -LiteralPath $built[$leaf] (Join-Path $Sdk $leaf) -Force }
-    $lines = Write-RuntimeStamp $Sdk $inputsSha256
+    if ((Get-RuntimeInputsSha256) -ne $inputsSha256) { throw 'Runtime inputs changed during the build. Retry.' }
+    $copied = 0
+    foreach ($leaf in $RuntimeFiles) {
+        if (Copy-IfChanged $built[$leaf] (Confirm-LocalPath $Sdk (Join-Path $Sdk $leaf))) { $copied++ }
+        if ((Get-FileSha256 (Join-Path $Sdk $leaf)) -ne $hashes[$leaf]) { throw "The installed $leaf differs from the build output." }
+    }
+    $lines = Write-RuntimeStamp $Sdk $inputsSha256 $hashes
     $problems = Test-PatchedRuntime $Sdk
     if ($problems.Count) { throw "The installed runtime and GPU plugin do not match the patches: $($problems -join '; ')" }
-    Write-Host 'Patched ReXGlue runtime and GPU plugin installed:'
+    Write-Host "Patched ReXGlue runtime and GPU plugin installed ($copied of $($RuntimeFiles.Count) files changed):"
     $lines | ForEach-Object { Write-Host "  $_" }
 }
 
-Install-PatchedRuntime
+$lock = [Threading.Mutex]::new($false, ('im2-runtime-' + (Get-TextSha256 $Sdk.ToUpperInvariant())))
+try {
+    try { [void]$lock.WaitOne() } catch [Threading.AbandonedMutexException] {}
+    try {
+        if (@(Test-PatchedRuntime $Sdk).Count) { Install-PatchedRuntime }
+        else { Write-Host 'ReXGlue patches: current' }
+    } finally { $lock.ReleaseMutex() }
+} finally { $lock.Dispose() }

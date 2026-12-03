@@ -27,12 +27,12 @@ try {
     Import-BuildEnvironment $toolchain
     $build = Join-Path $scratch 'build'
     $media = Join-Path $scratch 'xex'
-    $toolJobs = (Get-BuildJobLimit -RequestedJobs $Jobs -AvailableMemoryMB (Get-AvailableMemoryMB)).Jobs
+    $toolJobs = (Get-BuildJobLimit -RequestedJobs $Jobs -AvailableMemoryMB (Get-AvailableMemoryMB) -EnvOverride "$($env:IM2_BUILD_JOBS)").Jobs
     Invoke-Native 'Media tool configure' {
-        cmake -S $Root -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang `
-            -DCMAKE_CXX_COMPILER=clang++ -DBUILD_TESTING=OFF
+        & $toolchain.CMake -S $Root -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$($toolchain.Clang)" `
+            "-DCMAKE_CXX_COMPILER=$($toolchain.ClangXX)" -DBUILD_TESTING=OFF
     }
-    Invoke-Native 'Media tool build' { cmake --build $build --target iron_man_2_prepare_xex --parallel $toolJobs }
+    Invoke-Native 'Media tool build' { & $toolchain.CMake --build $build --target iron_man_2_prepare_xex --parallel $toolJobs }
     Invoke-Native 'Game media read' { & (Join-Path $build 'iron_man_2_prepare_xex.exe') $source $media }
     $xex = Join-Path $media 'default.xex'
     if ((Get-FileSha256 $xex) -ne $expected) { throw 'The XEX read from the media differs from the supported SHA-256.' }

@@ -10,6 +10,8 @@ $RuntimeBuildTargets = @('rexruntime', 'rexgpu-xenos')
 # The code generator runs beside the Release runtime, so it is built for Release only.
 $RuntimeReleaseOnlyTargets = @('rexglue')
 $RuntimeBuildConfigs = @('RelWithDebInfo', 'Release')
+$SdkSourceRoots = @('src', 'include', 'tests', 'cmake', 'resources', 'CMakeLists.txt')
+$SdkSourceStampName = '.im2-source-stamp'
 
 function Invoke-Native([string]$What, [scriptblock]$Command) {
     & $Command
@@ -90,6 +92,17 @@ function Get-RuntimePatchSetSha256 {
     return Get-TextSha256 ((Get-RuntimePatchFiles | ForEach-Object { "$($_.Name) $(Get-FileSha256 $_.FullName)" }) -join "`n")
 }
 
+function Get-RuntimeCodegenPatchSha256 {
+    # rexglue.exe also uses the runtime's XEX loader and kernel export resolver.
+    $inputs = '^diff --git a/(src/(codegen|rexglue|system|kernel|filesystem|core)/|include/rex/(codegen|system|kernel|filesystem|memory|platform|ppc)/|resources/templates/|cmake/|CMakeLists[.]txt)'
+    $lines = foreach ($patch in Get-RuntimePatchFiles) {
+        if (Select-String -LiteralPath $patch.FullName -Pattern $inputs -Quiet) {
+            "$($patch.Name) $(Get-FileSha256 $patch.FullName)"
+        }
+    }
+    return Get-TextSha256 ($lines -join "`n")
+}
+
 # The fingerprint of everything the patched files are built from: the ReXGlue baseline, the platform, the compiler,
 # the build settings and the ordered patch set.
 function Get-RuntimeInputsSha256 {
@@ -115,13 +128,17 @@ function Get-OfficialRuntimeHashes($Baseline) {
 }
 
 # Records the installed patched files with the fingerprint they were built from.
-function Write-RuntimeStamp([string]$SdkDir, [string]$InputsSha256) {
+function Write-RuntimeStamp([string]$SdkDir, [string]$InputsSha256, $Hashes) {
     $baseline = Read-RuntimeBaseline
     $lines = @("sdk_version=$($baseline.SDK_VERSION)", "sdk_commit=$($baseline.SDK_COMMIT)", "inputs_sha256=$InputsSha256",
                "compiler=$(Get-RuntimeCompiler)", "patch_sha256=$(Get-RuntimePatchSetSha256)",
                "patches=$((Get-RuntimePatchFiles | ForEach-Object { $_.Name }) -join ',')")
-    foreach ($leaf in $RuntimeFiles) { $lines += "$(Get-FileSha256 (Join-Path $SdkDir $leaf))  $leaf" }
-    [IO.File]::WriteAllText((Join-Path $SdkDir $RuntimeStampName), (($lines -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+    foreach ($leaf in $RuntimeFiles) { $lines += "$($Hashes[$leaf])  $leaf" }
+    $path = Confirm-LocalPath $SdkDir (Join-Path $SdkDir $RuntimeStampName)
+    $text = ($lines -join "`n") + "`n"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or [IO.File]::ReadAllText($path) -cne $text) {
+        [IO.File]::WriteAllText($path, $text)
+    }
     return $lines
 }
 
@@ -150,6 +167,83 @@ function Get-RuntimeInputsChange($StampValues) {
         $changes += $(if ($StampValues['patch_sha256'] -ne (Get-RuntimePatchSetSha256)) { 'a patch changed' } else { 'ReXGlue baseline or build settings changed' })
     }
     return $changes -join '; '
+}
+
+function Get-SdkSourceChanges([string]$Src) {
+    $safe = $Src.Replace('\', '/')
+    $names = @(& git -c "safe.directory=$safe" -C $Src --no-optional-locks diff --no-renames --name-only HEAD -- @SdkSourceRoots)
+    if ($LASTEXITCODE) { throw 'Could not inspect ReXGlue source changes.' }
+    return $names
+}
+
+function Update-SdkSource([string]$Src, $Patches = (Get-RuntimePatchFiles)) {
+    $safe = $Src.Replace('\', '/')
+    $sourceStamp = Confirm-LocalPath $Src (Join-Path $Src $SdkSourceStampName)
+    $identity = "$((Read-RuntimeBaseline).SDK_COMMIT) $(Get-RuntimePatchSetSha256)"
+    $trackedChanges = @(Get-SdkSourceChanges $Src)
+    $previous = @{}
+    $lines = @()
+    if (Test-Path -LiteralPath $sourceStamp -PathType Leaf) {
+        $lines = [IO.File]::ReadAllLines($sourceStamp)
+        foreach ($line in $lines | Select-Object -Skip 1) {
+            if ($line -cnotmatch '^([0-9a-f]{64}|missing)  (.+)$') { throw "Invalid ReXGlue source stamp: $sourceStamp" }
+            $hash, $name = $Matches[1], $Matches[2]
+            if (($name -split '/')[0] -cnotin $SdkSourceRoots -or $name -notmatch '^[A-Za-z0-9_.+/-]+$' -or
+                $name -match '(?:^|/)\.{1,2}(?:/|$)') { throw "Invalid ReXGlue source path: $name" }
+            $previous[$name] = $hash
+        }
+        if ($lines[0] -ceq $identity) {
+            $changed = @($trackedChanges | Where-Object { -not $previous.ContainsKey($_) })
+            foreach ($name in $previous.Keys) {
+                $path = Confirm-LocalPath $Src (Join-Path $Src $name)
+                if ((Get-SdkSourceFileHash $path) -cne $previous[$name]) { $changed += $name }
+            }
+            if (-not $changed.Count) { return @{ Current = $true; Written = 0; Removed = 0 } }
+        }
+    }
+    $scratch = New-BuildScratch
+    try {
+        $archive = Join-Path $scratch 'sdk.tar'
+        $tree = (New-Item -ItemType Directory -Path (Join-Path $scratch 'source')).FullName
+        Invoke-Native 'Archive the pinned SDK source' { git -c "safe.directory=$safe" -C $Src archive --format=tar -o $archive HEAD @SdkSourceRoots }
+        Invoke-Native 'Extract the pinned SDK source' { & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $tree }
+        $touched = @{}
+        foreach ($patch in $Patches) {
+            $paths = @(& git -C $tree -c core.autocrlf=false apply --numstat --apply --whitespace=nowarn $patch.FullName)
+            if ($LASTEXITCODE) { throw "Could not apply $($patch.Name) to the pinned SDK source." }
+            foreach ($row in $paths) {
+                $name = ($row -split '\t', 3)[-1]
+                if (($name -split '/')[0] -cnotin $SdkSourceRoots -or $name -notmatch '^[A-Za-z0-9_.+/-]+$' -or
+                    $name -match '(?:^|/)\.{1,2}(?:/|$)') { throw "Unsupported SDK patch path: $name" }
+                $touched[$name] = $true
+            }
+        }
+        if ("$((Read-RuntimeBaseline).SDK_COMMIT) $(Get-RuntimePatchSetSha256)" -cne $identity) {
+            throw 'ReXGlue patches changed while preparing the source. Retry.'
+        }
+        Assert-PlainScratchTree $scratch
+        $names = @($trackedChanges + @($touched.Keys) + @($previous.Keys) | Sort-Object -Unique)
+        $stamp = @($identity)
+        $written = $removed = 0
+        foreach ($name in $names) {
+            $source = Confirm-LocalPath $tree (Join-Path $tree $name)
+            $target = Confirm-LocalPath $Src (Join-Path $Src $name)
+            if (Test-Path -LiteralPath $source -PathType Leaf) {
+                if (Copy-IfChanged $source $target) { $written++ }
+            } elseif (Test-Path -LiteralPath $target -PathType Leaf) {
+                [IO.File]::Delete($target)
+                $removed++
+            }
+            if ($touched.ContainsKey($name)) { $stamp += "$(Get-SdkSourceFileHash $source)  $name" }
+        }
+        [IO.File]::WriteAllText($sourceStamp, (($stamp -join "`n") + "`n"))
+        return @{ Current = $false; Written = $written; Removed = $removed }
+    } finally { Remove-BuildScratch $scratch }
+}
+
+function Get-SdkSourceFileHash([string]$Path) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { return Get-FileSha256 $Path }
+    return 'missing'
 }
 
 # Returns the problems found; an empty list means $SdkDir holds the project's patched runtime and GPU plugin,
@@ -251,13 +345,11 @@ function Test-ConfigureCacheStale([string]$BinDir, [string]$SrcDir) {
 
 # Copies the SDK's DLLs over the ones in $BuildDir that differ.
 function Sync-StagedRuntime([string]$SdkDir, [string]$BuildDir, [string]$Config) {
-    foreach ($name in Get-RuntimeDllNames $Config) {
-        $expected = Join-Path $SdkDir "bin\$name"
-        $actual = Join-Path $BuildDir $name
-        if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) { continue }
-        if ((Test-Path -LiteralPath $actual -PathType Leaf) -and (Get-FileSha256 $expected) -eq (Get-FileSha256 $actual)) { continue }
-        try { Copy-Item -LiteralPath $expected -Destination $actual -Force }
+    foreach ($leaf in @((Get-RuntimeDllNames $Config) | ForEach-Object { "bin/$_" }) + @($RuntimeStampName)) {
+        $expected = Confirm-LocalPath $SdkDir (Join-Path $SdkDir $leaf)
+        $actual = Confirm-LocalPath $BuildDir (Join-Path $BuildDir (Split-Path $leaf -Leaf))
+        try { $copied = Copy-IfChanged $expected $actual }
         catch { throw "Could not replace $actual with $expected (is the game still running?): $($_.Exception.Message)" }
-        Write-Host "Restaged $name from tools\rexglue"
+        if ($copied) { Write-Host "Restaged $leaf from tools\rexglue" }
     }
 }
