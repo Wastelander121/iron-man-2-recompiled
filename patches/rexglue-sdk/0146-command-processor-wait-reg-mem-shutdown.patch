@@ -1,0 +1,27 @@
+A WAIT_REG_MEM with a short poll interval yields in a loop that never looked at worker_running_, so a guest wait
+the GPU will never satisfy kept the command processor thread, and the shutdown joining it, alive forever. Shutdown
+also wakes a wait sleeping on the guest progress event.
+
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -199,6 +199,9 @@
+   worker_running_ = false;
+   if (write_ptr_index_event_) {
+     write_ptr_index_event_->Set();
++  }
++  if (guest_progress_event_) {
++    guest_progress_event_->Set();
+   }
+   if (worker_thread_) {
+     worker_thread_->Wait(0, 0, 0, nullptr);
+@@ -1121,6 +1124,9 @@
+         }
+       } else {
+         rex::thread::MaybeYield();
++        if (!worker_running_) {
++          return false;
++        }
+       }
+     }
+   } while (!matched);

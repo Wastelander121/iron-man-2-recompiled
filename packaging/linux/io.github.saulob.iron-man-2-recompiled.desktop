@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Iron Man 2 Recompiled
+Comment=Launcher for your Xbox 360 Iron Man 2 disc
+Exec=iron_man_2
+Icon=applications-games
+Categories=Game;
+Terminal=false
+StartupWMClass=io.github.saulob.iron-man-2-recompiled

@@ -1,0 +1,97 @@
+TextureCache: explicit raw-byte copies for TextureKey, and unused lock-proof parameters.
+
+TextureKey has user-provided copy operations so that the padding bits travel with the key: operator== and the hasher read
+the raw bytes. memcpy and memset on it therefore stay, with the destination spelled as void* (clang -Wnontrivial-memcall).
+TextureBinding::Reset cleared the whole struct including that key; it now resets the key through MakeInvalid and sets the
+two pointers, which leaves the same values in every member (nothing reads the padding of a binding).
+
+The global_lock parameters only prove that the caller holds the global critical region; they are marked [[maybe_unused]].
+The watch callback parameters data and invalidated_by_gpu are fixed by the callback signature and get the same attribute.
+
+diff --git a/include/rex/graphics/pipeline/texture/cache.h b/include/rex/graphics/pipeline/texture/cache.h
+--- a/include/rex/graphics/pipeline/texture/cache.h
++++ b/include/rex/graphics/pipeline/texture/cache.h
+@@ -184,14 +184,18 @@
+     uint32_t is_valid : 1;  // 98
+ 
+     TextureKey() { MakeInvalid(); }
+-    TextureKey(const TextureKey& key) { std::memcpy(this, &key, sizeof(*this)); }
++    // The copies and MakeInvalid are byte-wise on purpose: the padding must match too, because
++    // operator== and the hasher read the raw bytes.
++    TextureKey(const TextureKey& key) {
++      std::memcpy(static_cast<void*>(this), &key, sizeof(*this));
++    }
+     TextureKey& operator=(const TextureKey& key) {
+-      std::memcpy(this, &key, sizeof(*this));
++      std::memcpy(static_cast<void*>(this), &key, sizeof(*this));
+       return *this;
+     }
+     void MakeInvalid() {
+       // Zero everything, including the padding, for a stable hash.
+-      std::memset(this, 0, sizeof(*this));
++      std::memset(static_cast<void*>(this), 0, sizeof(*this));
+     }
+ 
+     using Hasher = rex::XXHasher<TextureKey>;
+@@ -240,10 +244,12 @@
+     static constexpr uint32_t kOutdatedBitMips = UINT32_C(1) << 1;
+     uint32_t outdated_mask() const { return outdated_mask_.load(std::memory_order_acquire); }
+ 
+-    bool base_outdated(const std::unique_lock<std::recursive_mutex>& global_lock) const {
++    bool base_outdated(
++        [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock) const {
+       return base_outdated_;
+     }
+-    bool mips_outdated(const std::unique_lock<std::recursive_mutex>& global_lock) const {
++    bool mips_outdated(
++        [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock) const {
+       return mips_outdated_;
+     }
+     void MakeUpToDateAndWatch(const std::unique_lock<std::recursive_mutex>& global_lock);
+@@ -498,9 +504,11 @@
+     TextureBinding() { Reset(); }
+ 
+     void Reset() {
+-      std::memset(this, 0, sizeof(*this));
++      key.MakeInvalid();
+       host_swizzle = xenos::XE_GPU_TEXTURE_SWIZZLE_0000;
+       swizzled_signs = kSwizzledSignsUnsigned;
++      texture = nullptr;
++      texture_signed = nullptr;
+     }
+   };
+ 
+diff --git a/src/graphics/pipeline/texture/cache.cpp b/src/graphics/pipeline/texture/cache.cpp
+--- a/src/graphics/pipeline/texture/cache.cpp
++++ b/src/graphics/pipeline/texture/cache.cpp
+@@ -780,7 +780,7 @@
+ }
+ 
+ void TextureCache::Texture::MakeUpToDateAndWatch(
+-    const std::unique_lock<std::recursive_mutex>& global_lock) {
++    [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock) {
+   SharedMemory& shared_memory = texture_cache().shared_memory();
+   if (base_outdated_) {
+     assert_not_zero(GetGuestBaseSize());
+@@ -841,8 +841,8 @@
+ }
+ 
+ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock,
+-                                 void* context, void* data, uint64_t argument,
+-                                 bool invalidated_by_gpu) {
++                                 void* context, [[maybe_unused]] void* data, uint64_t argument,
++                                 [[maybe_unused]] bool invalidated_by_gpu) {
+   Texture& texture = *static_cast<Texture*>(context);
+   texture.WatchCallback(global_lock, argument != 0);
+   texture.texture_cache().texture_became_outdated_.store(true, std::memory_order_release);
+@@ -1167,8 +1167,8 @@
+ }
+ 
+ void TextureCache::ScaledResolveGlobalWatchCallback(
+-    const std::unique_lock<std::recursive_mutex>& global_lock, uint32_t address_first,
+-    uint32_t address_last, bool invalidated_by_gpu) {
++    [[maybe_unused]] const std::unique_lock<std::recursive_mutex>& global_lock,
++    uint32_t address_first, uint32_t address_last, bool invalidated_by_gpu) {
+   assert_true(IsDrawResolutionScaled());
+   if (invalidated_by_gpu) {
+     // Resolves themselves do exactly the opposite of what this should do.

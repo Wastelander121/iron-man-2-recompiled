@@ -1,0 +1,59 @@
+rexglue tool: build RuntimeConfig by assigning its fields instead of a partial designated initializer.
+
+The designated initializer skipped graphics (clang -Wmissing-designated-field-initializers). A default-constructed
+RuntimeConfig with the two fields assigned has the same values: the omitted members were value-initialized anyway.
+
+diff --git a/src/rexglue/commands/init_command.cpp b/src/rexglue/commands/init_command.cpp
+--- a/src/rexglue/commands/init_command.cpp
++++ b/src/rexglue/commands/init_command.cpp
+@@ -384,10 +384,10 @@
+   auto entryVfsPath = "game:\\" + entryRelStr;
+ 
+   auto runtime = std::make_unique<rex::Runtime>(gameRoot.string());
+-  auto rtStatus = runtime->Setup(rex::RuntimeConfig{
+-      .kernel_init = rex::kernel::InitializeKernel,
+-      .tool_mode = true,
+-  });
++  rex::RuntimeConfig runtime_config;
++  runtime_config.kernel_init = rex::kernel::InitializeKernel;
++  runtime_config.tool_mode = true;
++  auto rtStatus = runtime->Setup(std::move(runtime_config));
+   if (!XSUCCEEDED(rtStatus)) {
+     return Err<void>(ErrorCategory::IO, fmt::format("Runtime init failed: {:#x}", rtStatus));
+   }
+diff --git a/src/codegen/codegen.cpp b/src/codegen/codegen.cpp
+--- a/src/codegen/codegen.cpp
++++ b/src/codegen/codegen.cpp
+@@ -47,10 +47,10 @@
+   // Create Runtime
+   auto xexDir = xexPath.parent_path();
+   pipeline.runtime_ = std::make_unique<Runtime>(xexDir.string());
+-  auto status = pipeline.runtime_->Setup(rex::RuntimeConfig{
+-      .kernel_init = rex::kernel::InitializeKernel,
+-      .tool_mode = true,
+-  });
++  rex::RuntimeConfig runtime_config;
++  runtime_config.kernel_init = rex::kernel::InitializeKernel;
++  runtime_config.tool_mode = true;
++  auto status = pipeline.runtime_->Setup(std::move(runtime_config));
+   if (status != X_STATUS_SUCCESS) {
+     return Err<CodegenPipeline>(ErrorCategory::IO,
+                                 fmt::format("Failed to initialize Runtime: {:#x}", status));
+diff --git a/src/codegen/project_recompiler.cpp b/src/codegen/project_recompiler.cpp
+--- a/src/codegen/project_recompiler.cpp
++++ b/src/codegen/project_recompiler.cpp
+@@ -239,10 +239,10 @@
+   }
+ 
+   auto runtime = std::make_unique<Runtime>(gameRoot.string());
+-  auto rtStatus = runtime->Setup(rex::RuntimeConfig{
+-      .kernel_init = rex::kernel::InitializeKernel,
+-      .tool_mode = true,
+-  });
++  rex::RuntimeConfig runtime_config;
++  runtime_config.kernel_init = rex::kernel::InitializeKernel;
++  runtime_config.tool_mode = true;
++  auto rtStatus = runtime->Setup(std::move(runtime_config));
+   if (rtStatus != X_STATUS_SUCCESS) {
+     return Err<void>(ErrorCategory::IO,
+                      fmt::format("Failed to initialize Runtime: {:#x}", rtStatus));

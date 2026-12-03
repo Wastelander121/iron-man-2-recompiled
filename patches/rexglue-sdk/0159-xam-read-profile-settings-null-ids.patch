@@ -1,0 +1,15 @@
+XamUserReadProfileSettings(Ex) rejects a null setting id list like the other invalid parameters instead of
+reading the ids through it.
+
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -186,7 +186,7 @@
+   assert_zero(unk);  // probably flags
+ 
+   // must have at least 1 to 32 settings
+-  if (setting_count < 1 || setting_count > 32) {
++  if (setting_count < 1 || setting_count > 32 || !setting_ids) {
+     return X_ERROR_INVALID_PARAMETER;
+   }
+ 

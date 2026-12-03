@@ -1,0 +1,9 @@
+[project]
+name = "iron_man_2"
+sdk_version = "0.10.0"
+game_root = "game/xex"
+
+[entrypoint]
+file_path = "game/xex/default.xex"
+out_directory_path = "generated/default"
+includes = ["config/overrides.toml", "config/discovered-functions.toml"]

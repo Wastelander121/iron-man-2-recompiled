@@ -1,0 +1,22 @@
+D3D12 texture load: host_slice_size_base starts at 0 (clang -Wuninitialized false positive).
+
+Taken from crackdown-xbox360-recompiled patches/rexglue-sdk/0088, which also exists in marvel and golden-axe.
+
+LoadTextureDataFromResidentMemoryImpl writes host_slice_size_base in the loop over loop_level_first..loop_level_last
+through a conditional lvalue, `(is_base ? host_slice_size_base : host_slice_sizes_mips[level]) = ...`, which clang
+does not track. Level 0 is in the loop range exactly when level_first is 0, because loop_level_first is
+min(level_first, level_packed) or (level_first != 0), so every read (the dispatch loop over the same range and the
+final copy loop, which reads the base only for level 0) follows the write. Initializing it to 0 changes nothing.
+
+diff --git a/src/graphics/d3d12/texture_cache.cpp b/src/graphics/d3d12/texture_cache.cpp
+--- a/src/graphics/d3d12/texture_cache.cpp
++++ b/src/graphics/d3d12/texture_cache.cpp
+@@ -1705,7 +1705,7 @@
+   }
+   UINT64 copy_buffer_size = 0;
+   D3D12_PLACED_SUBRESOURCE_FOOTPRINT host_slice_layout_base;
+-  UINT64 host_slice_size_base;
++  UINT64 host_slice_size_base = 0;
+   // Indexing is the same as for guest stored mips:
+   // 1...min(level_last, level_packed) if level_packed is not 0, or only 0 if
+   // level_packed == 0.

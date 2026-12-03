@@ -1,0 +1,8 @@
+[functions]
+# Leaf functions without .pdata whose shared return tails and tail branches lie after the first blr.
+0x82499000 = { end = 0x82499090 }
+0x824B34E8 = { end = 0x824B356C }
+0x824B3600 = { end = 0x824B3684 }
+# Vtable-setting stub and this-adjusting thunk, each a tail-branch target of its neighbour.
+0x8276FBC0 = { end = 0x8276FBD0 }
+0x825690B0 = { end = 0x825690B8 }

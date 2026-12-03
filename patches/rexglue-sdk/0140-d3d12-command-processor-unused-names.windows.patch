@@ -1,0 +1,48 @@
+D3D12 command processor: remove an unneeded lambda capture and mark parameters the overrides do not use.
+
+kQueryFinished is a constexpr local that the lambda reads without odr-use, so it needs no capture. IssueSwap, LoadShader
+and IssueDraw override the base class signatures; the parameters this backend does not read are [[maybe_unused]].
+
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -216,7 +216,7 @@
+     return true;
+   }
+ 
+-  auto write_fallback_result = [sample_counts, kQueryFinished]() -> bool {
++  auto write_fallback_result = [sample_counts]() -> bool {
+     auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
+     if (fake_sample_count < 0) {
+       return true;
+@@ -1971,7 +1971,8 @@
+   gamma_ramp_pwl_up_to_date_ = false;
+ }
+ 
+-void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
++void D3D12CommandProcessor::IssueSwap([[maybe_unused]] uint32_t frontbuffer_ptr,
++                                      uint32_t frontbuffer_width,
+                                       uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
+ 
+@@ -2373,14 +2374,16 @@
+          (submission_open_ && REXCVAR_GET(d3d12_submit_on_primary_buffer_end));
+ }
+ 
+-Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
++Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type,
++                                          [[maybe_unused]] uint32_t guest_address,
+                                           const uint32_t* host_address, uint32_t dword_count) {
+   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+ }
+ 
+-bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
+-                                      IndexBufferInfo* index_buffer_info,
+-                                      bool major_mode_explicit) {
++bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType primitive_type,
++                                      [[maybe_unused]] uint32_t index_count,
++                                      [[maybe_unused]] IndexBufferInfo* index_buffer_info,
++                                      [[maybe_unused]] bool major_mode_explicit) {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES

@@ -1,0 +1,14 @@
+D3D12 pipeline cache: do not std::move the temporary returned by CreateDepthOnlyPixelShader (clang -Wpessimizing-move).
+
+diff --git a/src/graphics/d3d12/pipeline_cache.cpp b/src/graphics/d3d12/pipeline_cache.cpp
+--- a/src/graphics/d3d12/pipeline_cache.cpp
++++ b/src/graphics/d3d12/pipeline_cache.cpp
+@@ -102,7 +102,7 @@
+       render_target_cache_.draw_resolution_scale_y(), provider.GetGraphicsAnalysis() != nullptr);
+ 
+   if (edram_rov_used) {
+-    depth_only_pixel_shader_ = std::move(shader_translator_->CreateDepthOnlyPixelShader());
++    depth_only_pixel_shader_ = shader_translator_->CreateDepthOnlyPixelShader();
+   }
+ }
+ 

@@ -1,0 +1,18 @@
+BaseHeap::IsHostPageWriteWatched: mark the parameter of the default implementation [[maybe_unused]].
+
+Only PhysicalHeap tracks watches; the base implementation answers false for every page and is included by most units.
+
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -259,7 +259,9 @@
+   // is recorded in a flag that EnableAccessCallbacks checks before re-applying
+   // protection, so silently unprotecting here would disable the watch forever.
+   // Only PhysicalHeap tracks this; every other heap has no watch state.
+-  virtual bool IsHostPageWriteWatched(uint32_t host_page_number) const { return false; }
++  virtual bool IsHostPageWriteWatched([[maybe_unused]] uint32_t host_page_number) const {
++    return false;
++  }
+ 
+   void Initialize(memory::Memory* memory, uint8_t* membase, HeapType heap_type, uint32_t heap_base,
+                   uint32_t heap_size, uint32_t page_size, uint32_t host_address_offset = 0);

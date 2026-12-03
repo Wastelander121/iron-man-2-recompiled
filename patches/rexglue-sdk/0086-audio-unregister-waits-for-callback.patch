@@ -1,0 +1,269 @@
+UnregisterClient waits for a running callback and the worker rechecks the client after its pacing delay. The game
+frees the client when unregister returns, and the wrapped arg of a client gone mid-dispatch could read as 0 once its
+page was reused. Unregistering a client twice or out of range, submitting to a gone client and registering past the
+last free slot no longer index a missing driver. Shutdown wakes a paused worker, still tears the clients down after
+the worker stopped by itself, and destroys the drivers outside the global lock so SDL stream teardown cannot deadlock
+with a device callback; the SDL audio system shuts down before its own drivers go away.
+
+diff --git a/src/audio/audio_system.cpp b/src/audio/audio_system.cpp
+--- a/src/audio/audio_system.cpp
++++ b/src/audio/audio_system.cpp
+@@ -25,7 +25,10 @@
+ #include <rex/cvar.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <atomic>
+ #include <chrono>
++#include <thread>
+ 
+ #include <SDL3/SDL_timer.h>
+ 
+@@ -52,6 +55,36 @@
+ 
+ namespace {
+ constexpr std::chrono::milliseconds kWorkerShutdownTimeout{500};
++constexpr std::chrono::milliseconds kCallbackExitTimeout{500};
++constexpr int kNoClient = -1;
++
++// At file scope so the class layout the exe compiles against stays stock.
++std::atomic<int> g_running_client{kNoClient};
++std::atomic<std::thread::id> g_worker_thread{};
++
++// False when the wait timed out. The worker cannot wait for itself: a callback may unregister its own client.
++bool WaitForCallbackExit(int index) {
++  if (std::this_thread::get_id() == g_worker_thread.load()) {
++    return true;
++  }
++  const auto deadline = std::chrono::steady_clock::now() + kCallbackExitTimeout;
++  while (g_running_client.load() == index) {
++    if (std::chrono::steady_clock::now() >= deadline) {
++      return false;
++    }
++    rex::thread::Sleep(std::chrono::milliseconds(1));
++  }
++  return true;
++}
++
++void DrainSemaphore(rex::thread::Semaphore* semaphore) {
++  if (!semaphore) {
++    return;
++  }
++  while (rex::thread::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
++         rex::thread::WaitResult::kSuccess) {
++  }
++}
+ }  // namespace
+ 
+ AudioSystem::AudioSystem(runtime::FunctionDispatcher* function_dispatcher)
+@@ -105,6 +138,11 @@
+ }
+ 
+ void AudioSystem::WorkerThreadMain() {
++  g_worker_thread = std::this_thread::get_id();
++  struct WorkerThreadGuard {
++    ~WorkerThreadGuard() { g_worker_thread = std::thread::id{}; }
++  } worker_thread_guard;
++
+   // Initialize driver and ringbuffer.
+   Initialize();
+ 
+@@ -134,6 +172,9 @@
+ 
+     if (result.first == thread::WaitResult::kSuccess && result.second == kMaximumClientCount) {
+       // Shutdown event signaled.
++      if (!worker_running_) {
++        break;
++      }
+       if (paused_) {
+         pause_fence_.Signal();
+         thread::Wait(resume_event_.get(), false);
+@@ -164,14 +205,29 @@
+           // from now instead of catching up in a burst.
+           next_callback[index] = std::max(next_callback[index] + kCallbackInterval, now + kCallbackInterval / 2);
+         }
+-        if (diag_pump_count < 10) {
+-          REXAPU_DEBUG("AudioWorker: dispatching callback {:08X} with arg {:08X} for client {}",
+-                       client_callback, client_callback_arg, index);
++        {
++          // The client may have gone during the delay, and its arg with it.
++          auto dispatch_lock = global_critical_region_.Acquire();
++          if (!worker_running_ || !clients_[index].in_use ||
++              clients_[index].callback != client_callback ||
++              clients_[index].wrapped_callback_arg != client_callback_arg) {
++            continue;
++          }
++          g_running_client = static_cast<int>(index);
+         }
+-        SCOPE_profile_cpu_i("apu", "rex::audio::AudioSystem->client_callback");
+-        uint64_t args[] = {client_callback_arg};
+-        function_dispatcher_->Execute(worker_thread_->thread_state(), client_callback, args,
+-                                      rex::countof(args));
++        {
++          struct RunningClientGuard {
++            ~RunningClientGuard() { g_running_client = kNoClient; }
++          } running_guard;
++          if (diag_pump_count < 10) {
++            REXAPU_DEBUG("AudioWorker: dispatching callback {:08X} with arg {:08X} for client {}",
++                         client_callback, client_callback_arg, index);
++          }
++          SCOPE_profile_cpu_i("apu", "rex::audio::AudioSystem->client_callback");
++          uint64_t args[] = {client_callback_arg};
++          function_dispatcher_->Execute(worker_thread_->thread_state(), client_callback, args,
++                                        rex::countof(args));
++        }
+         if (diag_pump_count < 10) {
+           REXAPU_DEBUG("AudioWorker: callback returned for client {}", index);
+         }
+@@ -211,16 +267,19 @@
+ void AudioSystem::Initialize() {}
+ 
+ void AudioSystem::Shutdown() {
+-  if (!worker_running_) {
+-    return;
+-  }
+-
++  // No early return when the worker already stopped: the clients and their drivers still need tearing down.
+   // Shut down XMA decoder first - its worker can stall in FFmpeg
+   if (xma_decoder_) {
+     xma_decoder_->Shutdown();
+   }
+ 
+   worker_running_ = false;
++  if (paused_) {
++    paused_ = false;
++    if (resume_event_) {
++      resume_event_->Set();
++    }
++  }
+   shutdown_event_->Set();
+   if (worker_thread_) {
+     // The worker may be stuck inside a guest callback that is itself blocked on
+@@ -238,15 +297,29 @@
+     worker_thread_.reset();
+   }
+ 
+-  // Destroy all active client drivers (closes SDL audio devices, stopping
+-  // callback threads) before the semaphores they reference are destroyed.
++  // Detach the clients under the lock and destroy their drivers outside it, so SDL stream teardown cannot
++  // deadlock with a device callback or a concurrent SubmitFrame or UnregisterClient.
++  struct DetachedClient {
++    AudioDriver* driver = nullptr;
++    uint32_t wrapped_callback_arg = 0;
++  };
++  std::array<DetachedClient, kMaximumClientCount> detached{};
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    for (size_t i = 0; i < kMaximumClientCount; i++) {
++      if (clients_[i].in_use) {
++        detached[i] = {clients_[i].driver, clients_[i].wrapped_callback_arg};
++        clients_[i] = {nullptr, 0, 0, 0, false};
++        DrainSemaphore(client_semaphores_[i].get());
++      }
++    }
++  }
+   for (size_t i = 0; i < kMaximumClientCount; i++) {
+-    if (clients_[i].in_use) {
+-      DestroyDriver(clients_[i].driver);
+-      if (clients_[i].wrapped_callback_arg) {
+-        memory()->SystemHeapFree(clients_[i].wrapped_callback_arg);
+-      }
+-      clients_[i] = {nullptr, 0, 0, 0, false};
++    if (detached[i].driver) {
++      DestroyDriver(detached[i].driver);
++    }
++    if (detached[i].wrapped_callback_arg) {
++      memory()->SystemHeapFree(detached[i].wrapped_callback_arg);
+     }
+   }
+ }
+@@ -257,7 +330,9 @@
+   auto global_lock = global_critical_region_.Acquire();
+ 
+   auto index = FindFreeClient();
+-  assert_true(index >= 0);
++  if (index < 0) {
++    return X_STATUS_UNSUCCESSFUL;
++  }
+   REXAPU_DEBUG("AudioSystem::RegisterClient: using client index={} queued_frames={}", index,
+                queued_frames_);
+ 
+@@ -268,6 +343,7 @@
+   AudioDriver* driver;
+   auto result = CreateDriver(index, client_semaphore, &driver);
+   if (XFAILED(result)) {
++    DrainSemaphore(client_semaphore);
+     return result;
+   }
+   assert_not_null(driver);
+@@ -295,8 +371,9 @@
+   }
+ 
+   auto global_lock = global_critical_region_.Acquire();
+-  assert_true(index < kMaximumClientCount);
+-  assert_true(clients_[index].driver != NULL);
++  if (index >= kMaximumClientCount || !clients_[index].driver) {
++    return;
++  }
+   (clients_[index].driver)->SubmitFrame(samples_ptr);
+ }
+ 
+@@ -304,18 +381,32 @@
+   SCOPE_profile_cpu_f("apu");
+ 
+   auto global_lock = global_critical_region_.Acquire();
+-  assert_true(index < kMaximumClientCount);
+-  DestroyDriver(clients_[index].driver);
+-  memory()->SystemHeapFree(clients_[index].wrapped_callback_arg);
++  if (index >= kMaximumClientCount || !clients_[index].in_use) {
++    return;
++  }
++  // The game frees the client when this returns, and a running callback still submits through the driver.
++  clients_[index].callback = 0;
++  global_lock.unlock();
++  const bool exited = WaitForCallbackExit(static_cast<int>(index));
++  global_lock.lock();
++  if (!exited) {
++    REXAPU_WARN("Audio client {} callback did not return within {} ms", index, kCallbackExitTimeout.count());
++  }
++  // Shutdown or another unregister may have taken the client while the lock was released.
++  if (!clients_[index].in_use) {
++    return;
++  }
++  AudioDriver* driver = clients_[index].driver;
++  const uint32_t wrapped_arg = clients_[index].wrapped_callback_arg;
+   clients_[index] = {nullptr, 0, 0, 0, false};
+-
+-  // Drain the semaphore of its count.
+-  auto client_semaphore = client_semaphores_[index].get();
+-  rex::thread::WaitResult wait_result;
+-  do {
+-    wait_result = rex::thread::Wait(client_semaphore, false, std::chrono::milliseconds(0));
+-  } while (wait_result == rex::thread::WaitResult::kSuccess);
+-  assert_true(wait_result == rex::thread::WaitResult::kTimeout);
++  DrainSemaphore(client_semaphores_[index].get());
++  global_lock.unlock();
++  if (driver) {
++    DestroyDriver(driver);
++  }
++  if (wrapped_arg) {
++    memory()->SystemHeapFree(wrapped_arg);
++  }
+ }
+ 
+ bool AudioSystem::Save(stream::ByteStream* stream) {
+diff --git a/src/audio/sdl/sdl_audio_system.cpp b/src/audio/sdl/sdl_audio_system.cpp
+--- a/src/audio/sdl/sdl_audio_system.cpp
++++ b/src/audio/sdl/sdl_audio_system.cpp
+@@ -23,7 +23,10 @@
+ SDLAudioSystem::SDLAudioSystem(runtime::FunctionDispatcher* function_dispatcher)
+     : AudioSystem(function_dispatcher) {}
+ 
+-SDLAudioSystem::~SDLAudioSystem() {}
++SDLAudioSystem::~SDLAudioSystem() {
++  // DestroyDriver is virtual, so the clients must be torn down while this is still an SDLAudioSystem.
++  Shutdown();
++}
+ 
+ void SDLAudioSystem::Initialize() {
+   AudioSystem::Initialize();

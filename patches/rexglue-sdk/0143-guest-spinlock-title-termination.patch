@@ -1,0 +1,14 @@
+A guest thread spinning on a spinlock held by a thread the title stop already ended would spin forever and block
+the shutdown; it checks for title termination on every spin.
+
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -970,6 +970,7 @@
+   const uint32_t self = rex::byte_swap(pcr_addr);
+   assert_true(lock->prcb_of_owner.value != self);  // self-deadlock detection
+   while (!rex::thread::atomic_cas(0u, self, &lock->prcb_of_owner.value)) {
++    rex::system::XThread::CheckTitleTermination();
+     rex::thread::MaybeYield();
+   }
+   return old_irql;

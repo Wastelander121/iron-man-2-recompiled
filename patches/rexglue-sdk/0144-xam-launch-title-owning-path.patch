@@ -1,0 +1,15 @@
+XamLoaderLaunchTitle keeps its own copy of the launch path. Joining a relative name with the executable's folder
+assigned a temporary std::string to the string_view, which then pointed at freed memory when it was stored.
+
+diff --git a/src/kernel/xam/xam_info.cpp b/src/kernel/xam/xam_info.cpp
+--- a/src/kernel/xam/xam_info.cpp
++++ b/src/kernel/xam/xam_info.cpp
+@@ -268,7 +268,7 @@
+ 
+   // Translate the launch path to a full path.
+   if (raw_name_ptr) {
+-    auto path = raw_name_ptr.value();
++    std::string path(raw_name_ptr.value());
+     if (path.empty()) {
+       loader_data.launch_path = "game:\\default.xex";
+     } else {
