@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -182,6 +182,18 @@ if ($Group -eq 'Launcher') {
     . (Join-Path $PSScriptRoot 'build-common.ps1')
     . (Join-Path $PSScriptRoot 'test-bringup.ps1')
     Invoke-Check 'TRG Launcher patch series' { Test-LauncherSeries $TrgDir }
+}
+
+if ($Group -in 'All', 'OfflineSave') {
+    if ($BuildDir) {
+        $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
+        Invoke-Check 'Offline save, profile and achievement persistence' {
+            & ctest --test-dir $BuildDir -L '^(offline-save|profile|achievement)$' --output-on-failure --parallel 1 --no-tests=error
+            if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
+        }
+    } else {
+        $Results.Add([pscustomobject]@{ Check = 'Offline save, profile and achievement persistence'; Status = 'NOT RUN'; Seconds = 0 })
+    }
 }
 
 $Results | Format-Table -AutoSize

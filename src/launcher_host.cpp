@@ -38,7 +38,9 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "log_path.h"
 #include "platform.h"
 #include "port_version.h"
+#include "profile_fix.h"
 #include "session_log.h"
+#include "xmsg_diagnostics.h"
 #include "settings.h"
 #include "sha256.h"
 #include "system_info.h"
@@ -169,6 +171,11 @@ class LauncherHost final : public rex::ReXApp {
       PrepareLauncherWindow();
     }
     settings_.MarkWindowCreated();
+  }
+
+  void OnPostLoadXexImage() override {
+    iron_man_2::InstallProfileFix();
+    iron_man_2::InstallAchievementDiagnostics();
   }
 
   bool SetupPresentation() override {

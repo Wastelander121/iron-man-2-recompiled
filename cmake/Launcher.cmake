@@ -116,6 +116,8 @@ add_library(iron_man_2_launcher STATIC
     src/page_icons.cpp
     src/platform.cpp
     src/port_version.cpp
+    src/profile_fix.cpp
+    src/xmsg_diagnostics.cpp
     src/report_history.cpp
     src/session_log.cpp
     src/settings.cpp
