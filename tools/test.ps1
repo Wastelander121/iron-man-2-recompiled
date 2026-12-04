@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -233,6 +233,26 @@ if ($Group -in 'All', 'GpuStability') {
     }
     Invoke-Check 'GPU stability tests' {
         & ctest --test-dir $BuildDir -L 'gpu-stability' --output-on-failure --parallel 1 --no-tests=error
+        if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
+    }
+}
+if ($Group -in 'All', 'AudioXma') {
+    if (-not $BuildDir) {
+        $BuildDir = Join-Path $Root 'out/build/win-amd64-relwithdebinfo'
+    }
+    if (-not (Test-Path -LiteralPath $BuildDir)) {
+        New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
+    }
+    $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
+    $exe = Join-Path $BuildDir 'iron_man_2_audio_xma_tests.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        Invoke-Check 'Build audio xma tests' {
+            & cmake --build $BuildDir --target iron_man_2_audio_xma_tests
+            if ($LASTEXITCODE) { throw "Build exited with $LASTEXITCODE" }
+        }
+    }
+    Invoke-Check 'Audio XMA tests' {
+        & ctest --test-dir $BuildDir -L 'audio-xma' --output-on-failure --parallel 1 --no-tests=error
         if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
     }
 }
