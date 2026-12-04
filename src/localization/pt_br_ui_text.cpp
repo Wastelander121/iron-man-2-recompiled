@@ -550,7 +550,7 @@ Before anything is sent, the launcher takes addresses, user and computer names, 
 3. Preview what will be sent	3. Visualize o que será enviado
 4. Send	4. Envie
 What were you doing, what went wrong, and does it happen every time?	O que você estava fazendo, o que deu errado e isso acontece sempre?
-No game log is available yet, so a report cannot be sent. Start the game once and try again. With Detailed logging off on the About page, only sessions that crashed keep a log.	Ainda não há nenhum log do jogo, então não é possível enviar um relatório. Inicie o jogo uma vez e tente de novo. Com o Registro detalhado desligado na página Sobre, só as sessões que travaram mantêm um log.
+No game log is available yet, so a report cannot be sent. Start the game once and try again. Logs from crashes and startup failures are always kept.	Ainda não há nenhum log do jogo, então não é possível enviar um relatório. Inicie o jogo uma vez e tente de novo. Logs de travamentos e de falhas na inicialização são sempre mantidos.
 The newest logs of the game, most recent first. Only the one you choose is sent.	Os logs mais recentes do jogo, do mais novo para o mais antigo. Só o log escolhido é enviado.
 Send this log	Enviar este log
 Selected log	Log selecionado

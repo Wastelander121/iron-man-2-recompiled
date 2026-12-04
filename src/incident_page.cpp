@@ -273,8 +273,8 @@ void IncidentPage::DrawDescription(trg::Ui& ui, bool sending) {
 
 void IncidentPage::DrawLogs(trg::Ui& ui, bool sending) {
   if (logs_.empty()) {
-    ui.Paragraph("No game log is available yet, so a report cannot be sent. Start the game once and try again. With "
-                 "Detailed logging off on the About page, only sessions that crashed keep a log.");
+    ui.Paragraph("No game log is available yet, so a report cannot be sent. Start the game once and try again. "
+                 "Logs from crashes and startup failures are always kept.");
     if (problem_ == DraftProblem::kNoLog) {
       if (std::exchange(bring_problem_into_view_, false)) ImGui::SetScrollHereY();
       WarningText(ui, "There is no game log to send.");

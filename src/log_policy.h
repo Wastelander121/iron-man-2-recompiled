@@ -40,6 +40,7 @@ inline constexpr std::string_view kNormalLogPrefixes[] = {
     "Title terminated",
     "Launcher closed",
     "Restarted in a new window",
+    "Session ",
 };
 
 // Warnings and errors always stay, crash reports among them; everything else stays only when it is listed.

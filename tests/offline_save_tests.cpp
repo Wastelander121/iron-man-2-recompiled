@@ -10,6 +10,8 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xam/user_profile.h>
 
+#include "test_isolation.h"
+
 using namespace rex::system;
 using namespace rex::system::xam;
 using AchievementInfo = rex::system::AchievementInfo;
@@ -197,8 +199,8 @@ void TestAchievementUnlockAndPersistence() {
 
   // Persistence: save and reload unlock state.
   // SetUnlockSavePath clears state, so set path before unlocking.
-  const std::filesystem::path tmp_path =
-      std::filesystem::temp_directory_path() / "im2_offline_save_test_unlocks.bin";
+  iron_man_2::test_isolation::TestSandbox sandbox;
+  const std::filesystem::path tmp_path = sandbox.NewDir("im2_offline_save") / "unlocks.bin";
   manager.SetUnlockSavePath(tmp_path);
   auto r1p = manager.UnlockAchievement(1, AchievementNotification::kSuppress);
   Check(r1p == AchievementUnlockResult::kUnlocked, "achievement 1 unlock after set path");
@@ -214,8 +216,7 @@ void TestAchievementUnlockAndPersistence() {
   Check(!manager2.IsUnlocked(2), "achievement 2 remains locked after save/load");
   Check(manager2.GetUnlockTime(1) > 0, "achievement 1 unlock time persists");
 
-  // Clean up.
-  std::filesystem::remove(tmp_path);
+  Check(sandbox.CleanupAll(), "temporary unlock state removed");
 }
 
 }  // namespace

@@ -21,6 +21,41 @@ add_library(iron_man_2_installer STATIC
 target_include_directories(iron_man_2_installer PUBLIC src)
 target_link_libraries(iron_man_2_installer PRIVATE Threads::Threads)
 
+# Session, crash and diagnostics code shared by the launcher and its headless tests.
+add_library(iron_man_2_common_core STATIC
+    src/crash_report.cpp
+    src/crash_dump.cpp
+    src/diagnostics.cpp
+    src/hang_report.cpp
+    src/lifecycle.cpp
+    src/log_path.cpp
+    src/log_retention.cpp
+    src/log_scrubber.cpp
+    src/online/identity.cpp
+    src/online/random.cpp
+    src/system_info.cpp
+    src/updater/sha256.cpp
+    src/updater/update_paths.cpp)
+target_include_directories(iron_man_2_common_core PUBLIC src)
+target_link_libraries(iron_man_2_common_core PUBLIC rex::runtime PRIVATE Threads::Threads)
+target_compile_definitions(iron_man_2_common_core PRIVATE "IM2_BUILD_CONFIG=\"$<CONFIG>\"")
+if(WIN32)
+    target_link_libraries(iron_man_2_common_core PRIVATE bcrypt)
+endif()
+
+add_library(iron_man_2_common_logging STATIC
+    src/active_log.cpp
+    src/hang_watchdog.cpp
+    src/log_filter.cpp
+    src/report_history.cpp
+    src/session_lifecycle.cpp
+    src/session_log.cpp)
+target_link_libraries(iron_man_2_common_logging PUBLIC iron_man_2_common_core rex::runtime
+    PRIVATE spdlog::spdlog fmt::fmt Threads::Threads)
+if(WIN32)
+    target_link_libraries(iron_man_2_common_logging PRIVATE dbghelp)
+endif()
+
 add_executable(iron_man_2_prepare_xex EXCLUDE_FROM_ALL tools/prepare-xex.cpp)
 target_link_libraries(iron_man_2_prepare_xex PRIVATE iron_man_2_installer)
 if(MINGW)
@@ -67,20 +102,23 @@ if(BUILD_TESTING)
     set_tests_properties(iron_man_2_gate_tests PROPERTIES LABELS "launcher;gate" TIMEOUT 60)
 
     add_executable(iron_man_2_offline_save_tests tests/offline_save_tests.cpp)
-    target_include_directories(iron_man_2_offline_save_tests PRIVATE src "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
+    target_include_directories(iron_man_2_offline_save_tests PRIVATE src tests "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
+    target_compile_definitions(iron_man_2_offline_save_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
     target_link_libraries(iron_man_2_offline_save_tests PRIVATE rex::runtime Threads::Threads)
     add_test(NAME iron_man_2_offline_save_tests COMMAND iron_man_2_offline_save_tests)
     set_tests_properties(iron_man_2_offline_save_tests PROPERTIES LABELS "offline-save;profile;achievement" TIMEOUT 60)
 
     add_executable(iron_man_2_physical_heap_stress tests/physical_heap_stress.cpp)
     target_include_directories(iron_man_2_physical_heap_stress PRIVATE "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
-    target_compile_options(iron_man_2_physical_heap_stress PRIVATE /utf-8)
+    if(MSVC)
+        target_compile_options(iron_man_2_physical_heap_stress PRIVATE /utf-8)
+    endif()
     target_link_libraries(iron_man_2_physical_heap_stress PRIVATE rex::runtime Threads::Threads)
     add_test(NAME iron_man_2_physical_heap_stress COMMAND iron_man_2_physical_heap_stress)
     set_tests_properties(iron_man_2_physical_heap_stress PROPERTIES LABELS "physical-heap;runtime-memory" TIMEOUT 120)
 
     add_executable(iron_man_2_gpu_stability_tests tests/gpu_stability_tests.cpp)
-    target_include_directories(iron_man_2_gpu_stability_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
+    target_include_directories(iron_man_2_gpu_stability_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
     target_link_libraries(iron_man_2_gpu_stability_tests PRIVATE rex::runtime Threads::Threads)
     add_test(NAME iron_man_2_gpu_stability_tests COMMAND iron_man_2_gpu_stability_tests)
     set_tests_properties(iron_man_2_gpu_stability_tests PROPERTIES LABELS "gpu-stability" TIMEOUT 120)
@@ -91,4 +129,56 @@ if(BUILD_TESTING)
     target_link_libraries(iron_man_2_audio_xma_tests PRIVATE rex::runtime Threads::Threads)
     add_test(NAME iron_man_2_audio_xma_tests COMMAND iron_man_2_audio_xma_tests)
     set_tests_properties(iron_man_2_audio_xma_tests PROPERTIES LABELS "audio-xma" TIMEOUT 120)
+
+    # Every crash-diagnostics test runs headless and writes only inside its own temporary directory.
+    function(im2_add_diagnostics_test name)
+        add_executable(${name} ${ARGN})
+        target_include_directories(${name} PRIVATE tests)
+        target_compile_definitions(${name} PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
+        if(MSVC)
+            target_compile_options(${name} PRIVATE /utf-8)
+        endif()
+        target_link_libraries(${name} PRIVATE iron_man_2_common_logging iron_man_2_common_core Threads::Threads)
+        add_test(NAME ${name} COMMAND ${name})
+        set_tests_properties(${name} PROPERTIES LABELS "crash-diagnostics" TIMEOUT 120)
+        set_property(DIRECTORY APPEND PROPERTY IM2_DIAGNOSTICS_TESTS ${name})
+    endfunction()
+
+    im2_add_diagnostics_test(iron_man_2_crash_diagnostics_tests tests/crash_diagnostics_tests.cpp)
+    im2_add_diagnostics_test(iron_man_2_session_log_tests tests/session_log_tests.cpp)
+    im2_add_diagnostics_test(iron_man_2_session_lifecycle_tests tests/session_lifecycle_tests.cpp)
+    im2_add_diagnostics_test(iron_man_2_log_retention_tests tests/log_retention_tests.cpp)
+    im2_add_diagnostics_test(iron_man_2_test_isolation_tests tests/test_isolation_tests.cpp)
+    im2_add_diagnostics_test(iron_man_2_minidump_tests tests/minidump_tests.cpp)
+    if(WIN32)
+        im2_add_diagnostics_test(iron_man_2_minidump_real_tests tests/minidump_real_tests.cpp)
+        target_link_libraries(iron_man_2_minidump_real_tests PRIVATE dbghelp)
+
+        add_executable(iron_man_2_runtime_identity_tests tests/runtime_identity_tests.cpp)
+        target_include_directories(iron_man_2_runtime_identity_tests PRIVATE tests)
+        target_compile_definitions(iron_man_2_runtime_identity_tests PRIVATE
+            "IM2_SDK_BIN_DIR=\"$<TARGET_FILE_DIR:rex::runtime>\""
+            "IM2_RUNTIME_DLL=\"$<TARGET_FILE_NAME:rex::runtime>\"")
+        target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
+        add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
+        set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics" TIMEOUT 60)
+    endif()
+
+    # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
+    function(im2_add_test_group name)
+        add_custom_target(${name})
+        add_dependencies(${name} ${ARGN})
+        if(TARGET iron_man_2_runtime_identity_tests AND NOT name MATCHES "installer|icons")
+            add_dependencies(${name} iron_man_2_runtime_identity_tests)
+        endif()
+    endfunction()
+    get_property(_diagnostics_tests DIRECTORY PROPERTY IM2_DIAGNOSTICS_TESTS)
+    im2_add_test_group(iron_man_2_installer_group iron_man_2_installer_tests)
+    im2_add_test_group(iron_man_2_icons_group iron_man_2_icon_tests iron_man_2_gate_tests)
+    im2_add_test_group(iron_man_2_offline_save_group iron_man_2_offline_save_tests)
+    im2_add_test_group(iron_man_2_runtime_memory_group iron_man_2_physical_heap_stress)
+    im2_add_test_group(iron_man_2_gpu_stability_group iron_man_2_gpu_stability_tests)
+    im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)
+    im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
 endif()

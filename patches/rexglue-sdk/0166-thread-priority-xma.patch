@@ -1,0 +1,30 @@
+diff --git a/src/audio/xma_decoder.cpp b/src/audio/xma_decoder.cpp
+index a0a178d..fe3a34c 100644
+--- a/src/audio/xma_decoder.cpp
++++ b/src/audio/xma_decoder.cpp
+@@ -11,6 +11,10 @@
+ 
+ #include <rex/audio/xma/context.h>
+ #include <rex/audio/xma/decoder.h>
++#if defined(_WIN32)
++#include <windows.h>
++#endif
++#include <rex/audio/thread_priority.h>
+ #include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+@@ -138,6 +142,14 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
+ }
+ 
+ void XmaDecoder::WorkerThreadMain() {
++  if (!RaiseAudioThreadPriority()) {
++#if defined(_WIN32)
++    REXAPU_WARN("XMADecoder: cannot raise thread priority");
++#else
++    REXAPU_DEBUG("XMADecoder: native thread priority raise unavailable");
++#endif
++  }
++
+   while (worker_running_) {
+     // Okay, let's loop through XMA contexts to find ones we need to decode!
+     bool did_work = false;

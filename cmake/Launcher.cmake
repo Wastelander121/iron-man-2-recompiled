@@ -87,10 +87,6 @@ add_custom_command(OUTPUT "${_icon_code}"
 add_library(iron_man_2_launcher STATIC
     src/achievement_toast.cpp
     src/achievements_overlay.cpp
-    src/active_log.cpp
-    src/crash_dump.cpp
-    src/crash_report.cpp
-    src/diagnostics.cpp
     src/frame_counter.cpp
     src/graphics_adapters.cpp
     src/guest_functions.cpp
@@ -104,13 +100,8 @@ add_library(iron_man_2_launcher STATIC
     src/legacy_settings.cpp
     src/localization/pt_br_ui_text.cpp
     src/localization/ui_text.cpp
-    src/log_filter.cpp
-    src/log_path.cpp
-    src/log_scrubber.cpp
     src/modal_dialog.cpp
     src/my_reports.cpp
-    src/online/identity.cpp
-    src/online/random.cpp
     src/online/websocket.cpp
     src/online/websocket_frame.cpp
     src/page_icons.cpp
@@ -118,18 +109,13 @@ add_library(iron_man_2_launcher STATIC
     src/port_version.cpp
     src/profile_fix.cpp
     src/xmsg_diagnostics.cpp
-    src/report_history.cpp
-    src/session_log.cpp
     src/settings.cpp
-    src/system_info.cpp
     src/update_config.cpp
     src/updater/github_release.cpp
     src/updater/json.cpp
-    src/updater/sha256.cpp
     src/updater/third_party/miniz/miniz.c
     src/updater/update_controller.cpp
     src/updater/update_job.cpp
-    src/updater/update_paths.cpp
     src/updater/update_platform.cpp
     src/updater/update_ui.cpp
     src/updater/update_zip.cpp
@@ -138,7 +124,8 @@ add_library(iron_man_2_launcher STATIC
     src/window_host.cpp
     "${_icon_code}")
 target_include_directories(iron_man_2_launcher PUBLIC src)
-target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_installer rex::runtime trg::launcher)
+target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_common_logging iron_man_2_common_core
+    iron_man_2_installer rex::runtime trg::launcher)
 target_link_libraries(iron_man_2_launcher PRIVATE Threads::Threads)
 if(WIN32)
     set_source_files_properties(src/updater/third_party/miniz/miniz.c PROPERTIES
@@ -148,7 +135,6 @@ target_compile_definitions(iron_man_2_launcher PRIVATE
     "IM2_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
     "IM2_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
     "IM2_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
-    "IM2_BUILD_CONFIG=\"$<CONFIG>\""
     "IM2_TRG_VERSION=\"${_trg_version}\"")
 
 if(IM2_BUG_REPORT_URL)

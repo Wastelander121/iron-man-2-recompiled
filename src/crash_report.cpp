@@ -1,6 +1,7 @@
 #include "crash_report.h"
 
 #include "crash_dump.h"
+#include "lifecycle.h"
 
 #include <atomic>
 #include <csignal>
@@ -45,6 +46,7 @@ constexpr const char* kProduct = "Iron Man 2";
 constexpr const char* kBuildConfig = IM2_CRASH_BUILD_CONFIG;
 
 char g_game_version[32] = "unknown";
+char g_session_id[96] = {};
 char g_runtime_gpu[96] = {};
 char g_runtime_display[96] = {};
 char g_runtime_timing[128] = {};
@@ -69,6 +71,8 @@ void CopyText(char* out, size_t size, const char* text) {
 }
 
 void FillRuntimeState(CrashReport& report) {
+  CopyText(report.session_id, sizeof(report.session_id), g_session_id);
+  report.lifecycle_phase = StartupPhaseName(GlobalLifecycle().startup_phase());
   CopyText(report.runtime_gpu, sizeof(report.runtime_gpu), g_runtime_gpu);
   CopyText(report.runtime_display, sizeof(report.runtime_display), g_runtime_display);
   CopyText(report.runtime_timing, sizeof(report.runtime_timing), g_runtime_timing);
@@ -94,6 +98,8 @@ char g_minidump_line[544];
 char g_report_buffer[kReportBufferBytes];
 CrashReport g_report;
 volatile LONG g_filter_installed = 0;
+volatile LONG g_writer_thread = 0;
+constexpr DWORD kPeerCrashWaitMs = kCrashDumpDefaultTimeoutMs + 5000;
 uint64_t g_process_start_tick = 0;
 #endif
 
@@ -369,7 +375,8 @@ void WriteReportAndDump(EXCEPTION_POINTERS* info) {
   if (g_utf8_log_path[0] == '\0') {
     return;
   }
-  WriteCrashMinidump(g_utf8_log_path, nullptr, info, g_report.thread_id, g_minidump_status, sizeof(g_minidump_status));
+  WriteCrashMinidump(g_utf8_log_path, g_session_id, info, g_report.thread_id, g_minidump_status,
+                     sizeof(g_minidump_status));
   const int length = std::snprintf(g_minidump_line, sizeof(g_minidump_line), "Minidump: %s\n", g_minidump_status);
   if (length > 0 && static_cast<size_t>(length) < sizeof(g_minidump_line)) {
     AppendRawToLog(g_minidump_line, static_cast<size_t>(length));
@@ -403,12 +410,28 @@ void FillAbortReport(CrashReport& report) {
   FillRuntimeState(report);
 }
 
-// REX_FATAL ends the process with std::abort, which raises SIGABRT and never reaches the unhandled
-// exception filter. Only the first fatal thread writes; the others wait (bounded) so their own abort
-// does not end the process before the report is on disk.
-void HandleAbortSignal(int) {
+bool ClaimCrashWrite() {
   if (!crash_detail::EnterCrashWrite()) {
-    Sleep(10000);
+    return false;
+  }
+  InterlockedExchange(&g_writer_thread, static_cast<LONG>(GetCurrentThreadId()));
+  return true;
+}
+
+// Another fatal thread must not end the process while the first one is still writing. A fault inside
+// the writer itself returns at once.
+void WaitForCrashWriter() {
+  if (static_cast<DWORD>(g_writer_thread) != GetCurrentThreadId()) {
+    Sleep(kPeerCrashWaitMs);
+  }
+}
+
+// REX_FATAL ends the process with std::abort, which raises SIGABRT and never reaches the unhandled
+// exception filter.
+void HandleAbortSignal(int) {
+  GlobalLifecycle().RecordExit(ExitClassification::kTerminalRuntimeFailure);
+  if (!ClaimCrashWrite()) {
+    WaitForCrashWriter();
     return;
   }
   if (g_log_path[0] != L'\0') {
@@ -419,7 +442,9 @@ void HandleAbortSignal(int) {
 }
 
 LONG WINAPI HandleUnhandledException(EXCEPTION_POINTERS* info) {
-  if (!crash_detail::EnterCrashWrite()) {
+  GlobalLifecycle().RecordExit(ExitClassification::kUnhandledNativeException);
+  if (!ClaimCrashWrite()) {
+    WaitForCrashWriter();
     return EXCEPTION_CONTINUE_SEARCH;
   }
   if (g_log_path[0] != L'\0' && info && info->ExceptionRecord) {
@@ -584,6 +609,8 @@ void WriteReport(int signal, const siginfo_t* info, const void* context) {
 // SA_RESETHAND restores the default action, so the signal raised here ends the process as it would have, core dump
 // included, once this handler returns.
 void HandleFatalSignal(int signal, siginfo_t* info, void* context) {
+  GlobalLifecycle().RecordExit(signal == SIGABRT ? ExitClassification::kTerminalRuntimeFailure
+                                                 : ExitClassification::kUnhandledNativeException);
   if (crash_detail::EnterCrashWrite() && g_log_path[0] != '\0') {
     WriteReport(signal, info, context);
   }
@@ -693,6 +720,18 @@ size_t FormatCrashReport(const CrashReport& report, char* buffer, size_t size) {
       writer.Char(' ');
       writer.Text(report.architecture);
     }
+    writer.Char('\n');
+  }
+  if (report.session_id[0] != '\0') {
+    Prefix(writer, report);
+    writer.Text("Session ID: ");
+    writer.Text(report.session_id);
+    writer.Char('\n');
+  }
+  if (report.lifecycle_phase != nullptr) {
+    Prefix(writer, report);
+    writer.Text("Lifecycle phase: ");
+    writer.Text(report.lifecycle_phase);
     writer.Char('\n');
   }
   Prefix(writer, report);
@@ -834,41 +873,40 @@ size_t FormatCrashReport(const CrashReport& report, char* buffer, size_t size) {
   }
 
   if (report.ppc.valid) {
-    static constexpr const char* kGprNames[kCrashReportMaxGprs] = {
-        "r0",  "r1",  "r2",  "r3",  "r4",  "r5",  "r6",  "r7",  "r8",  "r9",  "r10",
-        "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21",
-        "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31"};
-    Prefix(writer, report);
-    writer.Text("PPC GPR:\n");
     for (size_t i = 0; i < kCrashReportMaxGprs; ++i) {
-      if (i % 4 == 0) {
-        Prefix(writer, report);
-        writer.Text("  ");
-      }
-      writer.Text(kGprNames[i]);
-      writer.Char('=');
+      Prefix(writer, report);
+      writer.Text("PPC GPR[");
+      writer.Dec(i);
+      writer.Text("]: ");
       writer.Hex(report.ppc.gpr[i], 8);
-      writer.Char(' ');
-      if (i % 4 == 3) {
-        writer.Char('\n');
-      }
+      writer.Char('\n');
     }
     Prefix(writer, report);
-    writer.Text("PPC CTRL: lr=");
+    writer.Text("LR: ");
     writer.Hex(report.ppc.lr, 8);
-    writer.Text(" ctr=");
+    writer.Char('\n');
+    Prefix(writer, report);
+    writer.Text("CTR: ");
     writer.Hex(report.ppc.ctr, 8);
-    writer.Text(" cr=");
+    writer.Char('\n');
+    Prefix(writer, report);
+    writer.Text("CR: ");
     writer.Hex(report.ppc.cr, 8);
-    writer.Text(" xer=");
+    writer.Char('\n');
+    Prefix(writer, report);
+    writer.Text("XER: ");
     writer.Hex(report.ppc.xer, 8);
-    writer.Text(" fpscr=");
+    writer.Char('\n');
+    Prefix(writer, report);
+    writer.Text("FPSCR: ");
     writer.Hex(report.ppc.fpscr, 8);
     writer.Char('\n');
     Prefix(writer, report);
-    writer.Text("PPC FP: f31=");
+    writer.Text("F31: ");
     writer.Hex(report.ppc.f31, 16);
-    writer.Text(" last_indirect_target=");
+    writer.Char('\n');
+    Prefix(writer, report);
+    writer.Text("Last indirect target: ");
     writer.Hex(report.ppc.last_indirect_target, 8);
     writer.Char('\n');
     if (report.ppc.last_indirect_target != 0 && !report.ppc.last_indirect_registered) {
@@ -877,6 +915,18 @@ size_t FormatCrashReport(const CrashReport& report, char* buffer, size_t size) {
       writer.Text(report.ppc.target_previous.known ? report.ppc.target_previous.name : "none");
       writer.Text(" .. ");
       writer.Text(report.ppc.target_next.known ? report.ppc.target_next.name : "none");
+      writer.Char('\n');
+    }
+    if (report.ppc.target_previous.known) {
+      Prefix(writer, report);
+      writer.Text("Guest function (prev): ");
+      writer.Text(report.ppc.target_previous.name);
+      writer.Char('\n');
+    }
+    if (report.ppc.target_next.known) {
+      Prefix(writer, report);
+      writer.Text("Guest function (next): ");
+      writer.Text(report.ppc.target_next.name);
       writer.Char('\n');
     }
   }
@@ -950,6 +1000,10 @@ void InstallCrashReporting(const char* utf8_log_file) {
 
 void SetCrashGameVersion(const char* version) {
   CopyText(g_game_version, sizeof(g_game_version), version);
+}
+
+void SetCrashSessionId(const char* session_id) {
+  CopyText(g_session_id, sizeof(g_session_id), session_id);
 }
 
 void SetCrashRuntimeState(const char* gpu, const char* display, const char* timing, const char* renderer) {

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -26,35 +26,44 @@ function Invoke-Check([string]$Name, [scriptblock]$Body) {
     $Results.Add([pscustomobject]@{ Check = $Name; Status = $status; Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 2) })
 }
 
-if ($Group -in 'All', 'Installer', 'XDVDFS') {
-    if ($BuildDir) {
-        $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
-        $label = if ($Group -eq 'XDVDFS') { '^xdvdfs$' } else { '^installer$' }
-        Invoke-Check 'Installer and XDVDFS' {
-            & ctest --test-dir $BuildDir -L $label --output-on-failure --parallel 1 --no-tests=error
-            if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
-        }
-        Write-Host "CTest history is in $BuildDir/Testing/Temporary/LastTest.log"
-    } else {
-        $Results.Add([pscustomobject]@{ Check = 'Installer and XDVDFS'; Status = 'NOT RUN'; Seconds = 0 })
+$InstallerLabel = if ($Group -eq 'XDVDFS') { '^xdvdfs$' } else { '^installer$' }
+$CompiledGroups = @(
+    @{ Groups = 'Installer', 'XDVDFS'; Check = 'Installer and XDVDFS'; Target = 'iron_man_2_installer_group'; Label = $InstallerLabel; Runtime = $false }
+    @{ Groups = @('Icons'); Check = 'Launcher icons and Play gate'; Target = 'iron_man_2_icons_group'; Label = '^(icons|gate)$'; Runtime = $false }
+    @{ Groups = @('OfflineSave'); Check = 'Offline save, profile and achievement persistence'; Target = 'iron_man_2_offline_save_group'; Label = '^(offline-save|profile|achievement)$'; Runtime = $true }
+    @{ Groups = @('RuntimeMemory'); Check = 'Runtime memory and physical heap stress'; Target = 'iron_man_2_runtime_memory_group'; Label = '^runtime-memory$'; Runtime = $true }
+    @{ Groups = @('GpuStability'); Check = 'GPU stability tests'; Target = 'iron_man_2_gpu_stability_group'; Label = '^gpu-stability$'; Runtime = $true }
+    @{ Groups = @('AudioXma'); Check = 'Audio XMA tests'; Target = 'iron_man_2_audio_xma_group'; Label = '^audio-xma$'; Runtime = $true }
+    @{ Groups = @('CrashDiagnostics'); Check = 'Crash diagnostics tests'; Target = 'iron_man_2_crash_diagnostics_group'; Label = '^crash-diagnostics$'; Runtime = $true }
+)
+$Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
+$ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
+$CTest = $null
+
+if ($Selected.Count -or $ReadMedia) {
+    . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
+    . (Join-Path $PSScriptRoot 'build-common.ps1')
+    . (Join-Path $PSScriptRoot 'test-build.ps1')
+    Invoke-Check 'Test configuration, runtime staging and incremental build' {
+        $script:BuildDir = Resolve-TestBuildDir $Root $BuildDir
+        $targets = @($Selected | ForEach-Object { $_.Target })
+        if ($ReadMedia) { $targets += 'iron_man_2_installer_tests' }
+        $script:CTest = Invoke-TestBuild $Root $script:BuildDir ($targets | Select-Object -Unique) (@($Selected | Where-Object { $_.Runtime }).Count -gt 0)
     }
 }
 
-if ($Group -in 'All', 'Icons') {
-    if ($BuildDir) {
-        $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
-        Invoke-Check 'Launcher icons and Play gate' {
-            & ctest --test-dir $BuildDir -L '^(icons|gate)$' --output-on-failure --parallel 1 --no-tests=error
-            if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
-        }
-    } else {
-        $Results.Add([pscustomobject]@{ Check = 'Launcher icons and Play gate'; Status = 'NOT RUN'; Seconds = 0 })
+foreach ($entry in $Selected) {
+    Invoke-Check $entry.Check {
+        if (-not $CTest) { throw 'Not run: the test build did not succeed.' }
+        & $CTest --test-dir $BuildDir -L $entry.Label --output-on-failure --parallel 1 --no-tests=error
+        if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
     }
 }
 
-if ($Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')) {
+if ($ReadMedia) {
     Invoke-Check 'Original disc metadata and executable fingerprint' {
-        if (-not $BuildDir -or -not $Iso) { throw 'Pass -BuildDir and -Iso for the read-only source check.' }
+        if (-not $CTest) { throw 'Not run: the test build did not succeed.' }
+        if (-not $Iso) { throw 'Pass -Iso for the read-only source check.' }
         $name = if ($env:OS -eq 'Windows_NT') { 'iron_man_2_installer_tests.exe' } else { 'iron_man_2_installer_tests' }
         & (Join-Path $BuildDir $name) --validate-source (Resolve-Path -LiteralPath $Iso).Path
         if ($LASTEXITCODE) { throw "ISO validation exited with $LASTEXITCODE" }
@@ -184,78 +193,6 @@ if ($Group -eq 'Launcher') {
     Invoke-Check 'TRG Launcher patch series' { Test-LauncherSeries $TrgDir }
 }
 
-if ($Group -in 'All', 'OfflineSave') {
-    if ($BuildDir) {
-        $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
-        Invoke-Check 'Offline save, profile and achievement persistence' {
-            & ctest --test-dir $BuildDir -L '^(offline-save|profile|achievement)$' --output-on-failure --parallel 1 --no-tests=error
-            if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
-        }
-    } else {
-        $Results.Add([pscustomobject]@{ Check = 'Offline save, profile and achievement persistence'; Status = 'NOT RUN'; Seconds = 0 })
-    }
-}
-
-if ($Group -in 'All', 'RuntimeMemory') {
-    if (-not $BuildDir) {
-        $BuildDir = Join-Path $Root 'out/build/win-amd64-relwithdebinfo'
-    }
-    if (-not (Test-Path -LiteralPath $BuildDir)) {
-        New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
-    }
-    $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
-    $exe = Join-Path $BuildDir 'iron_man_2_physical_heap_stress.exe'
-    if (-not (Test-Path -LiteralPath $exe)) {
-        Invoke-Check 'Build runtime memory tests' {
-            & cmake --build $BuildDir --target iron_man_2_physical_heap_stress
-            if ($LASTEXITCODE) { throw "Build exited with $LASTEXITCODE" }
-        }
-    }
-    Invoke-Check 'Runtime memory and physical heap stress' {
-        & ctest --test-dir $BuildDir -L 'runtime-memory' --output-on-failure --parallel 1 --no-tests=error
-        if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
-    }
-}
-if ($Group -in 'All', 'GpuStability') {
-    if (-not $BuildDir) {
-        $BuildDir = Join-Path $Root 'out/build/win-amd64-relwithdebinfo'
-    }
-    if (-not (Test-Path -LiteralPath $BuildDir)) {
-        New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
-    }
-    $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
-    $exe = Join-Path $BuildDir 'iron_man_2_gpu_stability_tests.exe'
-    if (-not (Test-Path -LiteralPath $exe)) {
-        Invoke-Check 'Build gpu stability tests' {
-            & cmake --build $BuildDir --target iron_man_2_gpu_stability_tests
-            if ($LASTEXITCODE) { throw "Build exited with $LASTEXITCODE" }
-        }
-    }
-    Invoke-Check 'GPU stability tests' {
-        & ctest --test-dir $BuildDir -L 'gpu-stability' --output-on-failure --parallel 1 --no-tests=error
-        if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
-    }
-}
-if ($Group -in 'All', 'AudioXma') {
-    if (-not $BuildDir) {
-        $BuildDir = Join-Path $Root 'out/build/win-amd64-relwithdebinfo'
-    }
-    if (-not (Test-Path -LiteralPath $BuildDir)) {
-        New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
-    }
-    $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
-    $exe = Join-Path $BuildDir 'iron_man_2_audio_xma_tests.exe'
-    if (-not (Test-Path -LiteralPath $exe)) {
-        Invoke-Check 'Build audio xma tests' {
-            & cmake --build $BuildDir --target iron_man_2_audio_xma_tests
-            if ($LASTEXITCODE) { throw "Build exited with $LASTEXITCODE" }
-        }
-    }
-    Invoke-Check 'Audio XMA tests' {
-        & ctest --test-dir $BuildDir -L 'audio-xma' --output-on-failure --parallel 1 --no-tests=error
-        if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
-    }
-}
 $Results | Format-Table -AutoSize
 if (@($Results | Where-Object Status -eq 'FAIL').Count) { exit 1 }
 if (-not @($Results | Where-Object Status -eq 'PASS').Count) { exit 2 }

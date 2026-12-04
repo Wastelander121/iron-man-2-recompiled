@@ -32,6 +32,7 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "diagnostics.h"
 #include "game_files.h"
 #include "game_manifest.h"
+#include "hang_watchdog.h"
 #include "input_summary.h"
 #include "launcher.h"
 #include "log_filter.h"
@@ -39,6 +40,7 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "platform.h"
 #include "port_version.h"
 #include "profile_fix.h"
+#include "session_lifecycle.h"
 #include "session_log.h"
 #include "xmsg_diagnostics.h"
 #include "settings.h"
@@ -103,6 +105,7 @@ class LauncherHost final : public rex::ReXApp {
   explicit LauncherHost(rex::ui::WindowedAppContext& ctx) : ReXApp(ctx, "iron_man_2", GuestImage()) {}
 
   void OnConfigurePaths(rex::PathConfig& paths) override {
+    EnterStartupPhase(StartupPhase::kPathConfig);
     const fs::path port_folder = PortFolder();
     shipped_config_ = paths.config_path;
     paths.game_data_root = paths.game_data_root.empty() ? port_folder / "game" : fs::absolute(paths.game_data_root);
@@ -130,11 +133,11 @@ class LauncherHost final : public rex::ReXApp {
   void OnPostInitLogging() override {
     InitializeProcessUptime();
     InstallCrashReports();
+    BeginSession();
+    EnterStartupPhase(StartupPhase::kSettingsLoad);
     LoadPlayerSettings(PlayerSettingsPath(user_data_root()));
     ApplyLanguage();
     ApplyDetailedLogging();
-    InstallSessionLogCleanup();
-    RemoveDiscardedSessionLogs();
     const auto message = DescribeUserData(user_data_);
     if (message.warning) {
       REXLOG_WARN("{}", message.text);
@@ -150,6 +153,7 @@ class LauncherHost final : public rex::ReXApp {
     REXLOG_INFO("Supported XEX: {} ({} bytes), Title ID {:08X}, Media ID {:08X}, SHA-256 {}",
                 manifest::kXexName, manifest::kXexSize, manifest::kTitleId, manifest::kMediaId,
                 ToHex(manifest::kXexSha256));
+    EnterStartupPhase(StartupPhase::kRuntimeFingerprintCheck);
     const auto fingerprint = RuntimeFingerprint();
     guest_ready_ = HasVerifiedGuest(fingerprint);
     REXLOG_INFO("Runtime fingerprint: {}", fingerprint);
@@ -179,10 +183,11 @@ class LauncherHost final : public rex::ReXApp {
   }
 
   bool SetupPresentation() override {
+    EnterStartupPhase(StartupPhase::kGraphicsInit);
     if (ReXApp::SetupPresentation() && imgui_drawer()) {
       return true;
     }
-    REXLOG_WARN("Graphics unavailable");
+    ReportStartupFailure(StartupPhase::kGraphicsInit, "Graphics unavailable");
     const auto check = CheckGameFiles(game_data_root());
     RunLauncherWithoutGraphics({Utf8(game_data_root()), check.detail, check.state == GameFiles::kReady});
     return false;
@@ -223,6 +228,7 @@ class LauncherHost final : public rex::ReXApp {
       settings_.Apply();
       return paths;
     }
+    EnterStartupPhase(StartupPhase::kLauncherUi);
     LauncherCallbacks callbacks;
     if (guest_ready_) {
       callbacks.play = [this, resume, paths] {
@@ -234,7 +240,7 @@ class LauncherHost final : public rex::ReXApp {
       };
       callbacks.window_changed = [this] { return settings_.WindowChanged(); };
       callbacks.restart = [this] {
-        if (!RelaunchSelf(L"--iron_man_2_skip_launcher=true")) {
+        if (!RelaunchSession([] { return RelaunchSelf(L"--iron_man_2_skip_launcher=true"); })) {
           return false;
         }
         app_context().CallInUIThreadDeferred([] {
@@ -244,7 +250,10 @@ class LauncherHost final : public rex::ReXApp {
         return true;
       };
     }
-    callbacks.quit = [this] { app_context().CallInUIThreadDeferred([this] { app_context().QuitFromUIThread(); }); };
+    callbacks.quit = [this] {
+      RequestExit(ExitClassification::kLauncherQuit);
+      app_context().CallInUIThreadDeferred([this] { app_context().QuitFromUIThread(); });
+    };
     callbacks.window_handle = [this] { return window()->GetNativeWindowHandle(); };
     callbacks.window_fullscreen = [this] { return window()->IsFullscreen(); };
     callbacks.set_window_fullscreen = [this](bool fullscreen) { window()->SetFullscreen(fullscreen); };
@@ -258,27 +267,41 @@ class LauncherHost final : public rex::ReXApp {
   void OnFileDrop(rex::ui::FileDropEvent& e) override { LauncherFileDropped(e.filename()); }
 
   bool ConstructRuntime(const rex::PathConfig& paths) override {
+    EnterStartupPhase(StartupPhase::kGameDataValidation);
     if (!guest_ready_ || !HasVerifiedGuest(RuntimeFingerprint())) {
-      REXLOG_ERROR("Guest verification failed before boot.");
+      ReportStartupFailure(StartupPhase::kRuntimeFingerprintCheck, "Guest verification failed before boot");
       return false;
     }
     const auto check = CheckGameFiles(paths.game_data_root);
     if (check.state != GameFiles::kReady) {
-      REXLOG_ERROR("Game files failed verification before boot: {}", check.detail);
+      ReportStartupFailure(StartupPhase::kGameDataValidation, "Game files failed verification: " + check.detail);
       return false;
     }
     auto retail = paths;
     retail.update_data_root.clear();
-    return ReXApp::ConstructRuntime(retail);
+    EnterStartupPhase(StartupPhase::kRuntimeSetup);
+    if (!ReXApp::ConstructRuntime(retail)) {
+      ReportStartupFailure(StartupPhase::kRuntimeSetup, "Runtime setup failed");
+      return false;
+    }
+    return true;
   }
+
+  void OnPreLaunchModule() override { EnterStartupPhase(StartupPhase::kGuestExecution); }
+
+  void OnPostLaunchModule(rex::system::XThread*) override {
+    EnterStartupPhase(StartupPhase::kRunning);
+    StartHangWatchdog(window()->GetNativeWindowHandle(), RuntimeFingerprint());
+  }
+
+  void OnGuestThreadExit(rex::system::XThread*) override { RequestExit(ExitClassification::kNormalGuestExit); }
 
   void OnClosing(rex::ui::UIEvent&) override {
     if (runtime()) {
-      REXLOG_INFO("Window closing with an active guest, exiting process.");
-      DiscardSessionLogBeforeHardExit();
-      PrepareHardExit();
+      CloseSessionForWindowClose();
       std::_Exit(0);
     }
+    RequestExit(ExitClassification::kWindowClose);
     app_context().QuitFromUIThread();
   }
 
@@ -289,7 +312,10 @@ class LauncherHost final : public rex::ReXApp {
     }
 #endif
     DetachWindowHost();
-    REXLOG_INFO("{}", FormatCleanExit(ProcessUptimeText()));
+    EndSession();
+    if (IsNormalExit(GlobalLifecycle().exit_classification())) {
+      REXLOG_INFO("{}", FormatCleanExit(ProcessUptimeText()));
+    }
   }
 
   fs::path shipped_config_;

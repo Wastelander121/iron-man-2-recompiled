@@ -33,6 +33,7 @@
 
 #include "aspect_ratio.h"
 #include "cursor_input.h"
+#include "hang_watchdog.h"
 #include "input_activity.h"
 #include "settings.h"
 #include "window_title.h"
@@ -314,6 +315,7 @@ void TrackGuestSwap(mapped_void buffer, mapped_void fetch, mapped_void writeback
                     mapped_u32 width, mapped_u32 height) {
   rex::kernel::xboxkrnl::VdSwap_entry(buffer, fetch, writeback, command, marker, frontbuffer, format, colorspace,
                                      width, height);
+  iron_man_2::NoteGuestFrame();
   if (width && height) {
     CountGuestFrame(*width, *height);
   }

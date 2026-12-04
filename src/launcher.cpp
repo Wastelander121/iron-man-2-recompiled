@@ -48,6 +48,7 @@
 #include "platform.h"
 #include "play_gate.h"
 #include "port_version.h"
+#include "session_lifecycle.h"
 #include "settings.h"
 #include "update_config.h"
 #include "updater/update_ui.h"
@@ -693,7 +694,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
             break;
           }
           SavePlacement(placement_.Flush());
-          if (updater_->Retry()) {
+          if (RestartForUpdate([this] { return updater_->Retry(); })) {
             skip_finish_save_ = true;
             Finish(cb_.quit);
           }
@@ -710,7 +711,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
           break;
         }
         SavePlacement(placement_.Flush());
-        if (updater_->BeginInstall()) {
+        if (RestartForUpdate([this] { return updater_->BeginInstall(); })) {
           skip_finish_save_ = true;
           Finish(cb_.quit);
         }

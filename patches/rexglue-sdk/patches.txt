@@ -116,4 +116,6 @@
 0161-codegen-vcmpbfp-nan-bounds.patch                   windows,linux  rexglue                  crackdown  shared
 0162-codegen-srad-sraw-carry-shift-all.patch            windows,linux  rexglue                  crackdown  shared
 0163-codegen-fctid-saturate-2p63.patch                  windows,linux  rexglue                  crackdown  shared
-0164-audio-thread-priority.patch                        windows,linux  rexruntime               marvel     shared
+0164-thread-priority-header.patch                       windows,linux  rexruntime               marvel     shared
+0165-thread-priority-audio.patch                        windows,linux  rexruntime               marvel     shared
+0166-thread-priority-xma.patch                          windows,linux  rexruntime               marvel     shared

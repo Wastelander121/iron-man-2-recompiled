@@ -14,6 +14,14 @@ O jogador não precisa de Visual Studio, CMake, LLVM, SDK, Python, PowerShell ne
 
 Play permanece bloqueado enquanto o executável não contiver o código do jogo recompilado e verificado.
 
+## Logs e diagnóstico
+
+Cada execução grava um log em `logs`. No início, o jogo mantém as 10 sessões normais e as 10 sessões com falha mais recentes e remove as mais antigas. Um relançamento pelo launcher continua no mesmo log.
+
+Uma falha fatal acrescenta um relatório ao log e, no Windows, grava um minidump `.dmp` ao lado dele. Falhas de inicialização ficam registradas no log. No Windows, se a janela ou o jogo parar de responder, o log recebe um relatório com as pilhas das threads. No Linux não há minidump nem relatório de congelamento.
+
+Com Detailed logging desligado, o log guarda inicialização, avisos e erros, e continua sendo mantido. A opção `iron_man_2_discard_normal_logs` (padrão `false`) apaga, com Detailed logging desligado, o log de uma sessão encerrada normalmente. Logs com falha, congelamento ou minidump nunca são apagados por essa opção.
+
 ## Desenvolvimento
 
 Em um terminal do Windows com Visual Studio 2022 (C++ x64 e Clang):
@@ -29,12 +37,10 @@ A entrada de codegen é o `default.xex` da mídia original. Informe o caminho da
 ## Verificações headless
 
 ```powershell
-$checks = Join-Path ([IO.Path]::GetTempPath()) ('iron-man-2-checks-' + [Guid]::NewGuid().ToString('N'))
-cmake -S . -B $checks -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build $checks --parallel 2
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test.ps1 -Group Installer -BuildDir $checks
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test.ps1 -Group Icons -BuildDir $checks
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test.ps1 -Group CrashDiagnostics
 ```
+
+Os grupos `Installer`, `Icons`, `OfflineSave`, `RuntimeMemory`, `GpuStability`, `AudioXma` e `CrashDiagnostics` usam por padrão `out\build\win-amd64-tests`, separado do build do jogo, e `-BuildDir` o substitui. O script carrega o Visual Studio com Clang, configura o diretório quando necessário e compila de forma incremental os testes do grupo antes de executá-los. Os grupos que usam o runtime também conferem o runtime instalado e copiam suas DLLs para junto dos testes.
 
 `-Group Media -Iso <arquivo>` confere a identidade da mídia em modo somente leitura. `-Group Runtime` confere a ordem dos patches do SDK e o runtime instalado. `-Group Launcher -TrgDir <checkout>` aplica a série de patches do TRG numa cópia temporária. `-Group BringUp -SdkDir <sdk> -TrgDir <checkout>` verifica a limpeza de diretórios temporários, o fluxo de desenvolvimento sem argumento de mídia, o host e o launcher. `-Group Codegen` valida `config/overrides.toml` e `config/discovered-functions.toml` e confere as funções descobertas contra as fontes geradas. O grupo `Worker` exige Node.js com `node:sqlite`.
 

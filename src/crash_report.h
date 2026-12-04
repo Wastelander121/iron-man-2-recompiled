@@ -6,7 +6,7 @@
 namespace iron_man_2 {
 
 // An unhandled exception on Windows, or a fatal signal on Linux, appends one CRASH REPORT block to the
-// current run's log; no other file or minidump is written. Linux signals are reported under the
+// current run's log; Windows also writes a minidump beside it. Linux signals are reported under the
 // matching Windows exception code, with the signal number beside it.
 
 struct CrashLogTime {
@@ -76,6 +76,8 @@ struct CrashReport {
   bool abort_requested = false;
   CrashPpcState ppc;
   char guest_extra[kCrashReportExtraBytes] = {};
+  char session_id[96] = {};
+  const char* lifecycle_phase = nullptr;
   bool has_context = false;
   uint64_t instruction_pointer = 0;
   uint64_t stack_pointer = 0;
@@ -89,6 +91,9 @@ struct CrashReport {
 };
 
 void SetCrashGameVersion(const char* version);
+
+// Names the run in the crash report and the minidump comment.
+void SetCrashSessionId(const char* session_id);
 
 // Last runtime state shown in the crash report. Written once the startup diagnostics are logged.
 void SetCrashRuntimeState(const char* gpu, const char* display, const char* timing, const char* renderer);

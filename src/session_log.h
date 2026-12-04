@@ -2,35 +2,40 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <vector>
+
+#include "log_retention.h"
 
 namespace iron_man_2 {
 
-// Registers the clean-exit finalizer once. A normal process exit then discards this session's log when
-// iron_man_2_discard_normal_logs is on and Detailed logging is off. Call after logging is initialized.
+// Registers the exit finalizer once. Call after logging is initialized.
 void InstallSessionLogCleanup();
 
-// Discards this session's log under the same condition. Idempotent and never deletes a log that already
-// contains a CRASH REPORT. Call only on the normal exit through atexit, when no thread can still log.
+// A normal exit discards this session's log only with iron_man_2_discard_normal_logs on and Detailed logging
+// off. Logs with diagnostics, a paired dump, a handoff or an unclassified or failed exit are always kept.
 void FinalizeSessionLog();
 
-// Flushes before a hard exit. Loggers stay alive: a thread still running may log until the process ends.
-// The same policy for the window close, where guest threads still log: logging stays up, and on Windows, where the
-// open log cannot be deleted, the next start removes it.
+void PrepareHardExit();
 void DiscardSessionLogBeforeHardExit();
 void RemoveDiscardedSessionLogs();
 
-void PrepareHardExit();
-
-// The launcher and the game share one normal log. A relaunch hands the active log to the next
-// process: Begin sets the inherited path, Cancel clears it when the relaunch fails, and the child
-// takes it once the previous process has exited.
+// A relaunch hands the active log to the next process. Cancel when the relaunch fails.
 void BeginSessionLogHandoff();
 void CancelSessionLogHandoff();
 
-// Takes the inherited path only when it is a session log inside one of `allowed_folders`; anything
-// else, including a path supplied by an unrelated process, is ignored.
+// Takes the inherited path only when it is a session log inside one of `allowed_folders`.
 std::optional<std::filesystem::path> TakeInheritedSessionLog(
     const std::vector<std::filesystem::path>& allowed_folders);
+
+void SetCurrentSessionId(std::string session_id);
+std::string CurrentSessionId();
+std::string ParentSessionId();
+
+void ExportParentSessionForUpdater();
+void ClearParentSessionExport();
+void ConsumeParentSessionFromEnvironment();
+
+RetentionResult EnforceSessionLogRetention();
 
 }  // namespace iron_man_2
