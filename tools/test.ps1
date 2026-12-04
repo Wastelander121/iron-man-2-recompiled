@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -36,6 +36,7 @@ $CompiledGroups = @(
     @{ Groups = @('AudioXma'); Check = 'Audio XMA tests'; Target = 'iron_man_2_audio_xma_group'; Label = '^audio-xma$'; Runtime = $true }
     @{ Groups = @('CrashDiagnostics'); Check = 'Crash diagnostics tests'; Target = 'iron_man_2_crash_diagnostics_group'; Label = '^crash-diagnostics$'; Runtime = $true }
     @{ Groups = @('CpuRuntime'); Check = 'CPU runtime, synchronization and PowerPC instruction tests'; Target = 'iron_man_2_cpu_runtime_group'; Label = '^cpu-runtime$'; Runtime = $true }
+    @{ Groups = @('GpuPerformance'); Check = 'GPU performance, register, EDRAM and submission tests'; Target = 'iron_man_2_gpu_performance_group'; Label = '^gpu-performance$'; Runtime = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
 $ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
@@ -71,7 +72,7 @@ if ($ReadMedia) {
     }
 }
 
-if ($Group -in 'All', 'Runtime', 'CpuRuntime') {
+if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline
@@ -136,6 +137,24 @@ if ($Group -eq 'CpuRuntime') {
         $hostPath = (Get-Process -Id $PID).Path
         & $hostPath -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'codegen.ps1') -Check
         if ($LASTEXITCODE) { throw "Codegen verification exited with $LASTEXITCODE" }
+    }
+}
+
+if ($Group -eq 'GpuPerformance') {
+    Invoke-Check 'GPU plugin ThinLTO and PGO without a foreign profile' {
+        $windows = @((Get-RuntimePatchFiles 'windows') | ForEach-Object Name)
+        foreach ($name in '0052-gpu-plugin-thinlto.windows.patch', '0056-gpu-plugin-pgo.windows.patch') {
+            if ($windows -notcontains $name) { throw "$name is missing from the Windows series" }
+        }
+        $pgoDir = Join-Path $Root 'patches/rexglue-sdk-pgo'
+        $mode = (Get-RuntimePgo).Mode
+        if (Test-Path -LiteralPath $pgoDir) {
+            Write-Host "GPU plugin PGO: $mode (profile in patches/rexglue-sdk-pgo)"
+        } elseif ($mode -ne 'off') {
+            throw "PGO is $mode without a project profile"
+        } else {
+            Write-Host 'GPU plugin PGO: off (no Iron Man 2 profile)'
+        }
     }
 }
 

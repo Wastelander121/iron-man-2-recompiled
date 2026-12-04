@@ -1,0 +1,349 @@
+D3D12 half of 0172: the command processor uses the shared constant helpers and sampler memo, the stencil tile bits use
+the wrapping byte runs, and asynchronous submission goes through the bounded submission queue, so EndSubmission waits
+once 16 submissions are queued instead of growing the queue, and device loss releases every waiter.
+
+diff --git a/include/rex/graphics/d3d12/command_processor.h b/include/rex/graphics/d3d12/command_processor.h
+--- a/include/rex/graphics/d3d12/command_processor.h
++++ b/include/rex/graphics/d3d12/command_processor.h
+@@ -34,9 +34,11 @@
+ #include <rex/graphics/d3d12/render_target_cache.h>
+ #include <rex/graphics/d3d12/shared_memory.h>
+ #include <rex/graphics/d3d12/texture_cache.h>
++#include <rex/graphics/draw_state_memo.h>
+ #include <rex/graphics/pipeline/shader/dxbc.h>
+ #include <rex/graphics/pipeline/shader/dxbc_translator.h>
+ #include <rex/graphics/registers.h>
++#include <rex/graphics/submission_queue.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/system/kernel_state.h>
+@@ -487,15 +489,13 @@
+   void EnqueueAsyncSubmission(ID3D12CommandAllocator* command_allocator, uint64_t submission);
+   // Blocks until every queued submission is on the direct queue.
+   void AwaitAsyncSubmissions();
++  // More queued submissions stall EndSubmission until the thread catches up.
++  static constexpr size_t kMaxQueuedAsyncSubmissions = 16;
+   bool async_submission_enabled_ = false;
+   std::unique_ptr<rex::thread::Thread> async_submission_thread_;
+-  std::mutex async_submission_mutex_;
+-  std::condition_variable async_submission_work_cv_;
+-  std::condition_variable async_submission_idle_cv_;
+-  std::deque<AsyncSubmission> async_submission_queue_;
++  BoundedSubmissionQueue<AsyncSubmission> async_submission_queue_{kMaxQueuedAsyncSubmissions};
++  std::mutex async_submission_free_lists_mutex_;
+   std::vector<std::unique_ptr<DeferredCommandList>> async_submission_free_lists_;
+-  bool async_submission_busy_ = false;
+-  bool async_submission_stop_ = false;
+   uint32_t draws_since_submission_ = 0;
+ 
+   bool debug_markers_enabled_ = false;
+@@ -786,12 +786,8 @@
+   // Sampler parameters depend only on the shader's sampler bindings, the fetch constants and
+   // anisotropic_override; the generation changes on every fetch constant write.
+   uint64_t fetch_constants_generation_ = 1;
+-  const D3D12Shader* sampler_memo_shader_vertex_ = nullptr;
+-  const D3D12Shader* sampler_memo_shader_pixel_ = nullptr;
+-  uint64_t sampler_memo_fetch_generation_vertex_ = 0;
+-  uint64_t sampler_memo_fetch_generation_pixel_ = 0;
+-  int32_t sampler_memo_anisotropic_override_vertex_ = 0;
+-  int32_t sampler_memo_anisotropic_override_pixel_ = 0;
++  SamplerMemo sampler_memo_vertex_;
++  SamplerMemo sampler_memo_pixel_;
+   std::vector<uint32_t> current_sampler_bindless_indices_vertex_;
+   std::vector<uint32_t> current_sampler_bindless_indices_pixel_;
+ 
+diff --git a/include/rex/graphics/d3d12/render_target_cache.h b/include/rex/graphics/d3d12/render_target_cache.h
+--- a/include/rex/graphics/d3d12/render_target_cache.h
++++ b/include/rex/graphics/d3d12/render_target_cache.h
+@@ -26,6 +26,7 @@
+ #include <rex/graphics/d3d12/shared_memory.h>
+ #include <rex/graphics/d3d12/texture_cache.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/page_bitmap.h>
+ #include <rex/graphics/pipeline/render_target/cache.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+@@ -251,28 +252,11 @@
+     // Over at most the whole EDRAM, in up to two runs split where the range wraps, so the loops vectorize (every draw
+     // adds the bits of each render target it writes).
+     uint32_t GetStencilBits(uint32_t start_tiles, uint32_t length_tiles) const {
+-      start_tiles &= xenos::kEdramTileCount - 1;
+-      length_tiles = std::min(length_tiles, xenos::kEdramTileCount);
+-      uint32_t first_run = std::min(length_tiles, xenos::kEdramTileCount - start_tiles);
+-      uint8_t bits = 0;
+-      for (uint32_t i = 0; i < first_run; ++i) {
+-        bits |= stencil_tile_bits_[start_tiles + i];
+-      }
+-      for (uint32_t i = 0; i < length_tiles - first_run; ++i) {
+-        bits |= stencil_tile_bits_[i];
+-      }
+-      return bits;
++      return OrBytesWrapping(stencil_tile_bits_, xenos::kEdramTileCount, start_tiles, length_tiles);
+     }
+     void AddStencilBits(uint32_t start_tiles, uint32_t length_tiles, uint32_t bits) {
+-      start_tiles &= xenos::kEdramTileCount - 1;
+-      length_tiles = std::min(length_tiles, xenos::kEdramTileCount);
+-      uint32_t first_run = std::min(length_tiles, xenos::kEdramTileCount - start_tiles);
+-      for (uint32_t i = 0; i < first_run; ++i) {
+-        stencil_tile_bits_[start_tiles + i] |= uint8_t(bits);
+-      }
+-      for (uint32_t i = 0; i < length_tiles - first_run; ++i) {
+-        stencil_tile_bits_[i] |= uint8_t(bits);
+-      }
++      OrIntoBytesWrapping(stencil_tile_bits_, xenos::kEdramTileCount, start_tiles, length_tiles,
++                          uint8_t(bits));
+     }
+     void SetTileStencilBits(uint32_t tile, uint32_t bits) {
+       stencil_tile_bits_[tile & (xenos::kEdramTileCount - 1)] = uint8_t(bits);
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -25,6 +25,7 @@
+ #include <rex/graphics/d3d12/shader.h>
+ #include <rex/graphics/fence_wait.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/register_write_ranges.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/xenos.h>
+@@ -94,34 +95,6 @@
+   return uint64_t(process_mask) & ~uint64_t(0b11);
+ }
+ 
+-// Stores big-endian register values into the register file, returning whether any of them changed. No branches in the
+-// loop, so it vectorizes like memory::copy_and_swap.
+-bool StoreSwappedRegisters(uint32_t* __restrict dest, const uint32_t* __restrict src, uint32_t count) {
+-  uint32_t difference = 0;
+-  for (uint32_t i = 0; i < count; ++i) {
+-    uint32_t value = rex::byte_swap(src[i]);
+-    difference |= dest[i] ^ value;
+-    dest[i] = value;
+-  }
+-  return difference != 0;
+-}
+-
+-// Copies the float constants a shader uses (bitmap of 4 x 64 constants of 4 registers) into a constant buffer, a run
+-// of consecutive constants per memcpy instead of one at a time.
+-uint8_t* CopyUsedFloatConstants(uint8_t* dest, const uint32_t* first_register, const uint64_t* bitmap) {
+-  for (uint32_t i = 0; i < 4; ++i) {
+-    uint64_t bits = bitmap[i];
+-    while (bits) {
+-      uint32_t first = uint32_t(std::countr_zero(bits));
+-      uint32_t run = uint32_t(std::countr_one(bits >> first));
+-      std::memcpy(dest, first_register + (i << 8) + (first << 2), run * 4 * sizeof(float));
+-      dest += run * 4 * sizeof(float);
+-      bits = first + run >= 64 ? 0 : bits & (~uint64_t(0) << (first + run));
+-    }
+-  }
+-  return dest;
+-}
+-
+ }  // namespace
+ 
+ // Generated with `xb buildshaders`.
+@@ -1883,32 +1856,6 @@
+   }
+   uint32_t end_index = start_index + num_registers - 1;
+ 
+-  auto range_has_any_constant_usage = [](const uint64_t* usage_map, uint32_t first_constant,
+-                                         uint32_t last_constant) -> bool {
+-    if (first_constant > last_constant) {
+-      return false;
+-    }
+-    uint32_t first_word = first_constant >> 6;
+-    uint32_t last_word = last_constant >> 6;
+-    uint32_t first_bit = first_constant & 63;
+-    uint32_t last_bit = last_constant & 63;
+-    if (first_word == last_word) {
+-      uint32_t bit_count = last_bit - first_bit + 1;
+-      uint64_t mask = bit_count == 64 ? UINT64_MAX : ((UINT64_C(1) << bit_count) - 1) << first_bit;
+-      return (usage_map[first_word] & mask) != 0;
+-    }
+-    if (usage_map[first_word] & (UINT64_MAX << first_bit)) {
+-      return true;
+-    }
+-    for (uint32_t word = first_word + 1; word < last_word; ++word) {
+-      if (usage_map[word]) {
+-        return true;
+-      }
+-    }
+-    uint64_t last_mask = last_bit == 63 ? UINT64_MAX : ((UINT64_C(1) << (last_bit + 1)) - 1);
+-    return (usage_map[last_word] & last_mask) != 0;
+-  };
+-
+   // A range rewritten with its current values leaves everything derived from it valid.
+   bool skip_unchanged = REXCVAR_GET(gpu_skip_unchanged_constant_writes);
+ 
+@@ -1923,7 +1870,7 @@
+       uint32_t last_float_constant = (end_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
+       if (first_float_constant < 256) {
+         uint32_t last_vertex_constant = std::min(last_float_constant, 255u);
+-        if (range_has_any_constant_usage(current_float_constant_map_vertex_, first_float_constant,
++        if (RangeHasAnyConstantUsage(current_float_constant_map_vertex_, first_float_constant,
+                                          last_vertex_constant)) {
+           cbuffer_binding_float_vertex_.up_to_date = false;
+         }
+@@ -1932,7 +1879,7 @@
+         uint32_t first_pixel_constant =
+             first_float_constant >= 256 ? first_float_constant - 256 : 0;
+         uint32_t last_pixel_constant = last_float_constant - 256;
+-        if (range_has_any_constant_usage(current_float_constant_map_pixel_, first_pixel_constant,
++        if (RangeHasAnyConstantUsage(current_float_constant_map_pixel_, first_pixel_constant,
+                                          last_pixel_constant)) {
+           cbuffer_binding_float_pixel_.up_to_date = false;
+         }
+@@ -3502,7 +3449,7 @@
+     return false;
+   }
+   device_removed_.store(true, std::memory_order_release);
+-  async_submission_idle_cv_.notify_all();
++  async_submission_queue_.WakeWaiters();
+   const HRESULT diag_reason = FAILED(removed_reason) ? removed_reason : hr;
+   GpuDeviceLossMonitor::Global().ReportFatal(
+       GpuBackend::kD3D12, op, site, static_cast<int32_t>(hr), static_cast<int32_t>(diag_reason),
+@@ -3814,8 +3761,7 @@
+   if (async_submission_thread_) {
+     return;
+   }
+-  async_submission_stop_ = false;
+-  async_submission_busy_ = false;
++  async_submission_queue_.Restart();
+   async_submission_thread_ = rex::thread::Thread::Create({}, [this]() { AsyncSubmissionThread(); });
+   if (!async_submission_thread_) {
+     REXGPU_WARN("D3D12: Failed to create the submission thread, submitting synchronously");
+@@ -3829,14 +3775,11 @@
+   if (!async_submission_thread_) {
+     return;
+   }
+-  {
+-    std::lock_guard<std::mutex> lock(async_submission_mutex_);
+-    async_submission_stop_ = true;
+-  }
+-  async_submission_work_cv_.notify_one();
++  async_submission_queue_.Stop();
+   rex::thread::Wait(async_submission_thread_.get(), false);
+   async_submission_thread_.reset();
+   async_submission_enabled_ = false;
++  std::lock_guard<std::mutex> lock(async_submission_free_lists_mutex_);
+   async_submission_free_lists_.clear();
+ }
+ 
+@@ -3844,7 +3787,7 @@
+                                                    uint64_t submission) {
+   std::unique_ptr<DeferredCommandList> commands;
+   {
+-    std::lock_guard<std::mutex> lock(async_submission_mutex_);
++    std::lock_guard<std::mutex> lock(async_submission_free_lists_mutex_);
+     if (!async_submission_free_lists_.empty()) {
+       commands = std::move(async_submission_free_lists_.back());
+       async_submission_free_lists_.pop_back();
+@@ -3854,38 +3797,23 @@
+     commands = std::make_unique<DeferredCommandList>(*this);
+   }
+   commands->SwapStream(deferred_command_list_);
+-  {
+-    std::lock_guard<std::mutex> lock(async_submission_mutex_);
+-    async_submission_queue_.push_back({std::move(commands), command_allocator, submission});
+-  }
+-  async_submission_work_cv_.notify_one();
++  // Refused only once the device is lost, when the submission would not be executed anyway.
++  async_submission_queue_.Push({std::move(commands), command_allocator, submission},
++                               [this]() { return IsDeviceLost(); });
+ }
+ 
+ void D3D12CommandProcessor::AwaitAsyncSubmissions() {
+   if (!async_submission_enabled_) {
+     return;
+   }
+-  std::unique_lock<std::mutex> lock(async_submission_mutex_);
+-  async_submission_idle_cv_.wait(lock, [this]() {
+-    return IsDeviceLost() || (async_submission_queue_.empty() && !async_submission_busy_);
+-  });
++  async_submission_queue_.Drain([this]() { return IsDeviceLost(); });
+ }
+ 
+ void D3D12CommandProcessor::AsyncSubmissionThread() {
+   ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
+-  std::unique_lock<std::mutex> lock(async_submission_mutex_);
+-  while (true) {
+-    async_submission_work_cv_.wait(
+-        lock, [this]() { return async_submission_stop_ || !async_submission_queue_.empty(); });
+-    if (async_submission_queue_.empty()) {
+-      // Stopping, and everything queued has been submitted.
+-      break;
+-    }
+-    AsyncSubmission job = std::move(async_submission_queue_.front());
+-    async_submission_queue_.pop_front();
+-    async_submission_busy_ = true;
+-    lock.unlock();
+-
++  AsyncSubmission job;
++  // Pop returns false once stopping with everything queued submitted.
++  while (async_submission_queue_.Pop(job)) {
+     if (!IsDeviceLost()) {
+       // Jobs run in queue order, so the fence values stay increasing.
+       HRESULT hr = job.command_allocator->Reset();
+@@ -3916,13 +3844,11 @@
+       }
+     }
+     job.commands->Reset();
+-
+-    lock.lock();
+-    async_submission_free_lists_.push_back(std::move(job.commands));
+-    async_submission_busy_ = false;
+-    if (async_submission_queue_.empty()) {
+-      async_submission_idle_cv_.notify_all();
++    {
++      std::lock_guard<std::mutex> lock(async_submission_free_lists_mutex_);
++      async_submission_free_lists_.push_back(std::move(job.commands));
+     }
++    async_submission_queue_.Finish();
+   }
+ }
+ 
+@@ -4614,9 +4540,8 @@
+   bool sampler_memo_enabled = REXCVAR_GET(im2_d3d12_sampler_memo);
+   int32_t anisotropic_override_value = REXCVAR_GET(anisotropic_override);
+   bool samplers_vertex_unchanged =
+-      sampler_memo_enabled && sampler_memo_shader_vertex_ == vertex_shader &&
+-      sampler_memo_fetch_generation_vertex_ == fetch_constants_generation_ &&
+-      sampler_memo_anisotropic_override_vertex_ == anisotropic_override_value;
++      sampler_memo_enabled && sampler_memo_vertex_.Matches(vertex_shader, fetch_constants_generation_,
++                                                           anisotropic_override_value);
+   if (sampler_count_vertex && !samplers_vertex_unchanged) {
+     if (current_sampler_layout_uid_vertex_ != sampler_layout_uid_vertex) {
+       current_sampler_layout_uid_vertex_ = sampler_layout_uid_vertex;
+@@ -4634,9 +4559,7 @@
+         current_samplers_vertex_[i] = parameters;
+       }
+     }
+-    sampler_memo_shader_vertex_ = vertex_shader;
+-    sampler_memo_fetch_generation_vertex_ = fetch_constants_generation_;
+-    sampler_memo_anisotropic_override_vertex_ = anisotropic_override_value;
++    sampler_memo_vertex_.Store(vertex_shader, fetch_constants_generation_, anisotropic_override_value);
+   }
+ 
+   // Get textures and samplers used by the pixel shader, check if the last used
+@@ -4653,9 +4576,8 @@
+     samplers_pixel = &pixel_shader->GetSamplerBindingsAfterTranslation();
+     sampler_count_pixel = samplers_pixel->size();
+     bool samplers_pixel_unchanged =
+-        sampler_memo_enabled && sampler_memo_shader_pixel_ == pixel_shader &&
+-        sampler_memo_fetch_generation_pixel_ == fetch_constants_generation_ &&
+-        sampler_memo_anisotropic_override_pixel_ == anisotropic_override_value;
++        sampler_memo_enabled && sampler_memo_pixel_.Matches(pixel_shader, fetch_constants_generation_,
++                                                            anisotropic_override_value);
+     if (sampler_count_pixel && !samplers_pixel_unchanged) {
+       if (current_sampler_layout_uid_pixel_ != sampler_layout_uid_pixel) {
+         current_sampler_layout_uid_pixel_ = sampler_layout_uid_pixel;
+@@ -4673,9 +4595,7 @@
+           bindful_samplers_written_pixel_ = false;
+         }
+       }
+-      sampler_memo_shader_pixel_ = pixel_shader;
+-      sampler_memo_fetch_generation_pixel_ = fetch_constants_generation_;
+-      sampler_memo_anisotropic_override_pixel_ = anisotropic_override_value;
++      sampler_memo_pixel_.Store(pixel_shader, fetch_constants_generation_, anisotropic_override_value);
+     }
+   } else {
+     texture_layout_uid_pixel = PipelineCache::kLayoutUIDEmpty;

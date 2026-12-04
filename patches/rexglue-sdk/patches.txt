@@ -124,3 +124,7 @@
 0169-wait-reg-mem-and-vblank-helpers.patch              windows,linux  rexgpu-xenos             iron-man-2 shared
 0170-fence-wait-slices.patch                            windows,linux  rexruntime,rexgpu-xenos  iron-man-2 pair:0171
 0171-d3d12-fence-wait-slices.windows.patch              windows        rexruntime,rexgpu-xenos  iron-man-2 pair:0170
+0172-gpu-performance-helpers.patch                      windows,linux  rexgpu-xenos             iron-man-2 shared
+0173-vulkan-per-draw-vertex-buffer-residency.windows.patch windows      rexgpu-xenos             crackdown  pair:0175
+0174-d3d12-gpu-performance-helpers.windows.patch         windows        rexgpu-xenos             iron-man-2 pair:0172
+0175-vulkan-per-draw-vertex-buffer-residency.linux.patch linux          rexgpu-xenos             crackdown  pair:0173

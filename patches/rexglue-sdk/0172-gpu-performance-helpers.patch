@@ -1,0 +1,807 @@
+The register range predicates, constant store and copy loops, page and tile bitmap operations, draw state memos,
+deferred writeback bookkeeping and the bounded submission queue move into headers that the command processor, shared
+memory and render target cache use and the headless tests include. An empty guest range no longer overlaps anything.
+
+diff --git a/include/rex/graphics/register_write_ranges.h b/include/rex/graphics/register_write_ranges.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/graphics/register_write_ranges.h
+@@ -0,0 +1,102 @@
++#pragma once
++
++#include <bit>
++#include <cstdint>
++#include <cstring>
++
++#include <rex/graphics/register_file.h>
++#include <rex/graphics/registers.h>
++#include <rex/types.h>
++
++namespace rex::graphics {
++
++// Writes to these only store the value. WriteRegister has side effects for the scratch registers,
++// COHER_STATUS_HOST and the gamma ramp ports, and the backends for the shader constants.
++constexpr bool IsSideEffectFreeRegisterRange(uint32_t first_index, uint32_t last_index) {
++  static_assert(XE_GPU_REG_DC_LUT_30_COLOR == XE_GPU_REG_DC_LUT_RW_INDEX + 3);
++  auto overlaps = [&](uint32_t first, uint32_t last) {
++    return first_index <= last && last_index >= first;
++  };
++  return first_index <= last_index && last_index < RegisterFile::kRegisterCount &&
++         !overlaps(XE_GPU_REG_SHADER_CONSTANT_000_X, XE_GPU_REG_SHADER_CONSTANT_LOOP_31) &&
++         !overlaps(XE_GPU_REG_SCRATCH_REG0, XE_GPU_REG_SCRATCH_REG7) &&
++         !overlaps(XE_GPU_REG_COHER_STATUS_HOST, XE_GPU_REG_COHER_STATUS_HOST) &&
++         !overlaps(XE_GPU_REG_DC_LUT_RW_INDEX, XE_GPU_REG_DC_LUT_30_COLOR);
++}
++
++// Runs of these only store values (the backends invalidate constant buffers for the constant spans), so they can be
++// copied as a block. Shorter runs are cheaper one register at a time.
++constexpr bool IsBulkWritableRegisterRange(uint32_t first_index, uint32_t count) {
++  constexpr uint32_t kMinBulkRegisterCount = 3;
++  if (count < kMinBulkRegisterCount || count > RegisterFile::kRegisterCount ||
++      first_index > RegisterFile::kRegisterCount - count) {
++    return false;
++  }
++  uint32_t last_index = first_index + count - 1;
++  return IsSideEffectFreeRegisterRange(first_index, last_index) ||
++         (first_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
++          last_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) ||
++         (first_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
++          last_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) ||
++         (first_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
++          last_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31);
++}
++
++// Stores big-endian register values, returning whether any bit changed (so NaN payloads and signed zeros count). No
++// branches in the loop, so it vectorizes like memory::copy_and_swap.
++inline bool StoreSwappedRegisters(uint32_t* __restrict dest, const uint32_t* __restrict src,
++                                  uint32_t count) {
++  uint32_t difference = 0;
++  for (uint32_t i = 0; i < count; ++i) {
++    uint32_t value = rex::byte_swap(src[i]);
++    difference |= dest[i] ^ value;
++    dest[i] = value;
++  }
++  return difference != 0;
++}
++
++// Whether a shader uses any constant in [first_constant, last_constant] of its usage bitmap.
++constexpr bool RangeHasAnyConstantUsage(const uint64_t* usage_map, uint32_t first_constant,
++                                        uint32_t last_constant) {
++  if (first_constant > last_constant) {
++    return false;
++  }
++  uint32_t first_word = first_constant >> 6;
++  uint32_t last_word = last_constant >> 6;
++  uint32_t first_bit = first_constant & 63;
++  uint32_t last_bit = last_constant & 63;
++  if (first_word == last_word) {
++    uint32_t bit_count = last_bit - first_bit + 1;
++    uint64_t mask = bit_count == 64 ? UINT64_MAX : ((UINT64_C(1) << bit_count) - 1) << first_bit;
++    return (usage_map[first_word] & mask) != 0;
++  }
++  if (usage_map[first_word] & (UINT64_MAX << first_bit)) {
++    return true;
++  }
++  for (uint32_t word = first_word + 1; word < last_word; ++word) {
++    if (usage_map[word]) {
++      return true;
++    }
++  }
++  uint64_t last_mask = last_bit == 63 ? UINT64_MAX : ((UINT64_C(1) << (last_bit + 1)) - 1);
++  return (usage_map[last_word] & last_mask) != 0;
++}
++
++// Copies the float constants a shader uses (bitmap of 4 x 64 constants of 4 registers) into a constant buffer, a run
++// of consecutive constants per memcpy instead of one at a time.
++inline uint8_t* CopyUsedFloatConstants(uint8_t* dest, const uint32_t* first_register,
++                                       const uint64_t* bitmap) {
++  for (uint32_t i = 0; i < 4; ++i) {
++    uint64_t bits = bitmap[i];
++    while (bits) {
++      uint32_t first = uint32_t(std::countr_zero(bits));
++      uint32_t run = uint32_t(std::countr_one(bits >> first));
++      std::memcpy(dest, first_register + (i << 8) + (first << 2), run * 4 * sizeof(float));
++      dest += run * 4 * sizeof(float);
++      bits = first + run >= 64 ? 0 : bits & (~uint64_t(0) << (first + run));
++    }
++  }
++  return dest;
++}
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/page_bitmap.h b/include/rex/graphics/page_bitmap.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/graphics/page_bitmap.h
+@@ -0,0 +1,92 @@
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++
++namespace rex::graphics {
++
++// The bits of 64-bit word `word` that lie in [first, last] (inclusive bit indices).
++constexpr uint64_t BitmapWordMask(uint32_t word, uint32_t first, uint32_t last) {
++  uint64_t mask = UINT64_MAX;
++  if (word == (first >> 6)) {
++    mask &= ~((uint64_t(1) << (first & 63)) - 1);
++  }
++  if (word == (last >> 6) && (last & 63) != 63) {
++    mask &= (uint64_t(1) << ((last & 63) + 1)) - 1;
++  }
++  return mask;
++}
++
++// Whether every bit in [first, last] is set. The acquire loads pair with ClearBitmapRangeRelease on another thread.
++inline bool AreBitmapBitsSetAcquire(const uint64_t* words, uint32_t first, uint32_t last) {
++  for (uint32_t word = first >> 6; word <= (last >> 6); ++word) {
++    uint64_t needed = BitmapWordMask(word, first, last);
++    uint64_t value =
++        std::atomic_ref<uint64_t>(const_cast<uint64_t&>(words[word])).load(std::memory_order_acquire);
++    if ((value & needed) != needed) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Clears [first, last] with release stores, for readers that check the bits without the writer's lock.
++inline void ClearBitmapRangeRelease(uint64_t* words, uint32_t first, uint32_t last) {
++  for (uint32_t word = first >> 6; word <= (last >> 6); ++word) {
++    std::atomic_ref<uint64_t> value(words[word]);
++    value.store(value.load(std::memory_order_relaxed) & ~BitmapWordMask(word, first, last),
++                std::memory_order_release);
++  }
++}
++
++// Sets or clears `length` bits from `start` in a ring of `bit_count` (a power of two) bits, wrapping at the end.
++inline void SetBitmapRangeWrapping(uint64_t* words, uint32_t bit_count, uint32_t start, uint32_t length,
++                                   bool value) {
++  start &= bit_count - 1;
++  uint32_t end = start + std::min(length, bit_count);
++  auto apply = [&](uint32_t first, uint32_t last) {
++    while (first < last) {
++      uint32_t count = std::min(64 - (first & 63), last - first);
++      uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << (first & 63);
++      uint64_t& word = words[first >> 6];
++      word = value ? (word | mask) : (word & ~mask);
++      first += count;
++    }
++  };
++  apply(start, std::min(end, bit_count));
++  if (end > bit_count) {
++    apply(0, end - bit_count);
++  }
++}
++
++// OR of `length` bytes from `start` in a ring of `count` (a power of two) bytes, in up to two runs split where the
++// range wraps so the loops vectorize.
++inline uint8_t OrBytesWrapping(const uint8_t* bytes, uint32_t count, uint32_t start, uint32_t length) {
++  start &= count - 1;
++  length = std::min(length, count);
++  uint32_t first_run = std::min(length, count - start);
++  uint8_t bits = 0;
++  for (uint32_t i = 0; i < first_run; ++i) {
++    bits |= bytes[start + i];
++  }
++  for (uint32_t i = 0; i < length - first_run; ++i) {
++    bits |= bytes[i];
++  }
++  return bits;
++}
++
++inline void OrIntoBytesWrapping(uint8_t* bytes, uint32_t count, uint32_t start, uint32_t length,
++                                uint8_t bits) {
++  start &= count - 1;
++  length = std::min(length, count);
++  uint32_t first_run = std::min(length, count - start);
++  for (uint32_t i = 0; i < first_run; ++i) {
++    bytes[start + i] |= bits;
++  }
++  for (uint32_t i = 0; i < length - first_run; ++i) {
++    bytes[i] |= bits;
++  }
++}
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/draw_state_memo.h b/include/rex/graphics/draw_state_memo.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/graphics/draw_state_memo.h
+@@ -0,0 +1,76 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::graphics {
++
++// The render target ranges the last ownership update claimed, in EDRAM base order, and the ownership generation right
++// after it. Claiming exactly the same ranges again under the same generation changes nothing and needs no transfers.
++template <typename Key, uint32_t kMaxClaims>
++class OwnershipClaimMemo {
++ public:
++  bool Matches(uint64_t generation, uint32_t count, const Key* keys, const uint32_t* start_tiles,
++               const uint32_t* length_tiles) const {
++    if (generation_ != generation || count_ != count || count > kMaxClaims) {
++      return false;
++    }
++    for (uint32_t i = 0; i < count; ++i) {
++      if (keys_[i] != keys[i] || start_tiles_[i] != start_tiles[i] ||
++          length_tiles_[i] != length_tiles[i]) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  void Store(uint64_t generation, uint32_t count, const Key* keys, const uint32_t* start_tiles,
++             const uint32_t* length_tiles) {
++    if (count > kMaxClaims) {
++      Reset();
++      return;
++    }
++    for (uint32_t i = 0; i < count; ++i) {
++      keys_[i] = keys[i];
++      start_tiles_[i] = start_tiles[i];
++      length_tiles_[i] = length_tiles[i];
++    }
++    count_ = count;
++    generation_ = generation;
++  }
++
++  // Generation 0 is never current: ownership generations start at 1.
++  void Reset() {
++    count_ = 0;
++    generation_ = 0;
++  }
++
++ private:
++  uint64_t generation_ = 0;
++  uint32_t count_ = 0;
++  Key keys_[kMaxClaims] = {};
++  uint32_t start_tiles_[kMaxClaims] = {};
++  uint32_t length_tiles_[kMaxClaims] = {};
++};
++
++// Sampler parameters depend only on the shader's sampler bindings, the fetch constants and anisotropic_override. The
++// fetch constant generation changes on every fetch constant write that changes a value.
++class SamplerMemo {
++ public:
++  bool Matches(const void* shader, uint64_t fetch_generation, int32_t anisotropic_override) const {
++    return shader_ && shader_ == shader && fetch_generation_ == fetch_generation &&
++           anisotropic_override_ == anisotropic_override;
++  }
++  void Store(const void* shader, uint64_t fetch_generation, int32_t anisotropic_override) {
++    shader_ = shader;
++    fetch_generation_ = fetch_generation;
++    anisotropic_override_ = anisotropic_override;
++  }
++  void Reset() { shader_ = nullptr; }
++
++ private:
++  const void* shader_ = nullptr;
++  uint64_t fetch_generation_ = 0;
++  int32_t anisotropic_override_ = 0;
++};
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/deferred_writeback.h b/include/rex/graphics/deferred_writeback.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/graphics/deferred_writeback.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace rex::graphics {
++
++// Physical guest ranges; an empty range overlaps nothing.
++constexpr bool GuestRangesOverlap(uint32_t start_a, uint32_t length_a, uint32_t start_b,
++                                  uint32_t length_b) {
++  start_a &= 0x1FFFFFFF;
++  start_b &= 0x1FFFFFFF;
++  return length_a && length_b && start_a < start_b + length_b && start_b < start_a + length_a;
++}
++
++// Removes every pending entry `take` selects and passes it to `taken`. An entry leaves the list before `taken` runs, so
++// a failing writeback is never retried with a texture that no longer holds its data.
++template <typename Entry, typename Take, typename Taken>
++size_t TakePendingWritebacks(std::vector<Entry>& pending, Take&& take, Taken&& taken) {
++  size_t count = 0;
++  for (size_t i = 0; i < pending.size();) {
++    if (!take(pending[i])) {
++      ++i;
++      continue;
++    }
++    Entry entry = pending[i];
++    pending[i] = pending.back();
++    pending.pop_back();
++    taken(entry);
++    ++count;
++  }
++  return count;
++}
++
++// Entries added in `frame` stay pending through the next one; older ones are stale.
++constexpr bool IsWritebackStale(uint64_t entry_frame, uint64_t current_frame) {
++  return entry_frame + 1 < current_frame;
++}
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/submission_queue.h b/include/rex/graphics/submission_queue.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/graphics/submission_queue.h
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <utility>
++
++namespace rex::graphics {
++
++// FIFO between one producer and one worker thread that executes the jobs in order. Push blocks while `capacity` jobs
++// are waiting, so a worker that falls behind stalls the producer instead of growing the queue. The cancel predicates
++// let the producer stop waiting (device loss); the worker keeps taking jobs, so a full queue always drains.
++template <typename Job>
++class BoundedSubmissionQueue {
++ public:
++  explicit BoundedSubmissionQueue(size_t capacity) : capacity_(capacity ? capacity : 1) {}
++
++  // False, with the job not queued, once stopped or when `cancelled` holds while the queue is full.
++  template <typename Cancelled>
++  bool Push(Job job, Cancelled&& cancelled) {
++    {
++      std::unique_lock<std::mutex> lock(mutex_);
++      progress_cv_.wait(lock, [&] { return stop_ || jobs_.size() < capacity_ || cancelled(); });
++      if (stop_ || jobs_.size() >= capacity_) {
++        return false;
++      }
++      jobs_.push_back(std::move(job));
++      if (jobs_.size() > max_depth_) {
++        max_depth_ = jobs_.size();
++      }
++      ++pushed_;
++    }
++    work_cv_.notify_one();
++    return true;
++  }
++
++  // Worker: waits for the next job. False once stopped with nothing left, so everything queued before Stop still runs.
++  bool Pop(Job& job) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    work_cv_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
++    if (jobs_.empty()) {
++      return false;
++    }
++    job = std::move(jobs_.front());
++    jobs_.pop_front();
++    busy_ = true;
++    lock.unlock();
++    // A slot is free: a producer blocked on a full queue continues while this job executes.
++    progress_cv_.notify_all();
++    return true;
++  }
++
++  // Worker: the job taken by Pop is done.
++  void Finish() {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      busy_ = false;
++      ++finished_;
++    }
++    progress_cv_.notify_all();
++  }
++
++  // Waits until every queued job is finished, or `cancelled` holds when the worker makes progress.
++  template <typename Cancelled>
++  void Drain(Cancelled&& cancelled) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    progress_cv_.wait(lock, [&] { return (jobs_.empty() && !busy_) || cancelled(); });
++  }
++
++  void Stop() {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      stop_ = true;
++    }
++    work_cv_.notify_all();
++    progress_cv_.notify_all();
++  }
++
++  // Re-evaluates the cancel predicates of waiting producers after their condition changed elsewhere.
++  void WakeWaiters() {
++    { std::lock_guard<std::mutex> lock(mutex_); }
++    progress_cv_.notify_all();
++  }
++
++  // After the worker has exited, before a new one starts.
++  void Restart() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    stop_ = false;
++    busy_ = false;
++  }
++
++  size_t size() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return jobs_.size();
++  }
++  size_t capacity() const { return capacity_; }
++  size_t max_depth() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return max_depth_;
++  }
++  uint64_t pushed() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return pushed_;
++  }
++  uint64_t finished() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return finished_;
++  }
++
++ private:
++  const size_t capacity_;
++  mutable std::mutex mutex_;
++  std::condition_variable work_cv_;
++  std::condition_variable progress_cv_;
++  std::deque<Job> jobs_;
++  size_t max_depth_ = 0;
++  uint64_t pushed_ = 0;
++  uint64_t finished_ = 0;
++  bool busy_ = false;
++  bool stop_ = false;
++};
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/pipeline/render_target/cache.h b/include/rex/graphics/pipeline/render_target/cache.h
+--- a/include/rex/graphics/pipeline/render_target/cache.h
++++ b/include/rex/graphics/pipeline/render_target/cache.h
+@@ -21,6 +21,7 @@
+ #include <fmt/format.h>
+ 
+ #include <rex/assert.h>
++#include <rex/graphics/draw_state_memo.h>
+ #include <rex/graphics/pipeline/shader/shader.h>
+ #include <rex/graphics/pipeline/texture/cache.h>
+ #include <rex/graphics/register_file.h>
+@@ -616,6 +617,7 @@
+   void AddDeferredResolve(const DeferredResolve& resolve, TextureCache& texture_cache);
+   // Writes the memory of one deferred resolve from its texture.
+   virtual bool MaterializeDeferredResolve(const DeferredResolve&) { return false; }
++  void WriteDeferredResolve(const DeferredResolve& resolve);
+   TextureCache& deferred_resolve_texture_cache() const { return *deferred_resolve_texture_cache_; }
+ 
+   // Sets up the needed render targets and transfers to perform a clear in a
+@@ -773,13 +775,7 @@
+   std::map<uint32_t, OwnershipRange> ownership_ranges_;
+   // Incremented on every change of ownership_ranges_.
+   uint64_t ownership_generation_ = 1;
+-  // The ownership claims of the last Update that made them, in EDRAM base order, and
+-  // ownership_generation_ right after them.
+-  uint64_t ownership_memo_generation_ = 0;
+-  uint32_t ownership_memo_count_ = 0;
+-  RenderTargetKey ownership_memo_keys_[1 + xenos::kMaxColorRenderTargets];
+-  uint32_t ownership_memo_start_tiles_[1 + xenos::kMaxColorRenderTargets];
+-  uint32_t ownership_memo_length_tiles_[1 + xenos::kMaxColorRenderTargets];
++  OwnershipClaimMemo<RenderTargetKey, 1 + xenos::kMaxColorRenderTargets> ownership_memo_;
+ 
+   // Render targets actually used by the draw call with the last successful
+   // update. 0 is depth, color starting from 1, nullptr if not bound.
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -26,6 +26,7 @@
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/graphics_system.h>
+ #include <rex/graphics/pipeline/texture/info.h>
++#include <rex/graphics/register_write_ranges.h>
+ #include <rex/graphics/sampler_info.h>
+ #include <rex/graphics/wait_reg_mem.h>
+ #include <rex/graphics/xenos.h>
+@@ -115,38 +116,6 @@
+ 
+ const std::bitset<RegisterFile::kRegisterCount> kKnownRegisters = BuildKnownRegisterSet();
+ 
+-// Writes to these only store the value. WriteRegister has side effects for the scratch registers,
+-// COHER_STATUS_HOST and the gamma ramp ports, and the backends for the shader constants.
+-bool IsSideEffectFreeRegisterRange(uint32_t first_index, uint32_t last_index) {
+-  static_assert(XE_GPU_REG_DC_LUT_30_COLOR == XE_GPU_REG_DC_LUT_RW_INDEX + 3);
+-  auto overlaps = [&](uint32_t first, uint32_t last) {
+-    return first_index <= last && last_index >= first;
+-  };
+-  return first_index <= last_index && last_index < RegisterFile::kRegisterCount &&
+-         !overlaps(XE_GPU_REG_SHADER_CONSTANT_000_X, XE_GPU_REG_SHADER_CONSTANT_LOOP_31) &&
+-         !overlaps(XE_GPU_REG_SCRATCH_REG0, XE_GPU_REG_SCRATCH_REG7) &&
+-         !overlaps(XE_GPU_REG_COHER_STATUS_HOST, XE_GPU_REG_COHER_STATUS_HOST) &&
+-         !overlaps(XE_GPU_REG_DC_LUT_RW_INDEX, XE_GPU_REG_DC_LUT_30_COLOR);
+-}
+-
+-// Runs of these only store values (the backends invalidate constant buffers
+-// for the constant spans), so they can be copied as a block. Shorter runs are
+-// cheaper one register at a time.
+-bool IsBulkWritableRegisterRange(uint32_t first_index, uint32_t count) {
+-  constexpr uint32_t kMinBulkRegisterCount = 3;
+-  if (count < kMinBulkRegisterCount) {
+-    return false;
+-  }
+-  uint32_t last_index = first_index + count - 1;
+-  return IsSideEffectFreeRegisterRange(first_index, last_index) ||
+-         (first_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+-          last_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) ||
+-         (first_index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
+-          last_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) ||
+-         (first_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+-          last_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31);
+-}
+-
+ }  // namespace
+ 
+ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
+diff --git a/src/graphics/shared_memory.cpp b/src/graphics/shared_memory.cpp
+--- a/src/graphics/shared_memory.cpp
++++ b/src/graphics/shared_memory.cpp
+@@ -17,6 +17,7 @@
+ #include <rex/assert.h>
+ #include <rex/bit.h>
+ #include <rex/dbg.h>
++#include <rex/graphics/page_bitmap.h>
+ #include <rex/graphics/shared_memory.h>
+ #include <rex/math.h>
+ #include <rex/memory.h>
+@@ -360,24 +361,9 @@
+         return false;
+       }
+     }
+-    uint32_t page_first = start >> page_size_log2_;
+-    uint32_t page_last = last >> page_size_log2_;
+-    uint32_t block_first = page_first >> 6;
+-    uint32_t block_last = page_last >> 6;
+-    for (uint32_t block = block_first; block <= block_last; ++block) {
+-      uint64_t needed = UINT64_MAX;
+-      if (block == block_first) {
+-        needed &= ~((uint64_t(1) << (page_first & 63)) - 1);
+-      }
+-      if (block == block_last && (page_last & 63) != 63) {
+-        needed &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+-      }
+-      uint64_t valid =
+-          std::atomic_ref<uint64_t>(const_cast<uint64_t&>(system_page_flags_valid_[block]))
+-              .load(std::memory_order_acquire);
+-      if ((valid & needed) != needed) {
+-        return false;
+-      }
++    if (!AreBitmapBitsSetAcquire(system_page_flags_valid_.data(), start >> page_size_log2_,
++                                 last >> page_size_log2_)) {
++      return false;
+     }
+   }
+   return true;
+@@ -566,19 +552,10 @@
+     }
+   }
+ 
++  // AreRangesValidLockFree reads the valid bits without the lock.
++  ClearBitmapRangeRelease(system_page_flags_valid_.data(), page_first, page_last);
+   for (uint32_t i = block_first; i <= block_last; ++i) {
+-    uint64_t invalidate_bits = UINT64_MAX;
+-    if (i == block_first) {
+-      invalidate_bits &= ~((uint64_t(1) << (page_first & 63)) - 1);
+-    }
+-    if (i == block_last && (page_last & 63) != 63) {
+-      invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+-    }
+-    // AreRangesValidLockFree reads this without the lock.
+-    std::atomic_ref<uint64_t> valid(system_page_flags_valid_[i]);
+-    valid.store(valid.load(std::memory_order_relaxed) & ~invalidate_bits,
+-                std::memory_order_release);
+-    system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
++    system_page_flags_valid_and_gpu_written_[i] &= ~BitmapWordMask(i, page_first, page_last);
+   }
+ 
+   FireWatches(page_first, page_last, false);
+diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
+--- a/src/graphics/pipeline/render_target/cache.cpp
++++ b/src/graphics/pipeline/render_target/cache.cpp
+@@ -19,7 +19,9 @@
+ 
+ #include <rex/assert.h>
+ #include <rex/cvar.h>
++#include <rex/graphics/deferred_writeback.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/page_bitmap.h>
+ #include <rex/graphics/pipeline/render_target/cache.h>
+ #include <rex/graphics/register_file.h>
+ #include <rex/graphics/registers.h>
+@@ -350,22 +352,7 @@
+ 
+ void RenderTargetCache::SetEdramTilesDirty(uint32_t start_tiles, uint32_t length_tiles,
+                                            bool dirty) {
+-  uint32_t end_tiles =
+-      (start_tiles & (xenos::kEdramTileCount - 1)) + std::min(length_tiles, xenos::kEdramTileCount);
+-  start_tiles &= xenos::kEdramTileCount - 1;
+-  auto apply = [&](uint32_t first, uint32_t last) {
+-    while (first < last) {
+-      uint32_t count = std::min(64 - (first & 63), last - first);
+-      uint64_t mask = (count == 64 ? ~uint64_t(0) : ((uint64_t(1) << count) - 1)) << (first & 63);
+-      uint64_t& word = edram_dirty_tiles_[first >> 6];
+-      word = dirty ? (word | mask) : (word & ~mask);
+-      first += count;
+-    }
+-  };
+-  apply(start_tiles, std::min(end_tiles, xenos::kEdramTileCount));
+-  if (end_tiles > xenos::kEdramTileCount) {
+-    apply(0, end_tiles - xenos::kEdramTileCount);
+-  }
++  SetBitmapRangeWrapping(edram_dirty_tiles_, xenos::kEdramTileCount, start_tiles, length_tiles, dirty);
+ }
+ 
+ void RenderTargetCache::InitializeCommon() {
+@@ -438,14 +425,6 @@
+   ResetAccumulatedRenderTargets();
+ }
+ 
+-namespace {
+-bool GuestRangesOverlap(uint32_t start_a, uint32_t length_a, uint32_t start_b, uint32_t length_b) {
+-  start_a &= 0x1FFFFFFF;
+-  start_b &= 0x1FFFFFFF;
+-  return start_a < start_b + length_b && start_b < start_a + length_a;
+-}
+-}  // namespace
+-
+ RenderTargetCache::DeferredResolve RenderTargetCache::GetResolveWrites(
+     const draw_util::ResolveInfo& resolve_info, draw_util::ResolveCopyShaderIndex copy_shader,
+     const draw_util::ResolveCopyShaderConstants& constants, uint32_t group_count_x,
+@@ -474,22 +453,23 @@
+ }
+ 
+ void RenderTargetCache::PrepareResolveDestination(const DeferredResolve& writes) {
+-  for (size_t i = 0; i < deferred_resolves_.size();) {
+-    DeferredResolve resolve = deferred_resolves_[i];
+-    if (!GuestRangesOverlap(resolve.extent_start, resolve.extent_length, writes.extent_start,
+-                            writes.extent_length)) {
+-      ++i;
+-      continue;
+-    }
+-    deferred_resolves_[i] = deferred_resolves_.back();
+-    deferred_resolves_.pop_back();
+-    deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
+-    if (resolve.WritesSameAs(writes)) {
+-      continue;
+-    }
+-    if (!MaterializeDeferredResolve(resolve)) {
+-      REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
+-    }
++  TakePendingWritebacks(
++      deferred_resolves_,
++      [&](const DeferredResolve& resolve) {
++        return GuestRangesOverlap(resolve.extent_start, resolve.extent_length, writes.extent_start,
++                                  writes.extent_length);
++      },
++      [&](const DeferredResolve& resolve) {
++        deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
++        if (!resolve.WritesSameAs(writes)) {
++          WriteDeferredResolve(resolve);
++        }
++      });
++}
++
++void RenderTargetCache::WriteDeferredResolve(const DeferredResolve& resolve) {
++  if (!MaterializeDeferredResolve(resolve)) {
++    REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
+   }
+ }
+ 
+@@ -502,36 +482,28 @@
+ }
+ 
+ void RenderTargetCache::MaterializeDeferredResolves(uint32_t start, uint32_t length) {
+-  for (size_t i = 0; i < deferred_resolves_.size();) {
+-    DeferredResolve resolve = deferred_resolves_[i];
+-    if (!GuestRangesOverlap(resolve.extent_start, resolve.extent_length, start, length)) {
+-      ++i;
+-      continue;
+-    }
+-    deferred_resolves_[i] = deferred_resolves_.back();
+-    deferred_resolves_.pop_back();
+-    deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
+-    if (!MaterializeDeferredResolve(resolve)) {
+-      REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
+-    }
+-  }
++  TakePendingWritebacks(
++      deferred_resolves_,
++      [&](const DeferredResolve& resolve) {
++        return GuestRangesOverlap(resolve.extent_start, resolve.extent_length, start, length);
++      },
++      [&](const DeferredResolve& resolve) {
++        deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
++        WriteDeferredResolve(resolve);
++      });
+ }
+ 
+ void RenderTargetCache::MaterializeStaleDeferredResolves() {
+   ++deferred_resolve_frame_;
+-  for (size_t i = 0; i < deferred_resolves_.size();) {
+-    DeferredResolve resolve = deferred_resolves_[i];
+-    if (resolve.frame + 1 >= deferred_resolve_frame_) {
+-      ++i;
+-      continue;
+-    }
+-    deferred_resolves_[i] = deferred_resolves_.back();
+-    deferred_resolves_.pop_back();
+-    deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
+-    if (!MaterializeDeferredResolve(resolve)) {
+-      REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
+-    }
+-  }
++  TakePendingWritebacks(
++      deferred_resolves_,
++      [&](const DeferredResolve& resolve) {
++        return IsWritebackStale(resolve.frame, deferred_resolve_frame_);
++      },
++      [&](const DeferredResolve& resolve) {
++        deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
++        WriteDeferredResolve(resolve);
++      });
+ }
+ 
+ bool RenderTargetCache::Update(bool is_rasterization_done,
+@@ -835,20 +807,18 @@
+   // The claimed extents do not overlap (each ends before the next base), so if the previous update
+   // claimed exactly the same ones and the ownership has not changed since, claiming them again
+   // would change nothing and need no transfers.
+-  bool ownership_memo_hit = false;
+-  if (!interlock_barrier_only && REXCVAR_GET(gpu_draw_state_memo) &&
+-      ownership_memo_generation_ == ownership_generation_ &&
+-      ownership_memo_count_ == edram_bases_sorted_count) {
+-    ownership_memo_hit = true;
+-    for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
+-      if (ownership_memo_keys_[i] != rt_keys[edram_bases_sorted[i].second] ||
+-          ownership_memo_start_tiles_[i] != rt_skipped_tiles[i] ||
+-          ownership_memo_length_tiles_[i] != rt_lengths_tiles[i] - rt_skipped_tiles[i]) {
+-        ownership_memo_hit = false;
+-        break;
+-      }
+-    }
+-  }
++  RenderTargetKey claim_keys[1 + xenos::kMaxColorRenderTargets];
++  uint32_t claim_start_tiles[1 + xenos::kMaxColorRenderTargets];
++  uint32_t claim_length_tiles[1 + xenos::kMaxColorRenderTargets];
++  for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
++    claim_keys[i] = rt_keys[edram_bases_sorted[i].second];
++    claim_start_tiles[i] = rt_skipped_tiles[i];
++    claim_length_tiles[i] = rt_lengths_tiles[i] - rt_skipped_tiles[i];
++  }
++  bool ownership_memo_hit =
++      !interlock_barrier_only && REXCVAR_GET(gpu_draw_state_memo) &&
++      ownership_memo_.Matches(ownership_generation_, edram_bases_sorted_count, claim_keys,
++                              claim_start_tiles, claim_length_tiles);
+   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
+     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
+     uint32_t rt_bit_index = rt_base_index.second;
+@@ -862,13 +832,8 @@
+     last_update_used_length_tiles_[rt_bit_index] = rt_lengths_tiles[i] - rt_skipped_tiles[i];
+   }
+   if (!interlock_barrier_only && !ownership_memo_hit) {
+-    for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
+-      ownership_memo_keys_[i] = rt_keys[edram_bases_sorted[i].second];
+-      ownership_memo_start_tiles_[i] = rt_skipped_tiles[i];
+-      ownership_memo_length_tiles_[i] = rt_lengths_tiles[i] - rt_skipped_tiles[i];
+-    }
+-    ownership_memo_count_ = edram_bases_sorted_count;
+-    ownership_memo_generation_ = ownership_generation_;
++    ownership_memo_.Store(ownership_generation_, edram_bases_sorted_count, claim_keys,
++                          claim_start_tiles, claim_length_tiles);
+   }
+ 
+   if (interlock_barrier_only) {

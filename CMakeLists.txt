@@ -123,6 +123,18 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_gpu_stability_tests COMMAND iron_man_2_gpu_stability_tests)
     set_tests_properties(iron_man_2_gpu_stability_tests PROPERTIES LABELS "gpu-stability" TIMEOUT 120)
 
+    add_executable(iron_man_2_gpu_performance_tests tests/gpu_performance_tests.cpp)
+    target_include_directories(iron_man_2_gpu_performance_tests PRIVATE tests "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include"
+        "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
+    target_compile_definitions(iron_man_2_gpu_performance_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_PATCH_DIR=\"${PROJECT_SOURCE_DIR}/patches/rexglue-sdk\""
+        "IM2_SDK_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src\""
+        "IM2_RUNTIME_FILE=\"$<TARGET_FILE_NAME:rex::runtime>\"")
+    target_link_libraries(iron_man_2_gpu_performance_tests PRIVATE rex::runtime Threads::Threads)
+    add_test(NAME iron_man_2_gpu_performance_tests COMMAND iron_man_2_gpu_performance_tests)
+    set_tests_properties(iron_man_2_gpu_performance_tests PROPERTIES LABELS "gpu-performance" TIMEOUT 180)
+
     add_executable(iron_man_2_audio_xma_tests tests/audio_xma_tests.cpp)
     target_include_directories(iron_man_2_audio_xma_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include")
     target_compile_options(iron_man_2_audio_xma_tests PRIVATE -mssse3)
@@ -172,7 +184,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -192,4 +204,5 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
     im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests)
+    im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests)
 endif()
