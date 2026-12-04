@@ -5,6 +5,14 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(WIN32)
+    set(IM2_SDK_DIR "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64")
+else()
+    set(IM2_SDK_DIR "${PROJECT_SOURCE_DIR}/tools/rexglue/linux-amd64")
+endif()
+list(APPEND CMAKE_PREFIX_PATH "${IM2_SDK_DIR}")
+find_package(rexglue 0.10.0 EXACT REQUIRED CONFIG PATHS "${IM2_SDK_DIR}" NO_DEFAULT_PATH)
+
 find_package(Threads REQUIRED)
 add_library(iron_man_2_installer STATIC
     src/content_fs.cpp
@@ -63,4 +71,11 @@ if(BUILD_TESTING)
     target_link_libraries(iron_man_2_offline_save_tests PRIVATE rex::runtime Threads::Threads)
     add_test(NAME iron_man_2_offline_save_tests COMMAND iron_man_2_offline_save_tests)
     set_tests_properties(iron_man_2_offline_save_tests PROPERTIES LABELS "offline-save;profile;achievement" TIMEOUT 60)
+
+    add_executable(iron_man_2_physical_heap_stress tests/physical_heap_stress.cpp)
+    target_include_directories(iron_man_2_physical_heap_stress PRIVATE "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
+    target_compile_options(iron_man_2_physical_heap_stress PRIVATE /utf-8)
+    target_link_libraries(iron_man_2_physical_heap_stress PRIVATE rex::runtime Threads::Threads)
+    add_test(NAME iron_man_2_physical_heap_stress COMMAND iron_man_2_physical_heap_stress)
+    set_tests_properties(iron_man_2_physical_heap_stress PROPERTIES LABELS "physical-heap;runtime-memory" TIMEOUT 120)
 endif()

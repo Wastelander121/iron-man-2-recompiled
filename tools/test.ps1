@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -196,6 +196,26 @@ if ($Group -in 'All', 'OfflineSave') {
     }
 }
 
+if ($Group -in 'All', 'RuntimeMemory') {
+    if (-not $BuildDir) {
+        $BuildDir = Join-Path $Root 'out/build/win-amd64-relwithdebinfo'
+    }
+    if (-not (Test-Path -LiteralPath $BuildDir)) {
+        New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
+    }
+    $BuildDir = (Resolve-Path -LiteralPath $BuildDir).Path
+    $exe = Join-Path $BuildDir 'iron_man_2_physical_heap_stress.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        Invoke-Check 'Build runtime memory tests' {
+            & cmake --build $BuildDir --target iron_man_2_physical_heap_stress
+            if ($LASTEXITCODE) { throw "Build exited with $LASTEXITCODE" }
+        }
+    }
+    Invoke-Check 'Runtime memory and physical heap stress' {
+        & ctest --test-dir $BuildDir -L 'runtime-memory' --output-on-failure --parallel 1 --no-tests=error
+        if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
+    }
+}
 $Results | Format-Table -AutoSize
 if (@($Results | Where-Object Status -eq 'FAIL').Count) { exit 1 }
 if (-not @($Results | Where-Object Status -eq 'PASS').Count) { exit 2 }
