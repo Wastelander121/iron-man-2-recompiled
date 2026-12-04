@@ -1,0 +1,295 @@
+WAIT_REG_MEM compare and poll loop and the vblank schedule move into headers the command processor, the VSync
+worker and their headless tests share. Behavior is unchanged.
+
+diff --git a/include/rex/graphics/vblank_schedule.h b/include/rex/graphics/vblank_schedule.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/graphics/vblank_schedule.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace rex::graphics {
++
++constexpr uint64_t VblankIntervalTicks(uint64_t tick_frequency, double refresh_rate_hz) {
++  return std::max(uint64_t(1), uint64_t(double(tick_frequency) / std::max(1.0, refresh_rate_hz)));
++}
++
++struct VblankStep {
++  bool fire;
++  uint64_t last_frame_time;
++};
++
++// At most one vblank per wake: after a stall the backlog is dropped instead of flooding the guest vblank interrupt.
++constexpr VblankStep AdvanceVblank(uint64_t now, uint64_t last_frame_time, uint64_t interval_ticks) {
++  if (now - last_frame_time < interval_ticks) {
++    return {false, last_frame_time};
++  }
++  last_frame_time += interval_ticks;
++  if (now - last_frame_time >= interval_ticks) {
++    last_frame_time = now;
++  }
++  return {true, last_frame_time};
++}
++
++// Host microseconds until the next vblank at the current guest time scale, 0 when it is already due.
++constexpr int64_t VblankSleepMicros(uint64_t now, uint64_t last_frame_time, uint64_t interval_ticks,
++                                    uint64_t tick_frequency, double guest_time_scalar) {
++  const uint64_t elapsed_ticks = now - last_frame_time;
++  if (elapsed_ticks >= interval_ticks) {
++    return 0;
++  }
++  const double remaining_us = double(interval_ticks - elapsed_ticks) * 1e6 / double(tick_frequency) /
++                              std::max(guest_time_scalar, 1e-3);
++  return std::clamp(int64_t(remaining_us), int64_t(1000), int64_t(100000));
++}
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/wait_reg_mem.h b/include/rex/graphics/wait_reg_mem.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/graphics/wait_reg_mem.h
+@@ -0,0 +1,64 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::graphics {
++
++// PM4 WAIT_REG_MEM compare function (wait_info bits 0-2) applied to the masked value.
++constexpr bool WaitRegMemMatches(uint32_t wait_info, uint32_t value, uint32_t mask, uint32_t ref) {
++  const uint32_t masked = value & mask;
++  switch (wait_info & 0x7) {
++    case 0x1:
++      return masked < ref;
++    case 0x2:
++      return masked <= ref;
++    case 0x3:
++      return masked == ref;
++    case 0x4:
++      return masked != ref;
++    case 0x5:
++      return masked >= ref;
++    case 0x6:
++      return masked > ref;
++    case 0x7:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// The guest wait value is a poll interval hint, so a long wait re-polls quickly before it blocks, and it never blocks
++// longer than this: not every writer of the polled word or register notifies the waiter.
++inline constexpr uint32_t kWaitRegMemYieldPolls = 16;
++inline constexpr uint32_t kWaitRegMemMaxBlockMs = 1;
++
++// Polls until the condition holds (true) or the processor stops (false). Host provides ReadValue, PollBackgroundWork,
++// Vsync, PrepareForWait, YieldThread, Block(milliseconds), SyncMemory, ReturnFromWait and Running.
++template <typename Host>
++bool WaitRegMem(Host& host, uint32_t wait_info, uint32_t ref, uint32_t mask, uint32_t wait) {
++  uint32_t unmatched_polls = 0;
++  while (!WaitRegMemMatches(wait_info, host.ReadValue(), mask, ref)) {
++    host.PollBackgroundWork();
++    if (wait >= 0x100) {
++      host.PrepareForWait();
++      if (unmatched_polls < kWaitRegMemYieldPolls || !host.Vsync()) {
++        // Without vsync the user wants it fast and dangerous.
++        host.YieldThread();
++        ++unmatched_polls;
++      } else {
++        // A notification set after the value was read is still pending, so it is not lost.
++        host.Block(kWaitRegMemMaxBlockMs);
++      }
++      host.SyncMemory();
++      host.ReturnFromWait();
++    } else {
++      host.YieldThread();
++    }
++    if (!host.Running()) {
++      return false;
++    }
++  }
++  return true;
++}
++
++}  // namespace rex::graphics
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -27,6 +27,7 @@
+ #include <rex/graphics/graphics_system.h>
+ #include <rex/graphics/pipeline/texture/info.h>
+ #include <rex/graphics/sampler_info.h>
++#include <rex/graphics/wait_reg_mem.h>
+ #include <rex/graphics/xenos.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
+@@ -1056,82 +1057,37 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+   uint32_t mask = reader->ReadAndSwap<uint32_t>();
+   uint32_t wait = reader->ReadAndSwap<uint32_t>();
+ 
+-  bool is_memory = (wait_info & 0x10) != 0;
++  struct Host {
++    CommandProcessor& cp;
++    bool is_memory;
++    uint32_t poll_reg_addr;
+ 
+-  // The guest wait value is a poll interval hint, so re-poll quickly before sleeping and never
+-  // sleep longer than 1 ms, not to delay the ring after the condition has already been met.
+-  constexpr uint32_t kYieldPollCount = 16;
+-  uint32_t unmatched_poll_count = 0;
+-  bool matched = false;
+-  do {
+-    uint32_t value = 0;
+-    if (is_memory) {
+-      value =
+-          *reinterpret_cast<uint32_t*>(memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
+-      value = xenos::GpuSwap(value, static_cast<xenos::Endian>(poll_reg_addr & 0x3));
+-    } else {
+-      value = ReadRegisterValue(poll_reg_addr);
++    uint32_t ReadValue() {
++      if (is_memory) {
++        uint32_t value =
++            *reinterpret_cast<uint32_t*>(cp.memory_->TranslatePhysical(poll_reg_addr & ~uint32_t(0x3)));
++        return xenos::GpuSwap(value, static_cast<xenos::Endian>(poll_reg_addr & 0x3));
++      }
++      uint32_t value = cp.ReadRegisterValue(poll_reg_addr);
+       if (poll_reg_addr == XE_GPU_REG_COHER_STATUS_HOST) {
+-        MakeCoherent();
+-        value = ReadRegisterValue(poll_reg_addr);
++        cp.MakeCoherent();
++        value = cp.ReadRegisterValue(poll_reg_addr);
+       }
++      return value;
+     }
+-    switch (wait_info & 0x7) {
+-      case 0x0:  // Never.
+-        matched = false;
+-        break;
+-      case 0x1:  // Less than reference.
+-        matched = (value & mask) < ref;
+-        break;
+-      case 0x2:  // Less than or equal to reference.
+-        matched = (value & mask) <= ref;
+-        break;
+-      case 0x3:  // Equal to reference.
+-        matched = (value & mask) == ref;
+-        break;
+-      case 0x4:  // Not equal to reference.
+-        matched = (value & mask) != ref;
+-        break;
+-      case 0x5:  // Greater than or equal to reference.
+-        matched = (value & mask) >= ref;
+-        break;
+-      case 0x6:  // Greater than reference.
+-        matched = (value & mask) > ref;
+-        break;
+-      case 0x7:  // Always
+-        matched = true;
+-        break;
++    void PollBackgroundWork() { cp.PollBackgroundWork(); }
++    bool Vsync() const { return REXCVAR_GET(vsync); }
++    void PrepareForWait() { cp.PrepareForWait(); }
++    void YieldThread() { rex::thread::MaybeYield(); }
++    void Block(uint32_t milliseconds) {
++      rex::thread::Wait(cp.guest_progress_event_.get(), false, std::chrono::milliseconds(milliseconds));
+     }
+-    if (!matched) {
+-      PollBackgroundWork();
+-      // Wait.
+-      if (wait >= 0x100) {
+-        PrepareForWait();
+-        if (unmatched_poll_count < kYieldPollCount || !REXCVAR_GET(vsync)) {
+-          // Without vsync the user wants it fast and dangerous.
+-          rex::thread::MaybeYield();
+-          ++unmatched_poll_count;
+-        } else {
+-          // A notification set after the value above was read is still pending, so it isn't lost.
+-          rex::thread::Wait(guest_progress_event_.get(), false, std::chrono::milliseconds(1));
+-        }
+-        rex::thread::SyncMemory();
+-        ReturnFromWait();
++    void SyncMemory() { rex::thread::SyncMemory(); }
++    void ReturnFromWait() { cp.ReturnFromWait(); }
++    bool Running() const { return cp.worker_running_; }
++  } host{*this, (wait_info & 0x10) != 0, poll_reg_addr};
+ 
+-        if (!worker_running_) {
+-          // Short-circuited exit.
+-          return false;
+-        }
+-      } else {
+-        rex::thread::MaybeYield();
+-        if (!worker_running_) {
+-          return false;
+-        }
+-      }
+-    }
+-  } while (!matched);
+-
+-  return true;
++  return WaitRegMem(host, wait_info, ref, mask, wait);
+ }
+ 
+ bool CommandProcessor::ExecutePacketType3_REG_RMW(memory::RingBuffer* reader, uint32_t packet,
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -23,6 +23,7 @@
+ #include <rex/graphics/device_loss.h>
+ #include <rex/graphics/command_processor.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/vblank_schedule.h>
+ #include <rex/kernel/xboxkrnl/video.h>
+ #include <rex/logging.h>
+ #include <rex/stream.h>
+@@ -153,36 +154,27 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
+         system::X_VIDEO_MODE video_mode;
+         kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+-        double refresh_rate_hz = std::max(1.0, double(float(video_mode.refresh_rate)));
+         uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
+         uint64_t vsync_interval_ticks =
+-            std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
++            VblankIntervalTicks(guest_tick_frequency, double(float(video_mode.refresh_rate)));
+         uint64_t no_vsync_interval_ticks = std::max(uint64_t(1), guest_tick_frequency / 1000);
+         uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
+         while (vsync_worker_running_) {
+-          uint64_t current_time = chrono::Clock::QueryGuestTickCount();
+           uint64_t interval_ticks =
+               REXCVAR_GET(vsync) ? vsync_interval_ticks : no_vsync_interval_ticks;
+-          // At most one vblank per wake: after a stall the backlog is dropped instead of flooding
+-          // the guest vblank interrupt.
+-          if (current_time - last_frame_time >= interval_ticks) {
++          VblankStep step =
++              AdvanceVblank(chrono::Clock::QueryGuestTickCount(), last_frame_time, interval_ticks);
++          last_frame_time = step.last_frame_time;
++          if (step.fire) {
+             MarkVblank();
+-            last_frame_time += interval_ticks;
+-            if (current_time - last_frame_time >= interval_ticks) {
+-              last_frame_time = current_time;
+-            }
+           }
+           // Wait for the next vblank instead of polling for it.
+-          current_time = chrono::Clock::QueryGuestTickCount();
+-          uint64_t elapsed_ticks = current_time - last_frame_time;
+-          if (elapsed_ticks >= interval_ticks) {
+-            continue;
++          int64_t sleep_us =
++              VblankSleepMicros(chrono::Clock::QueryGuestTickCount(), last_frame_time, interval_ticks,
++                                guest_tick_frequency, chrono::Clock::guest_time_scalar());
++          if (sleep_us) {
++            rex::thread::Sleep(std::chrono::microseconds(sleep_us));
+           }
+-          double remaining_us = double(interval_ticks - elapsed_ticks) * 1e6 /
+-                                double(guest_tick_frequency) /
+-                                std::max(chrono::Clock::guest_time_scalar(), 1e-3);
+-          rex::thread::Sleep(std::chrono::microseconds(
+-              std::clamp(int64_t(remaining_us), int64_t(1000), int64_t(100000))));
+         }
+         return 0;
+       }));

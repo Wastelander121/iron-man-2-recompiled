@@ -70,6 +70,7 @@ function Test-GameConfiguration($Toolchain) {
     if ([IO.File]::GetLastWriteTimeUtc((Join-Path $Root 'CMakePresets.json')) -gt [IO.File]::GetLastWriteTimeUtc($graph)) {
         return $false
     }
+    if ((Find-ForeignTool $build) -or "$($cache['CMAKE_MAKE_PROGRAM'])".Replace('/', '\') -ne $Toolchain.Ninja) { return $false }
     $expected = @{
         CMAKE_GENERATOR = 'Ninja'
         CMAKE_BUILD_TYPE = $Config
@@ -136,10 +137,15 @@ try {
             Assert-TrgRevision $trg
             Write-Host 'Game CMake configuration: current'
         } else {
-            Invoke-Native 'Game configure' {
-                & $toolchain.CMake --preset $preset -DIM2_BUILD_LAUNCHER=ON -DIM2_REQUIRE_GUEST=ON "-DIM2_TRG_LAUNCHER_DIR=$trg" `
-                    "-DIM2_REXGLUE_SDK_DIR=$sdk" -DBUILD_TESTING=OFF
+            $configure = @('--preset', $preset, '-DIM2_BUILD_LAUNCHER=ON', '-DIM2_REQUIRE_GUEST=ON', "-DIM2_TRG_LAUNCHER_DIR=$trg",
+                "-DIM2_REXGLUE_SDK_DIR=$sdk", '-DBUILD_TESTING=OFF', "-DCMAKE_MAKE_PROGRAM=$($toolchain.Ninja)")
+            # Tools found at the first configure stay cached, so a MinGW/MSYS cache is configured afresh; build outputs stay.
+            $foreign = Find-ForeignTool $build
+            if ($foreign) {
+                Write-Host "Game CMake cache uses MinGW/MSYS tools; configuring it afresh with Visual Studio Clang:`n  $foreign"
+                $configure = @('--fresh') + $configure
             }
+            Invoke-Native 'Game configure' { & $toolchain.CMake @configure }
         }
         Write-Host "Building Iron Man 2 $Config ($($jobPlan.Jobs) compile job(s), $($jobPlan.Source))..."
         Invoke-Native 'Game build and runtime staging' {

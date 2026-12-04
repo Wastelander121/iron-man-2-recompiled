@@ -119,3 +119,8 @@
 0164-thread-priority-header.patch                       windows,linux  rexruntime               marvel     shared
 0165-thread-priority-audio.patch                        windows,linux  rexruntime               marvel     shared
 0166-thread-priority-xma.patch                          windows,linux  rexruntime               marvel     shared
+0167-posix-wait-multiple-event-driven.linux.patch       linux          rexruntime               crackdown  linux-specific
+0168-write-watch-fault-poll-for-global-lock.patch       windows,linux  rexruntime               crackdown  shared
+0169-wait-reg-mem-and-vblank-helpers.patch              windows,linux  rexgpu-xenos             iron-man-2 shared
+0170-fence-wait-slices.patch                            windows,linux  rexruntime,rexgpu-xenos  iron-man-2 pair:0171
+0171-d3d12-fence-wait-slices.windows.patch              windows        rexruntime,rexgpu-xenos  iron-man-2 pair:0170

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -35,6 +35,7 @@ $CompiledGroups = @(
     @{ Groups = @('GpuStability'); Check = 'GPU stability tests'; Target = 'iron_man_2_gpu_stability_group'; Label = '^gpu-stability$'; Runtime = $true }
     @{ Groups = @('AudioXma'); Check = 'Audio XMA tests'; Target = 'iron_man_2_audio_xma_group'; Label = '^audio-xma$'; Runtime = $true }
     @{ Groups = @('CrashDiagnostics'); Check = 'Crash diagnostics tests'; Target = 'iron_man_2_crash_diagnostics_group'; Label = '^crash-diagnostics$'; Runtime = $true }
+    @{ Groups = @('CpuRuntime'); Check = 'CPU runtime, synchronization and PowerPC instruction tests'; Target = 'iron_man_2_cpu_runtime_group'; Label = '^cpu-runtime$'; Runtime = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
 $ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
@@ -70,7 +71,7 @@ if ($ReadMedia) {
     }
 }
 
-if ($Group -in 'All', 'Runtime') {
+if ($Group -in 'All', 'Runtime', 'CpuRuntime') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline
@@ -104,6 +105,37 @@ if ($Group -in 'All', 'Runtime') {
     } else {
         Write-Host 'The project SDK is absent. Installed artifacts could not be checked.'
         $Results.Add([pscustomobject]@{ Check = 'Installed runtime, GPU plugin and fingerprint'; Status = 'NOT RUN'; Seconds = 0 })
+    }
+}
+
+if ($Group -eq 'CpuRuntime') {
+    Invoke-Check 'Build directories with MinGW/MSYS tools and game build directories are refused' {
+        foreach ($config in 'relwithdebinfo', 'release') {
+            $refused = $false
+            try { [void](Resolve-TestBuildDir $Root (Join-Path $Root "out/build/$(Get-TestPlatform)-$config")) } catch { $refused = $true }
+            if (-not $refused) { throw "The test wrapper accepted the $config game build directory." }
+        }
+        $scratch = New-BuildScratch
+        try {
+            $cache = Join-Path $scratch 'CMakeCache.txt'
+            [IO.File]::WriteAllText($cache, "CMAKE_GENERATOR:INTERNAL=Ninja`nCMAKE_MAKE_PROGRAM:FILEPATH=C:/Tools/ninja.exe`n")
+            if (Find-ForeignTool $scratch) { throw 'A Visual Studio cache was reported as MinGW/MSYS.' }
+            [IO.File]::AppendAllText($cache, "CMAKE_AR:FILEPATH=C:/msys64/mingw64/bin/ar.exe`n")
+            if (-not (Find-ForeignTool $scratch)) { throw 'A MinGW/MSYS cache entry was not detected.' }
+            [IO.File]::WriteAllText($cache, "CMAKE_GENERATOR:INTERNAL=Ninja`n")
+            $detected = Join-Path $scratch 'CMakeFiles/4.0.0'
+            [void](New-Item -ItemType Directory -Path $detected)
+            [IO.File]::WriteAllText((Join-Path $detected 'CMakeCXXCompiler.cmake'), "set(CMAKE_RANLIB `"C:/msys64/mingw64/bin/ranlib.exe`")`n")
+            if (-not (Find-ForeignTool $scratch)) { throw 'MinGW/MSYS tools in the compiler detection files were not detected.' }
+        } finally {
+            Remove-BuildScratch $scratch
+        }
+    }
+
+    Invoke-Check 'Guest sources match the installed code generator' {
+        $hostPath = (Get-Process -Id $PID).Path
+        & $hostPath -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'codegen.ps1') -Check
+        if ($LASTEXITCODE) { throw "Codegen verification exited with $LASTEXITCODE" }
     }
 }
 

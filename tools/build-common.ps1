@@ -207,6 +207,23 @@ function Read-CMakeCache([string]$BuildDir) {
     return $entries
 }
 
+function Find-ForeignTool([string]$BuildDir) {
+    $files = @(Join-Path $BuildDir 'CMakeCache.txt')
+    $versions = Join-Path $BuildDir 'CMakeFiles'
+    if (Test-Path -LiteralPath $versions -PathType Container) {
+        $files += Get-ChildItem -LiteralPath $versions -Directory |
+            ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter 'CMake*Compiler.cmake' -File } |
+            ForEach-Object FullName
+    }
+    foreach ($file in $files) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        foreach ($line in [IO.File]::ReadAllLines($file)) {
+            if ($line -match '^(set\(|[^/#:=]+:[A-Z]+=).*[\\/](msys64|msys2|mingw64|mingw32|mingw)[\\/]') { return $line }
+        }
+    }
+    return $null
+}
+
 function Test-CMakeCacheTool($Cache, [string]$BuildDir, [string]$Language, [string]$Tool) {
     $key = "CMAKE_${Language}_COMPILER"
     $cached = $Cache[$key]

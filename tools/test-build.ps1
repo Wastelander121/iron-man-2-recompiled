@@ -18,24 +18,10 @@ function Resolve-TestBuildDir([string]$Root, [string]$Requested) {
         $repo.StartsWith("$full$separator", [StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to build tests in $path"
     }
+    if ((Split-Path -Leaf $full) -match '^(win|linux)-amd64-(relwithdebinfo|release|debug)$') {
+        throw "Refusing to build tests in the game build directory $full"
+    }
     return $full
-}
-
-function Find-ForeignTool([string]$BuildDir) {
-    $files = @(Join-Path $BuildDir 'CMakeCache.txt')
-    $versions = Join-Path $BuildDir 'CMakeFiles'
-    if (Test-Path -LiteralPath $versions -PathType Container) {
-        $files += Get-ChildItem -LiteralPath $versions -Directory |
-            ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter 'CMake*Compiler.cmake' -File } |
-            ForEach-Object FullName
-    }
-    foreach ($file in $files) {
-        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
-        foreach ($line in [IO.File]::ReadLines($file)) {
-            if ($line -match '^(set\(|[^/#:=]+:[A-Z]+=).*[\\/](msys64|msys2|mingw64|mingw32|mingw)[\\/]') { return $line }
-        }
-    }
-    return $null
 }
 
 function Test-TestConfiguration([string]$Root, [string]$BuildDir, $Toolchain) {

@@ -1,0 +1,75 @@
+# vcmpbfp bounds compare (IM2 0161, upstream ab61f2e6): NaN in either operand is out of both bounds.
+test_vcmpbfp_nan_1:
+  #_ REGISTER_IN v4 [7FC00000, 40A00000, 40A00000, 40A00000]
+  #_ REGISTER_IN v5 [40A00000, 40A00000, 40A00000, 40A00000]
+  vcmpbfp. v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [C0000000, 00000000, 00000000, 00000000]
+  #_ REGISTER_OUT r3 0x00000000
+
+test_vcmpbfp_nan_2:
+  #_ REGISTER_IN v4 [40A00000, 40A00000, 40A00000, 40A00000]
+  #_ REGISTER_IN v5 [7FC00000, 40A00000, 40A00000, 40A00000]
+  vcmpbfp. v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [C0000000, 00000000, 00000000, 00000000]
+  #_ REGISTER_OUT r3 0x00000000
+
+test_vcmpbfp_nan_3:
+  #_ REGISTER_IN v4 [7FC00000, FFC00001, 7F800001, FFA00000]
+  #_ REGISTER_IN v5 [40A00000, 40A00000, 40A00000, 40A00000]
+  vcmpbfp. v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [C0000000, C0000000, C0000000, C0000000]
+  #_ REGISTER_OUT r3 0x00000000
+
+test_vcmpbfp_out_1:
+  #_ REGISTER_IN v4 [40E00000, 40E00000, 40E00000, 40E00000]
+  #_ REGISTER_IN v5 [40A00000, 40A00000, 40A00000, 40A00000]
+  vcmpbfp. v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [80000000, 80000000, 80000000, 80000000]
+  #_ REGISTER_OUT r3 0x00000000
+
+test_vcmpbfp_out_2:
+  #_ REGISTER_IN v4 [C0E00000, C0E00000, C0E00000, C0E00000]
+  #_ REGISTER_IN v5 [40A00000, 40A00000, 40A00000, 40A00000]
+  vcmpbfp. v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [40000000, 40000000, 40000000, 40000000]
+  #_ REGISTER_OUT r3 0x00000000
+
+# Exact bounds and signed zeros are inside: CR6 reports all in bounds.
+test_im2_vcmpbfp_edges_in:
+  #_ REGISTER_IN v4 [80000000, 00000000, 40A00000, C0A00000]
+  #_ REGISTER_IN v5 [00000000, 80000000, 40A00000, 40A00000]
+  vcmpbfp. v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [00000000, 00000000, 00000000, 00000000]
+  #_ REGISTER_OUT r3 0x00000020
+
+# Infinite operands and a negative bound.
+test_im2_vcmpbfp_inf:
+  #_ REGISTER_IN v4 [7F800000, FF800000, 00000000, 3F800000]
+  #_ REGISTER_IN v5 [7F800000, 7F800000, BF800000, 40A00000]
+  vcmpbfp. v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [00000000, 00000000, C0000000, 00000000]
+  #_ REGISTER_OUT r3 0x00000000
+
+# Non-record form leaves CR6 untouched.
+test_im2_vcmpbfp_no_record:
+  #_ REGISTER_IN v4 [7FC00000, 40E00000, C0E00000, 00000000]
+  #_ REGISTER_IN v5 [40A00000, 40A00000, 40A00000, 40A00000]
+  vcmpbfp v3, v4, v5
+  mfocrf r3, 2  # cr6
+  blr
+  #_ REGISTER_OUT v3 [C0000000, 80000000, 40000000, 00000000]
+  #_ REGISTER_OUT r3 0x00000000

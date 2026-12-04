@@ -130,6 +130,16 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_audio_xma_tests COMMAND iron_man_2_audio_xma_tests)
     set_tests_properties(iron_man_2_audio_xma_tests PROPERTIES LABELS "audio-xma" TIMEOUT 120)
 
+    add_executable(iron_man_2_cpu_runtime_tests tests/cpu_runtime_tests.cpp tests/cpu_runtime_guest_lock.cpp)
+    target_include_directories(iron_man_2_cpu_runtime_tests PRIVATE tests "${PROJECT_SOURCE_DIR}/generated/default"
+        "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include")
+    target_link_libraries(iron_man_2_cpu_runtime_tests PRIVATE rex::runtime Threads::Threads)
+    rexglue_apply_target_settings(iron_man_2_cpu_runtime_tests)
+    add_test(NAME iron_man_2_cpu_runtime_tests COMMAND iron_man_2_cpu_runtime_tests)
+    set_tests_properties(iron_man_2_cpu_runtime_tests PROPERTIES LABELS "cpu-runtime" TIMEOUT 180)
+
+    include(cmake/PpcInstructionTests.cmake)
+
     # Every crash-diagnostics test runs headless and writes only inside its own temporary directory.
     function(im2_add_diagnostics_test name)
         add_executable(${name} ${ARGN})
@@ -162,7 +172,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -181,4 +191,5 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_gpu_stability_group iron_man_2_gpu_stability_tests)
     im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
+    im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests)
 endif()
