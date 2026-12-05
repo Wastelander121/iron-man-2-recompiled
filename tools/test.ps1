@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -42,6 +42,7 @@ $CompiledGroups = @(
     @{ Groups = @('LauncherParity'); Check = 'Launcher pages, settings, graphics card, Skip intro and in-game readouts'; Target = 'iron_man_2_launcher_parity_group'; Label = '^launcher-parity$'; Runtime = $true }
     @{ Groups = @('LauncherRobustness'); Check = 'Launcher pacing, first frame, graphics detection and recovery, displays, placement, F11 and lifecycle'; Target = 'iron_man_2_launcher_robustness_group'; Label = '^launcher-robustness$'; Runtime = $true }
     @{ Groups = @('SavesProfilesAchievements'); Check = 'Saves, sign-in, profile settings, achievements, user_data migration and offline services'; Target = 'iron_man_2_saves_profiles_achievements_group'; Label = '^saves-profiles-achievements$'; Runtime = $true }
+    @{ Groups = @('UpdaterHardening'); Check = 'Updater releases, checksums, downloads, ZIP safety, install transaction, recovery and helper'; Target = 'iron_man_2_updater_hardening_group'; Label = '^updater-hardening$'; Runtime = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
 $ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
@@ -77,7 +78,7 @@ if ($ReadMedia) {
     }
 }
 
-if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements') {
+if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline

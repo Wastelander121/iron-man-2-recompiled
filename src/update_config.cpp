@@ -75,7 +75,7 @@ trg::update::UpdateConfig MakeUpdateConfig(const std::filesystem::path& install_
     return "IronMan2Recompiled-v" + version.CoreString() + "-windows-x64.zip";
   };
   config.checksum_asset_name = [](const SemanticVersion& version) {
-    return "IronMan2Recompiled-v" + version.CoreString() + "-windows-x64.sha256";
+    return "IronMan2Recompiled-v" + version.CoreString() + "-windows-x64.zip.sha256";
   };
   config.restart_executable = install_dir / "iron_man_2.exe";
   config.required_staged_files = {"iron_man_2.exe",
@@ -91,7 +91,7 @@ trg::update::UpdateConfig MakeUpdateConfig(const std::filesystem::path& install_
     return "IronMan2Recompiled-v" + version.CoreString() + "-x86_64.AppImage";
   };
   config.checksum_asset_name = [](const SemanticVersion& version) {
-    return "IronMan2Recompiled-v" + version.CoreString() + "-x86_64.sha256";
+    return "IronMan2Recompiled-v" + version.CoreString() + "-x86_64.AppImage.sha256";
   };
   std::filesystem::path appimage;
   if (trg::update::HasOriginalAppImage(appimage)) {

@@ -1,17 +1,21 @@
 #include "updater/update_controller.h"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include <trg/download.h>
 
 #include "updater/sha256.h"
 #include "updater/update_job.h"
+#include "updater/update_journal.h"
 #include "updater/update_paths.h"
 #include "updater/update_platform.h"
 #include "updater/update_zip.h"
@@ -26,14 +30,34 @@ struct UpdateController::CheckOutcome {
   bool ignored = false;
   bool up_to_date = false;
   bool available = false;
+  bool no_release = false;
+};
+
+struct UpdateController::DownloadShared {
+  enum Phase { kDownloading, kVerifying, kPreparing };
+  std::atomic<int> phase{kDownloading};
+  std::mutex mutex;
+  std::filesystem::path staging_root;
+  std::string sha256;
+};
+
+struct UpdateController::Background {
+  std::atomic<bool> stop{false};
+  std::atomic<bool> done{false};
+  std::mutex mutex;
+  std::filesystem::path recovery_workspace;
 };
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
 constexpr long long kMaxDownloadBytes = 1ll << 30;
-constexpr int kCheckTimeoutMs = 30000;
-constexpr int kDownloadTimeoutMs = 30 * 60 * 1000;
+constexpr int kAttemptCheckTimeoutMs = 30000;
+constexpr int kAttemptChecksumTimeoutMs = 20000;
 constexpr long long kMaxReleaseJsonBytes = 4ll << 20;
+constexpr std::uintmax_t kSpaceMargin = 64ull << 20;
+constexpr const char* kCancelled = "The update was cancelled.";
 
 bool IsAllowedHost(const UpdateConfig& config, std::string_view url) {
   return config.url_filter ? config.url_filter(std::string(url)) : UrlHostAllowed(url, config.allowed_hosts);
@@ -44,7 +68,13 @@ bool IsAllowedDownload(const UpdateConfig& config, std::string_view url) {
                            : UrlAllowed(url, config.allowed_hosts, config.download_url_prefix);
 }
 
-trg::HttpOptions HttpOptionsFor(const UpdateConfig& config, const char* operation, int total_timeout_ms, long long max_bytes) {
+void Log(const UpdateConfig& config, std::string_view text) {
+  if (config.log) {
+    config.log(text);
+  }
+}
+
+trg::HttpOptions HttpOptionsFor(const UpdateConfig& config, const char* operation, long long max_bytes) {
   trg::HttpOptions options;
   options.user_agent = config.user_agent;
   options.operation = operation;
@@ -56,13 +86,67 @@ trg::HttpOptions HttpOptionsFor(const UpdateConfig& config, const char* operatio
   };
   options.connect_timeout_ms = config.connect_timeout_ms;
   options.receive_timeout_ms = config.receive_timeout_ms;
-  options.total_timeout_ms = total_timeout_ms;
   options.max_bytes = max_bytes;
   options.headers = {
       {"Accept", "application/vnd.github+json"},
       {"X-GitHub-Api-Version", "2022-11-28"},
   };
   return options;
+}
+
+long long RemainingMs(Clock::time_point deadline) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+}
+
+// Sleeps in short slices so Cancel and shutdown are seen at once; false when cancelled.
+bool Backoff(trg::Task& task, long long delay_ms) {
+  const Clock::time_point until = Clock::now() + std::chrono::milliseconds(delay_ms);
+  while (Clock::now() < until) {
+    if (task.cancelled()) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp<long long>(RemainingMs(until), 1, 25)));
+  }
+  return !task.cancelled();
+}
+
+using Attempt = std::function<std::string(trg::HttpOptions& options)>;
+
+// One request, tried again after transient failures. Each attempt gets what is left of `deadline`; a Retry-After
+// longer than the policy allows, or past the deadline, ends the retries instead of waiting.
+std::string WithRetries(trg::Task& task, const UpdateConfig& config, trg::HttpOptions options, int attempt_timeout_ms,
+                        Clock::time_point deadline, trg::HttpReport& report, const Attempt& attempt) {
+  std::string error;
+  const int attempts = std::max(config.max_attempts, 1);
+  for (int number = 1;; ++number) {
+    const long long remaining = RemainingMs(deadline);
+    if (remaining <= 0) {
+      return error.empty() ? std::string("The server took too long to answer.") : error;
+    }
+    report = {};
+    options.report = &report;
+    options.total_timeout_ms = int(std::min<long long>(attempt_timeout_ms, remaining));
+    error = attempt(options);
+    if (error.empty() || task.cancelled() || report.cancelled || !report.transient || number >= attempts) {
+      return task.cancelled() ? std::string(kCancelled) : error;
+    }
+    long long delay = std::min<long long>(std::int64_t(config.retry_base_delay_ms) << std::min(number - 1, 10),
+                                          config.retry_max_delay_ms);
+    if (report.retry_after_ms >= 0) {
+      if (report.retry_after_ms > config.retry_max_delay_ms) {
+        return error;
+      }
+      delay = std::max(delay, report.retry_after_ms);
+    }
+    if (delay >= RemainingMs(deadline)) {
+      return error;
+    }
+    Log(config, std::string("update ") + options.operation + ": retrying in " + std::to_string(delay) +
+                    " ms (attempt " + std::to_string(number + 1) + " of " + std::to_string(attempts) + ")");
+    if (!Backoff(task, delay)) {
+      return kCancelled;
+    }
+  }
 }
 
 bool ReadTextFile(const std::filesystem::path& path, std::string& text, std::string& error) {
@@ -81,10 +165,13 @@ bool ReadTextFile(const std::filesystem::path& path, std::string& text, std::str
   return true;
 }
 
-void Log(const UpdateConfig& config, std::string_view text) {
-  if (config.log) {
-    config.log(text);
+std::uintmax_t FreeSpace(const UpdateConfig& config, const std::filesystem::path& path) {
+  if (config.free_space) {
+    return config.free_space(path).value_or(0);
   }
+  std::error_code ec;
+  const std::filesystem::space_info info = std::filesystem::space(path, ec);
+  return ec ? 0 : info.available;
 }
 
 void RemoveUpdateWorkspace(const std::filesystem::path& path) noexcept {
@@ -94,14 +181,21 @@ void RemoveUpdateWorkspace(const std::filesystem::path& path) noexcept {
   }
 }
 
-void CleanupStaleWorkspaces() {
+bool SameInstall(const std::filesystem::path& a, const std::filesystem::path& b) {
+  return !a.empty() && PathIsWithin(a, b) && PathIsWithin(b, a);
+}
+
+// Old workspaces go after a day, except one whose journal says an install may have been cut short: that one is
+// reported, because its backup holds the only copy of the replaced files.
+void ScanWorkspaces(const std::atomic<bool>& stop, const std::filesystem::path& install_dir,
+                    std::filesystem::path& recovery) {
   std::error_code ec;
   const std::filesystem::path root = std::filesystem::temp_directory_path(ec);
   if (ec || root.empty()) {
     return;
   }
   const auto cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
-  for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+  for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end && !stop; it.increment(ec)) {
     const std::string name = Utf8Path(it->path().filename());
     if (!name.starts_with(kWorkspacePrefix)) {
       continue;
@@ -109,6 +203,14 @@ void CleanupStaleWorkspaces() {
     const std::filesystem::file_status status = it->symlink_status(ec);
     if (ec || !std::filesystem::is_directory(status)) {
       ec.clear();
+      continue;
+    }
+    if (!IsTerminal(ReadJournalState(it->path()))) {
+      std::string error;
+      const std::optional<UpdateJob> job = ReadUpdateJob(it->path() / "job.txt", error);
+      if (job && SameInstall(job->install_dir, install_dir) && recovery.empty()) {
+        recovery = it->path();
+      }
       continue;
     }
     const std::filesystem::file_time_type modified = it->last_write_time(ec);
@@ -136,6 +238,75 @@ std::string DownloadExtension(const std::string& asset_name) {
   return extension;
 }
 
+std::string ExpectedChecksum(trg::Task& task, const UpdateConfig& config, const ReleaseAsset& asset,
+                             const std::optional<ReleaseAsset>& checksum_asset, Clock::time_point deadline,
+                             std::string& expected) {
+  if (config.sha256_override && !config.sha256_override->empty()) {
+    if (!IsValidSha256(*config.sha256_override)) {
+      return "The update test checksum is not valid.";
+    }
+    expected = NormalizeSha256(*config.sha256_override);
+    return {};
+  }
+  if (const std::optional<std::string> digest = asset.sha256(); digest) {
+    expected = *digest;
+    return {};
+  }
+  if (!checksum_asset) {
+    return "The release does not provide a trusted SHA-256 checksum.";
+  }
+  std::string checksum;
+  trg::HttpReport report;
+  std::string error = WithRetries(task, config, HttpOptionsFor(config, "checksum", 64ll << 10),
+                                  kAttemptChecksumTimeoutMs, deadline, report, [&](trg::HttpOptions& options) {
+                                    checksum.clear();
+                                    return trg::HttpGet(checksum_asset->download_url, checksum, &task, options);
+                                  });
+  if (!error.empty()) {
+    return error;
+  }
+  if (const std::optional<std::string> checksum_digest = checksum_asset->sha256(); checksum_digest) {
+    if (Sha256Hex(checksum) != *checksum_digest) {
+      return "The published checksum file does not match its own digest.";
+    }
+  }
+  const std::optional<std::string> parsed = ParseSha256File(checksum, asset.name);
+  if (!parsed) {
+    return "The published checksum file has no single SHA-256 for " + asset.name + ".";
+  }
+  expected = *parsed;
+  return {};
+}
+
+std::string PrepareZip(trg::Task& task, const UpdateConfig& config, const std::filesystem::path& download_path,
+                       const std::filesystem::path& staging_path, const std::filesystem::path& manifest_path,
+                       std::filesystem::path& content_root) {
+  std::string error;
+  const std::function<bool()> cancelled = [&task] { return task.cancelled(); };
+  if (!ExtractZip(download_path, staging_path, ZipLimits{}, error, cancelled)) {
+    return error;
+  }
+  if (!ResolveStagingRoot(staging_path, config.required_staged_files, content_root, error) ||
+      !ValidateStaging(content_root, config.required_staged_files, error)) {
+    return error;
+  }
+  const std::vector<std::string> files = ListStagingFiles(content_root, error);
+  if (!error.empty()) {
+    return error;
+  }
+  std::vector<std::string> hashes;
+  for (const std::string& file : files) {
+    if (task.cancelled()) {
+      return kCancelled;
+    }
+    hashes.push_back(Sha256FileHex(content_root / PathFromUtf8(file), error));
+    if (hashes.back().empty()) {
+      return error;
+    }
+  }
+  return WriteManifest(manifest_path, files, hashes, error) ? std::string() : error;
+}
+
 }  // namespace
 
 UpdateController::WorkspaceCleanup::~WorkspaceCleanup() {
@@ -144,8 +315,24 @@ UpdateController::WorkspaceCleanup::~WorkspaceCleanup() {
   }
 }
 
-UpdateController::UpdateController(UpdateConfig config) : config_(std::move(config)) {
-  CleanupStaleWorkspaces();
+UpdateController::UpdateController(UpdateConfig config)
+    : config_(std::move(config)), background_(std::make_shared<Background>()) {
+  // Listing the temporary folder can take long; on the UI thread it would delay the launcher's first frame.
+  background_thread_ = std::thread([background = background_, hook = config_.workspace_cleanup,
+                                    install_dir = config_.install_dir] {
+    try {
+      std::filesystem::path recovery;
+      if (hook) {
+        hook();
+      } else {
+        ScanWorkspaces(background->stop, install_dir, recovery);
+      }
+      const std::lock_guard<std::mutex> lock(background->mutex);
+      background->recovery_workspace = recovery;
+    } catch (...) {
+    }
+    background->done = true;
+  });
   snapshot_.current_version = config_.current_version;
   snapshot_.install_supported = config_.install_supported;
   snapshot_.install_unsupported_reason = config_.install_unsupported_reason;
@@ -158,19 +345,26 @@ UpdateController::UpdateController(UpdateConfig config) : config_(std::move(conf
 }
 
 UpdateController::~UpdateController() {
+  background_->stop = true;
   task_.Cancel();
+  if (background_thread_.joinable()) {
+    background_thread_.join();
+  }
 }
 
 void UpdateController::StartCheck(bool manual) {
   if (!current_version_ || task_kind_ != TaskKind::kNone) {
     return;
   }
-  if (snapshot_.state == UpdateState::kAvailable || snapshot_.state == UpdateState::kDownloading ||
-      snapshot_.state == UpdateState::kVerifying || snapshot_.state == UpdateState::kReadyToRestart ||
-      snapshot_.state == UpdateState::kNoUpdate) {
-    return;
+  switch (snapshot_.state) {
+    case UpdateState::kIdle:
+    case UpdateState::kFailed:
+    case UpdateState::kCancelled:
+      break;
+    default:
+      return;
   }
-  if (snapshot_.state == UpdateState::kChecking) {
+  if (snapshot_.state == UpdateState::kFailed && retry_kind_ != RetryKind::kCheck) {
     return;
   }
 
@@ -180,6 +374,7 @@ void UpdateController::StartCheck(bool manual) {
   snapshot_.progress = -1.0f;
   snapshot_.retry_available = false;
   snapshot_.retry_check = false;
+  snapshot_.cancel_available = manual;
   retry_kind_ = RetryKind::kCheck;
   check_outcome_ = std::make_shared<CheckOutcome>();
   task_kind_ = TaskKind::kCheck;
@@ -198,8 +393,18 @@ void UpdateController::StartCheck(bool manual) {
       if (!IsAllowedHost(config, config.releases_url)) {
         return std::string("The update address is not secure.");
       }
-      error = trg::HttpGet(config.releases_url, json, &task,
-                           HttpOptionsFor(config, "release metadata", kCheckTimeoutMs, kMaxReleaseJsonBytes));
+      trg::HttpReport report;
+      const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(config.check_deadline_ms);
+      error = WithRetries(task, config, HttpOptionsFor(config, "release metadata", kMaxReleaseJsonBytes),
+                          kAttemptCheckTimeoutMs, deadline, report, [&](trg::HttpOptions& options) {
+                            json.clear();
+                            return trg::HttpGet(config.releases_url, json, &task, options);
+                          });
+      // GitHub answers 404 for "latest" while a repository has no published stable release.
+      if (!error.empty() && report.status == 404 && !task.cancelled()) {
+        outcome->no_release = true;
+        return std::string();
+      }
       if (!error.empty()) {
         return error;
       }
@@ -218,12 +423,12 @@ void UpdateController::StartCheck(bool manual) {
       outcome->up_to_date = true;
       return std::string();
     }
-    if (!config.asset_name) {
-      return std::string("The updater has no package name for this build.");
-    }
-    const std::string name = config.asset_name(release->version);
+    const std::string name = config.asset_name ? config.asset_name(release->version) : std::string();
     if (name.empty()) {
       return std::string("The updater has no package name for this build.");
+    }
+    if (CountAssets(*release, name) > 1) {
+      return "The latest release lists " + name + " more than once.";
     }
     const ReleaseAsset* asset = FindAsset(*release, name);
     if (!asset) {
@@ -236,15 +441,17 @@ void UpdateController::StartCheck(bool manual) {
       return std::string("The update package has an invalid size.");
     }
     outcome->asset = *asset;
-    if (config.checksum_asset_name) {
-      const std::string checksum_name = config.checksum_asset_name(release->version);
-      if (!checksum_name.empty()) {
-        if (const ReleaseAsset* found = FindAsset(*release, checksum_name); found) {
-          if (!IsAllowedDownload(config, found->download_url)) {
-            return std::string("The checksum address is not secure.");
-          }
-          outcome->checksum_asset = *found;
+    const std::string checksum_name =
+        config.checksum_asset_name ? config.checksum_asset_name(release->version) : std::string();
+    if (!checksum_name.empty()) {
+      if (CountAssets(*release, checksum_name) > 1) {
+        return "The latest release lists " + checksum_name + " more than once.";
+      }
+      if (const ReleaseAsset* found = FindAsset(*release, checksum_name); found) {
+        if (!IsAllowedDownload(config, found->download_url)) {
+          return std::string("The checksum address is not secure.");
         }
+        outcome->checksum_asset = *found;
       }
     }
     outcome->available = true;
@@ -264,15 +471,34 @@ void UpdateController::FailCheck(std::string error, bool manual) {
     return;
   }
   snapshot_.state = UpdateState::kIdle;
+  snapshot_.cancel_available = false;
   Log(config_, "Update check failed: " + error);
 }
 
 void UpdateController::FinishCheck(trg::Task::State state, const std::string& error) {
   const bool manual = snapshot_.manual_check;
   snapshot_.manual_check = false;
+  snapshot_.cancel_available = false;
   const std::shared_ptr<CheckOutcome> outcome = std::move(check_outcome_);
-  if (state == trg::Task::State::kFailed || state == trg::Task::State::kCancelled || !outcome) {
+  if (state == trg::Task::State::kCancelled) {
+    snapshot_.state = UpdateState::kIdle;
+    Log(config_, "Update check cancelled");
+    return;
+  }
+  if (state == trg::Task::State::kFailed || !outcome) {
     FailCheck(error.empty() ? "The update check failed." : error, manual);
+    return;
+  }
+  if (outcome->no_release) {
+    release_.reset();
+    asset_.reset();
+    checksum_asset_.reset();
+    snapshot_.state = UpdateState::kNoUpdate;
+    snapshot_.no_release = true;
+    snapshot_.progress = -1.0f;
+    snapshot_.error.clear();
+    snapshot_.retry_available = false;
+    Log(config_, "No release has been published yet; " + snapshot_.current_version + " is the newest version");
     return;
   }
   if (!outcome->release) {
@@ -296,9 +522,12 @@ void UpdateController::FinishCheck(trg::Task::State state, const std::string& er
   checksum_asset_ = std::move(outcome->checksum_asset);
   snapshot_.state = UpdateState::kAvailable;
   snapshot_.latest_version = release_->version.ToString();
-  snapshot_.release_url =
-      IsAllowedHost(config_, release_->html_url) ? release_->html_url : std::string();
+  snapshot_.release_url = IsAllowedHost(config_, release_->html_url) ? release_->html_url : std::string();
+  snapshot_.release_notes = release_->notes;
+  snapshot_.stable_channel = !release_->prerelease;
   snapshot_.asset_name = asset_->name;
+  snapshot_.bytes_total = asset_->size;
+  snapshot_.bytes_received = 0;
   snapshot_.progress = -1.0f;
   snapshot_.error.clear();
   snapshot_.retry_available = false;
@@ -307,6 +536,10 @@ void UpdateController::FinishCheck(trg::Task::State state, const std::string& er
 
 void UpdateController::StartDownload() {
   if (task_kind_ != TaskKind::kNone || !release_ || !asset_) {
+    return;
+  }
+  if (snapshot_.state != UpdateState::kAvailable && snapshot_.state != UpdateState::kCancelled &&
+      !(snapshot_.state == UpdateState::kFailed && retry_kind_ == RetryKind::kDownload)) {
     return;
   }
   if (!config_.install_supported) {
@@ -321,111 +554,90 @@ void UpdateController::StartDownload() {
     Fail(error, RetryKind::kDownload, false);
     return;
   }
+  // The archive, its unpacked copy and the backup of the replaced files all live in the workspace.
+  const std::uintmax_t needed =
+      asset_->size * (config_.package_kind == UpdatePackageKind::kZip ? 4 : 1) + kSpaceMargin;
+  if (FreeSpace(config_, workspace_) < needed) {
+    CleanupWorkspace();
+    Fail("There is not enough free disk space to download the update.", RetryKind::kDownload, false);
+    return;
+  }
   download_path_ = workspace_ / ("update" + DownloadExtension(asset_->name));
   staging_path_ = workspace_ / "staging";
   backup_path_ = workspace_ / "backup";
   manifest_path_ = workspace_ / "manifest.txt";
-  staging_root_ = std::make_shared<std::filesystem::path>();
-  worker_phase_ = 0;
+  download_ = std::make_shared<DownloadShared>();
   snapshot_.state = UpdateState::kDownloading;
   snapshot_.progress = 0.0f;
+  snapshot_.bytes_received = 0;
+  snapshot_.bytes_total = asset_->size;
   snapshot_.error.clear();
   snapshot_.retry_available = false;
+  snapshot_.cancel_available = true;
   task_kind_ = TaskKind::kDownload;
 
-  const UpdateConfig config = config_;
-  const ReleaseAsset asset = *asset_;
-  const std::optional<ReleaseAsset> checksum_asset = checksum_asset_;
-  const std::filesystem::path download_path = download_path_;
-  const std::filesystem::path staging_path = staging_path_;
-  const std::filesystem::path manifest_path = manifest_path_;
-  const std::shared_ptr<std::filesystem::path> staging_root = staging_root_;
-
-  const bool started = task_.Start("Downloading update...", [this, config, asset, checksum_asset, download_path,
-                                                               staging_path, manifest_path, staging_root](trg::Task& task) {
-    std::string expected;
-    if (config.sha256_override && !config.sha256_override->empty()) {
-      if (!IsValidSha256(*config.sha256_override)) {
-        return std::string("The update test checksum is not valid.");
-      }
-      expected = NormalizeSha256(*config.sha256_override);
-    } else if (const std::optional<std::string> digest = asset.sha256(); digest) {
-      expected = *digest;
-    } else if (checksum_asset) {
-      std::string checksum;
-      std::string error = trg::HttpGet(checksum_asset->download_url, checksum, &task,
-                                       HttpOptionsFor(config, "checksum", 20000, 64ll << 10));
-      if (!error.empty()) {
-        return error;
-      }
-      if (const std::optional<std::string> checksum_digest = checksum_asset->sha256(); checksum_digest) {
-        if (Sha256Hex(checksum) != *checksum_digest) {
-          return std::string("The published checksum file does not match its own digest.");
+  const bool started = task_.Start(
+      "Downloading update...", [config = config_, asset = *asset_, checksum_asset = checksum_asset_,
+                                download_path = download_path_, staging_path = staging_path_,
+                                manifest_path = manifest_path_, shared = download_](trg::Task& task) {
+        const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(config.download_deadline_ms);
+        std::string expected;
+        std::string error = ExpectedChecksum(task, config, asset, checksum_asset, deadline, expected);
+        if (!error.empty()) {
+          return error;
         }
-      }
-      const std::optional<std::string> parsed = ParseSha256File(checksum);
-      if (!parsed) {
-        return std::string("The published checksum file is not valid.");
-      }
-      expected = *parsed;
-    } else {
-      return std::string("The release does not provide a trusted SHA-256 checksum.");
-    }
 
-    trg::HttpOptions download_options = HttpOptionsFor(config, "update package", kDownloadTimeoutMs, kMaxDownloadBytes);
-    download_options.progress_total = static_cast<long long>(asset.size);
-    download_options.max_bytes = static_cast<long long>(asset.size) + (1ll << 20);
-    std::string error = trg::DownloadFile(task, asset.download_url, Utf8Path(download_path), download_options);
-    if (!error.empty()) {
-      return error;
-    }
+        trg::HttpOptions options = HttpOptionsFor(config, "update package", static_cast<long long>(asset.size));
+        options.progress_total = static_cast<long long>(asset.size);
+        trg::HttpReport report;
+        error = WithRetries(task, config, options, config.download_deadline_ms, deadline, report,
+                            [&](trg::HttpOptions& attempt) {
+                              return trg::DownloadFile(task, asset.download_url, Utf8Path(download_path), attempt);
+                            });
+        if (!error.empty()) {
+          return error;
+        }
 
-    std::error_code ec;
-    const std::uintmax_t size = std::filesystem::file_size(download_path, ec);
-    if (ec || size != asset.size) {
-      return std::string("The update download is incomplete.");
-    }
-    std::string hash_error;
-    const std::string actual = Sha256FileHex(download_path, hash_error);
-    if (actual.empty()) {
-      return hash_error;
-    }
-    if (actual != expected) {
-      return std::string("The downloaded update does not match its SHA-256 checksum.");
-    }
+        shared->phase = DownloadShared::kVerifying;
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(download_path, ec);
+        if (ec || size != asset.size) {
+          return std::string("The update download is incomplete.");
+        }
+        const bool signature = config.package_kind == UpdatePackageKind::kZip ? HasZipSignature(download_path)
+                                                                              : HasElfX86_64Signature(download_path);
+        if (!signature) {
+          return std::string("The downloaded file is not an update package for this platform.");
+        }
+        task.Progress(0, static_cast<long long>(size));
+        const std::string actual = Sha256FileHex(download_path, error, [&task, size](std::uint64_t done) {
+          task.Progress(static_cast<long long>(done), static_cast<long long>(size));
+          return !task.cancelled();
+        });
+        if (actual.empty()) {
+          return error;
+        }
+        if (actual != expected) {
+          return std::string("The downloaded update does not match its SHA-256 checksum.");
+        }
+        {
+          const std::lock_guard<std::mutex> lock(shared->mutex);
+          shared->sha256 = actual;
+        }
 
-    worker_phase_ = 1;
-    if (config.package_kind == UpdatePackageKind::kZip) {
-      ZipLimits limits;
-      if (!ExtractZip(download_path, staging_path, limits, error)) {
-        return error;
-      }
-      std::filesystem::path content_root;
-      if (!ResolveStagingRoot(staging_path, config.required_staged_files, content_root, error)) {
-        return error;
-      }
-      if (!ValidateStaging(content_root, config.required_staged_files, error)) {
-        return error;
-      }
-      const std::vector<std::string> files = ListStagingFiles(content_root, error);
-      if (!error.empty()) {
-        return error;
-      }
-      *staging_root = content_root;
-      std::ofstream manifest(manifest_path, std::ios::binary | std::ios::trunc);
-      if (!manifest) {
-        return std::string("Cannot write the update manifest.");
-      }
-      for (const std::string& file : files) {
-        manifest << file << '\n';
-      }
-      manifest.close();
-      if (!manifest) {
-        return std::string("Cannot write the update manifest.");
-      }
-    }
-    return std::string();
-  });
+        if (config.package_kind == UpdatePackageKind::kZip) {
+          shared->phase = DownloadShared::kPreparing;
+          task.Progress(0, 0);
+          std::filesystem::path content_root;
+          error = PrepareZip(task, config, download_path, staging_path, manifest_path, content_root);
+          if (!error.empty()) {
+            return error;
+          }
+          const std::lock_guard<std::mutex> lock(shared->mutex);
+          shared->staging_root = content_root;
+        }
+        return task.cancelled() ? std::string(kCancelled) : std::string();
+      });
   if (!started) {
     task_kind_ = TaskKind::kNone;
     CleanupWorkspace();
@@ -435,22 +647,43 @@ void UpdateController::StartDownload() {
 
 void UpdateController::FinishDownload(trg::Task::State state, const std::string& error) {
   snapshot_.manual_check = false;
+  snapshot_.cancel_available = false;
+  if (state == trg::Task::State::kCancelled) {
+    CleanupWorkspace();
+    snapshot_.state = UpdateState::kCancelled;
+    snapshot_.progress = -1.0f;
+    snapshot_.bytes_received = 0;
+    snapshot_.error.clear();
+    snapshot_.retry_available = true;
+    retry_kind_ = RetryKind::kDownload;
+    Log(config_, "Update download cancelled");
+    return;
+  }
   if (state != trg::Task::State::kDone || !error.empty()) {
     CleanupWorkspace();
     Fail(error.empty() ? "The update download failed." : error, RetryKind::kDownload, false);
     return;
   }
-  if (config_.package_kind == UpdatePackageKind::kZip && staging_root_ && !staging_root_->empty()) {
-    staging_path_ = *staging_root_;
+  {
+    const std::lock_guard<std::mutex> lock(download_->mutex);
+    if (config_.package_kind == UpdatePackageKind::kZip && !download_->staging_root.empty()) {
+      staging_path_ = download_->staging_root;
+    }
   }
   snapshot_.state = UpdateState::kReadyToRestart;
   snapshot_.progress = 1.0f;
+  snapshot_.bytes_received = snapshot_.bytes_total;
   snapshot_.error.clear();
   snapshot_.retry_available = false;
+  snapshot_.cancel_available = true;
   Log(config_, "Update downloaded and verified: " + snapshot_.latest_version);
 }
 
 bool UpdateController::Retry() {
+  if (snapshot_.state == UpdateState::kCancelled) {
+    StartDownload();
+    return false;
+  }
   if (snapshot_.state != UpdateState::kFailed) {
     return false;
   }
@@ -468,6 +701,9 @@ bool UpdateController::Retry() {
 }
 
 bool UpdateController::BeginInstall() {
+  if (task_kind_ != TaskKind::kNone || install_started_) {
+    return false;
+  }
   if (snapshot_.state != UpdateState::kReadyToRestart &&
       !(snapshot_.state == UpdateState::kFailed && retry_kind_ == RetryKind::kInstall)) {
     return false;
@@ -478,6 +714,15 @@ bool UpdateController::BeginInstall() {
                           ? "Automatic installation is not available in this build."
                           : config_.install_unsupported_reason;
     snapshot_.retry_available = false;
+    return false;
+  }
+  std::string expected;
+  if (download_) {
+    const std::lock_guard<std::mutex> lock(download_->mutex);
+    expected = download_->sha256;
+  }
+  if (expected.empty() || workspace_.empty()) {
+    Fail("The prepared update is missing. Download it again.", RetryKind::kDownload, false);
     return false;
   }
 
@@ -502,16 +747,18 @@ bool UpdateController::BeginInstall() {
     job.restart_arguments = config_.restart_arguments;
     job.log_file = workspace_ / "trg-updater.log";
     const std::filesystem::path job_file = workspace_ / "job.txt";
-    cleanup_.enabled = false;
     if (!WriteUpdateJob(job_file, job, error)) {
       Fail(error, RetryKind::kInstall, false);
       return false;
     }
+    cleanup_.enabled = false;
     if (!LaunchUpdateHelper(helper, job_file, error)) {
+      cleanup_.enabled = true;
       Fail(error, RetryKind::kInstall, false);
       return false;
     }
     install_started_ = true;
+    snapshot_.cancel_available = false;
     Log(config_, "Update helper started");
     return true;
 #else
@@ -520,20 +767,91 @@ bool UpdateController::BeginInstall() {
 #endif
   }
 
-  if (!ApplyAppImageUpdate(download_path_, config_.appimage_path, config_.restart_arguments, error)) {
+  if (!ApplyAppImageUpdate(download_path_, config_.appimage_path, config_.restart_arguments, expected, error)) {
     Fail(error, RetryKind::kInstall, false);
     return false;
   }
+  install_started_ = true;
   Log(config_, "Updated AppImage started");
   return true;
 }
 
+void UpdateController::ShowRecovery() {
+  if (recovery_shown_ || task_kind_ != TaskKind::kNone || install_started_ || !background_->done) {
+    return;
+  }
+  std::filesystem::path workspace;
+  {
+    const std::lock_guard<std::mutex> lock(background_->mutex);
+    workspace = background_->recovery_workspace;
+  }
+  recovery_shown_ = true;
+  if (workspace.empty()) {
+    return;
+  }
+  recovery_workspace_ = workspace;
+  const JournalState journal = ReadJournalState(workspace);
+  snapshot_.state = journal == JournalState::kOpen ? UpdateState::kRecoveryAvailable : UpdateState::kRecoveryFailed;
+  snapshot_.error = journal == JournalState::kOpen
+                        ? "An earlier update was interrupted. Restore the previous version before playing."
+                        : "An earlier update could not be undone. Reinstall the game files from the release page.";
+  snapshot_.retry_available = false;
+  snapshot_.cancel_available = false;
+  Log(config_, "Interrupted update found: " + Utf8Path(workspace.filename()));
+}
+
+bool UpdateController::BeginRecovery() {
+  if (snapshot_.state != UpdateState::kRecoveryAvailable || recovery_workspace_.empty() || install_started_) {
+    return false;
+  }
+#ifdef _WIN32
+  std::string error;
+  const std::filesystem::path job_file = recovery_workspace_ / "job.txt";
+  const std::filesystem::path helper = recovery_workspace_ / "trg-updater.exe";
+  if (!IsRegularFile(helper)) {
+    std::error_code ec;
+    std::filesystem::copy_file(config_.install_dir / "trg-updater.exe", helper,
+                               std::filesystem::copy_options::overwrite_existing, ec);
+  }
+  std::optional<UpdateJob> job = ReadUpdateJob(job_file, error);
+  if (job) {
+    job->parent_pid = CurrentProcessId();
+  }
+  if (!job || !WriteUpdateJob(job_file, *job, error) || !LaunchUpdateHelper(helper, job_file, error, true)) {
+    snapshot_.state = UpdateState::kRecoveryFailed;
+    snapshot_.error = error.empty() ? "The update helper could not start." : error;
+    Log(config_, "Update recovery could not start: " + snapshot_.error);
+    return false;
+  }
+  install_started_ = true;
+  Log(config_, "Update recovery helper started");
+  return true;
+#else
+  snapshot_.state = UpdateState::kRecoveryFailed;
+  snapshot_.error = "The update helper is only used on Windows.";
+  return false;
+#endif
+}
+
 void UpdateController::Cancel() {
-  task_.Cancel();
+  if (task_.running()) {
+    task_.Cancel();
+    return;
+  }
+  if (snapshot_.state == UpdateState::kReadyToRestart && !install_started_) {
+    CleanupWorkspace();
+    download_.reset();
+    snapshot_.state = UpdateState::kAvailable;
+    snapshot_.progress = -1.0f;
+    snapshot_.bytes_received = 0;
+    snapshot_.cancel_available = false;
+    Log(config_, "Prepared update discarded");
+  }
 }
 
 void UpdateController::Poll() {
   if (task_kind_ == TaskKind::kNone) {
+    ShowRecovery();
     return;
   }
   if (task_.running()) {
@@ -541,9 +859,15 @@ void UpdateController::Poll() {
       snapshot_.state = UpdateState::kChecking;
       snapshot_.progress = task_.fraction();
     } else {
-      snapshot_.state = worker_phase_.load(std::memory_order_acquire) == 0 ? UpdateState::kDownloading
-                                                                            : UpdateState::kVerifying;
+      const int phase = download_->phase.load(std::memory_order_acquire);
+      snapshot_.state = phase == DownloadShared::kDownloading ? UpdateState::kDownloading
+                        : phase == DownloadShared::kVerifying ? UpdateState::kVerifying
+                                                              : UpdateState::kPreparing;
       snapshot_.progress = task_.fraction();
+      if (phase == DownloadShared::kDownloading && snapshot_.progress >= 0.0f) {
+        snapshot_.bytes_received =
+            std::min<std::uint64_t>(snapshot_.bytes_total, std::uint64_t(double(snapshot_.progress) * double(snapshot_.bytes_total)));
+      }
     }
     return;
   }
@@ -566,6 +890,7 @@ void UpdateController::Fail(std::string error, RetryKind retry, bool check_failu
   snapshot_.progress = -1.0f;
   snapshot_.retry_available = true;
   snapshot_.retry_check = check_failure;
+  snapshot_.cancel_available = false;
   retry_kind_ = retry;
   Log(config_, "Update error: " + snapshot_.error);
 }
@@ -600,13 +925,15 @@ bool UpdateController::MakeWorkspace(std::string& error) {
     error = "Cannot find a free temporary folder for the update.";
     return false;
   }
+#if !defined(_WIN32)
+  // /tmp is shared: other users must not swap the staged files before the install.
+  std::filesystem::permissions(workspace, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace,
+                               ec);
+#endif
   std::filesystem::create_directories(workspace / "staging", ec);
-  if (ec) {
-    RemoveUpdateWorkspace(workspace);
-    error = "Cannot create the update workspace.";
-    return false;
+  if (!ec) {
+    std::filesystem::create_directories(workspace / "backup", ec);
   }
-  std::filesystem::create_directories(workspace / "backup", ec);
   if (ec) {
     RemoveUpdateWorkspace(workspace);
     error = "Cannot create the update workspace.";
@@ -628,7 +955,6 @@ void UpdateController::CleanupWorkspace() {
   staging_path_.clear();
   backup_path_.clear();
   manifest_path_.clear();
-  staging_root_.reset();
   cleanup_.path.clear();
   cleanup_.enabled = false;
 }

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -25,7 +26,9 @@ class Sha256 {
 };
 
 std::string Sha256Hex(std::string_view data);
-std::string Sha256FileHex(const std::filesystem::path& path, std::string& error);
+// `progress` gets the bytes read so far after each chunk; returning false stops with an empty result.
+std::string Sha256FileHex(const std::filesystem::path& path, std::string& error,
+                          const std::function<bool(std::uint64_t)>& progress = {});
 
 bool IsValidSha256(std::string_view text);
 std::string NormalizeSha256(std::string_view text);

@@ -118,6 +118,7 @@ add_library(iron_man_2_launcher STATIC
     src/updater/third_party/miniz/miniz.c
     src/updater/update_controller.cpp
     src/updater/update_job.cpp
+    src/updater/update_journal.cpp
     src/updater/update_platform.cpp
     src/updater/update_ui.cpp
     src/updater/update_zip.cpp
@@ -160,6 +161,7 @@ if(WIN32)
         src/updater/install_transaction.cpp
         src/updater/sha256.cpp
         src/updater/update_job.cpp
+        src/updater/update_journal.cpp
         src/updater/update_paths.cpp
         src/updater/update_platform.cpp)
     target_include_directories(trg-updater PRIVATE src)

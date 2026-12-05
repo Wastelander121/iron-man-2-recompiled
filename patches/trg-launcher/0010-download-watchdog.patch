@@ -1,8 +1,8 @@
 diff --git a/include/trg/download.h b/include/trg/download.h
-index d024a63..bf1734b 100644
+index d024a63..bd9da9c 100644
 --- a/include/trg/download.h
 +++ b/include/trg/download.h
-@@ -16,19 +16,40 @@ struct HttpHeader {
+@@ -16,19 +16,41 @@ struct HttpHeader {
    std::string value;
  };
  
@@ -18,6 +18,7 @@ index d024a63..bf1734b 100644
 +  bool cancelled = false;
 +  bool interrupted = false;      // the connection dropped or the body ended early
 +  bool transient = false;        // worth trying again later
++  long long retry_after_ms = -1;  // the answer's Retry-After in seconds, -1 when absent or a date
 +};
 +
  struct HttpOptions {
@@ -46,7 +47,7 @@ index d024a63..bf1734b 100644
  };
  
  // GETs `url` (following redirects) into `out`. When `task` is given it reports
-@@ -36,7 +57,8 @@ struct HttpOptions {
+@@ -36,7 +58,8 @@ struct HttpOptions {
  std::string HttpGet(const std::string& url, std::string& out, Task* task = nullptr,
                      const HttpOptions& options = {});
  
@@ -57,7 +58,7 @@ index d024a63..bf1734b 100644
                           const HttpOptions& options = {});
  
 diff --git a/src/download.cpp b/src/download.cpp
-index 365c226..143d7ec 100644
+index 365c226..a1ed662 100644
 --- a/src/download.cpp
 +++ b/src/download.cpp
 @@ -1,13 +1,16 @@
@@ -114,7 +115,7 @@ index 365c226..143d7ec 100644
  bool ValidHeader(const HttpHeader& header) {
    if (header.name.empty()) {
      return false;
-@@ -55,67 +81,197 @@ bool ValidOptions(const HttpOptions& options) {
+@@ -55,67 +81,215 @@ bool ValidOptions(const HttpOptions& options) {
    return true;
  }
  
@@ -254,10 +255,6 @@ index 365c226..143d7ec 100644
 -  out.clear();
 -  if (!ValidOptions(options)) {
 -    return "The request headers are not valid.";
--  }
--  if (!options.allow_url) {
--    std::string unused;
--    return GetOnce(url, out, task, options, true, unused);
 +long long ElapsedMs(Clock::time_point since) {
 +  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - since).count();
 +}
@@ -265,17 +262,42 @@ index 365c226..143d7ec 100644
 +void LogResult(const HttpOptions& options, const HttpReport& report, const char* outcome, Clock::time_point started) {
 +  if (!options.log) {
 +    return;
++  }
++  options.log("http " + (options.operation.empty() ? std::string("request") : options.operation) + ": " + outcome +
++              " host=" + report.host + " status=" + std::to_string(report.status) +
++              " error=" + std::to_string(report.system_error) + " bytes=" + std::to_string(report.bytes) + "/" +
++              std::to_string(report.expected) + " redirects=" + std::to_string(report.redirects) +
++              " elapsed_ms=" + std::to_string(ElapsedMs(started)));
++}
++
++long long ParseRetryAfter(std::string value) {
++  while (!value.empty() && (value.back() == ' ' || value.back() == '\r' || value.back() == '\t')) {
++    value.pop_back();
+   }
+-  if (!options.allow_url) {
+-    std::string unused;
+-    return GetOnce(url, out, task, options, true, unused);
++  const size_t start = value.find_first_not_of(" \t");
++  if (start == std::string::npos || value.size() - start > 9) {
++    return -1;
    }
 -  std::string current = url;
 -  for (int hop = 0; hop <= kMaxRedirects; ++hop) {
 -    if (!options.allow_url(current)) {
 -      out.clear();
 -      return "The download address is not allowed.";
-+  options.log("http " + (options.operation.empty() ? std::string("request") : options.operation) + ": " + outcome +
-+              " host=" + report.host + " status=" + std::to_string(report.status) +
-+              " error=" + std::to_string(report.system_error) + " bytes=" + std::to_string(report.bytes) + "/" +
-+              std::to_string(report.expected) + " redirects=" + std::to_string(report.redirects) +
-+              " elapsed_ms=" + std::to_string(ElapsedMs(started)));
++  long long seconds = 0;
++  for (size_t i = start; i < value.size(); ++i) {
++    if (value[i] < '0' || value[i] > '9') {
++      return -1;
+     }
+-    std::string redirect;
+-    std::string error = GetOnce(current, out, task, options, false, redirect);
+-    if (!error.empty() || redirect.empty()) {
+-      return error;
++    seconds = seconds * 10 + (value[i] - '0');
++  }
++  return std::min<long long>(seconds, 24 * 3600) * 1000;
 +}
 +
 +std::string StatusError(HttpReport& report) {
@@ -307,28 +329,24 @@ index 365c226..143d7ec 100644
 +    if (options.allow_url && !options.allow_url(current.Origin() + current.target)) {
 +      error = kNotAllowed;
 +      break;
-     }
--    std::string redirect;
--    std::string error = GetOnce(current, out, task, options, false, redirect);
--    if (!error.empty() || redirect.empty()) {
--      return error;
++    }
 +    std::string location;
 +    const Hop hop = fetch(current, current.SameOrigin(first), error, location);
 +    if (hop == Hop::kDone) {
 +      error.clear();
++      break;
++    }
++    if (hop == Hop::kFailed) {
 +      break;
      }
 -    current = ResolveLocation(current, redirect);
 -    if (current.empty()) {
 -      out.clear();
 -      return "The server sent an invalid redirect.";
-+    if (hop == Hop::kFailed) {
-+      break;
-     }
 +    if (report.redirects >= options.max_redirects) {
 +      error = kTooManyRedirects;
 +      break;
-+    }
+     }
 +    ParsedUrl next;
 +    if (!ParseUrl(ResolveLocation(current, location), next)) {
 +      error = kBadAddress;
@@ -353,7 +371,7 @@ index 365c226..143d7ec 100644
  #if defined(_WIN32)
  
  namespace {
-@@ -146,127 +302,286 @@ std::string Narrow(const std::wstring& text) {
+@@ -146,127 +320,287 @@ std::string Narrow(const std::wstring& text) {
    return narrow;
  }
  
@@ -398,7 +416,7 @@ index 365c226..143d7ec 100644
 +
 +  Watchdog(Task* task, Clock::time_point total_deadline) : task_(task), total_deadline_(total_deadline) {
 +    thread_ = std::thread([this] { Run(); });
-   }
++  }
 +  ~Watchdog() {
 +    {
 +      std::lock_guard<std::mutex> lock(mutex_);
@@ -483,7 +501,7 @@ index 365c226..143d7ec 100644
 +    report.timed_out = true;
 +    report.transient = true;
 +    return kTooSlow;
-+  }
+   }
 +  if (receiving) {
 +    report.interrupted = true;
 +    report.transient = true;
@@ -578,10 +596,14 @@ index 365c226..143d7ec 100644
 +    return Hop::kRedirect;
 +  }
 +  if (report.status != 200) {
++    report.retry_after_ms = ParseRetryAfter(Narrow(QueryHeader(handles.request, WINHTTP_QUERY_RETRY_AFTER)));
 +    error = StatusError(report);
 +    return Hop::kFailed;
-+  }
-+
+   }
+ 
+-  HINTERNET session =
+-      WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+-                  WINHTTP_NO_PROXY_BYPASS, 0);
 +  const std::string content = Narrow(QueryHeader(handles.request, WINHTTP_QUERY_CONTENT_LENGTH));
 +  if (!content.empty()) {
 +    char* end = nullptr;
@@ -627,7 +649,7 @@ index 365c226..143d7ec 100644
 +    if (task) {
 +      task->Progress(report.bytes, ProgressTotal(options, report));
 +    }
-   }
++  }
 +  if (report.expected >= 0 && report.bytes != report.expected) {
 +    report.interrupted = true;
 +    report.transient = true;
@@ -636,10 +658,7 @@ index 365c226..143d7ec 100644
 +  }
 +  return Hop::kDone;
 +}
- 
--  HINTERNET session =
--      WinHttpOpen(user_agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
--                  WINHTTP_NO_PROXY_BYPASS, 0);
++
 +std::string Transfer(const std::string& url, const Sink& sink, Task* task, const HttpOptions& options) {
 +  HttpReport local;
 +  HttpReport& report = options.report ? *options.report : local;
@@ -740,7 +759,7 @@ index 365c226..143d7ec 100644
    WinHttpCloseHandle(session);
    return error;
  }
-@@ -277,19 +592,6 @@ std::string GetOnce(const std::string& url, std::string& out, Task* task, const
+@@ -277,19 +611,6 @@ std::string GetOnce(const std::string& url, std::string& out, Task* task, const
  
  namespace {
  
@@ -760,7 +779,7 @@ index 365c226..143d7ec 100644
  long long Seconds(int milliseconds) {
    if (milliseconds <= 0) {
      return 0;
-@@ -297,109 +599,345 @@ long long Seconds(int milliseconds) {
+@@ -297,109 +618,370 @@ long long Seconds(int milliseconds) {
    return std::max<long long>(1, (static_cast<long long>(milliseconds) + 999) / 1000);
  }
  
@@ -786,20 +805,13 @@ index 365c226..143d7ec 100644
 +    }
 +    if (pid > 0) {
 +      kill(pid, SIGKILL);
-+      int status = 0;
-+      waitpid(pid, &status, 0);
-+    }
-+  }
-+  int Wait() {
-+    int status = 0;
-+    if (pid > 0 && waitpid(pid, &status, 0) == pid) {
-+      pid = -1;
-+      return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++      Reap();
      }
-+    pid = -1;
-+    return -1;
    }
-+};
++  int Wait() {
++    const int status = Reap();
++    return status >= 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++  }
  
 -  // Without following, curl reports the status and the resolved Location after the body.
 -  std::string command = follow ? "curl -fsSL --proto-redir =https --connect-timeout "
@@ -807,6 +819,21 @@ index 365c226..143d7ec 100644
 -  command += std::to_string(Seconds(options.connect_timeout_ms));
 -  if (const long long total = Seconds(options.total_timeout_ms); total > 0) {
 -    command += " --max-time " + std::to_string(total);
++ private:
++  int Reap() {
++    if (pid <= 0) {
++      return -1;
++    }
++    int status = 0;
++    pid_t result;
++    do {
++      result = waitpid(pid, &status, 0);
++    } while (result < 0 && errno == EINTR);
++    pid = -1;
++    return result > 0 ? status : -1;
++  }
++};
++
 +bool SpawnCurl(const std::vector<std::string>& arguments, Child& child) {
 +  int out[2];
 +  int err[2];
@@ -865,9 +892,12 @@ index 365c226..143d7ec 100644
 +constexpr const char* kResultMarker = "DCPHTTP ";
 +constexpr size_t kHoldBytes = size_t(64) << 10;
 +
++constexpr const char* kRetryMarker = "IM2RETRY ";
++
 +struct CurlResult {
 +  int status = 0;
 +  std::string redirect;
++  long long retry_after_ms = -1;
 +};
 +
 +CurlResult ParseResultLine(const std::string& text) {
@@ -875,19 +905,19 @@ index 365c226..143d7ec 100644
 +  const size_t at = text.rfind(kResultMarker);
 +  if (at == std::string::npos) {
 +    return result;
-   }
--  std::string error;
--  char buffer[1 << 16];
--  for (size_t count; (count = fread(buffer, 1, sizeof(buffer), pipe)) > 0;) {
--    if (options.max_bytes > 0 && out.size() + count > size_t(options.max_bytes) + (follow ? 0 : 4096)) {
--      error = "The server sent more data than expected.";
--      break;
++  }
 +  const size_t line_end = text.find('\n', at);
 +  const std::string line = text.substr(at + std::char_traits<char>::length(kResultMarker),
 +                                       line_end == std::string::npos ? std::string::npos : line_end - at - 8);
 +  result.status = std::atoi(line.c_str());
 +  if (const size_t space = line.find(' '); space != std::string::npos) {
 +    result.redirect = line.substr(space + 1);
++  }
++  // curl before 7.84 has no %header{}: the line then holds the literal text and the value stays unknown.
++  if (const size_t retry = text.rfind(kRetryMarker); retry != std::string::npos && retry > at) {
++    const size_t value = retry + std::char_traits<char>::length(kRetryMarker);
++    const size_t end = text.find('\n', value);
++    result.retry_after_ms = ParseRetryAfter(text.substr(value, end == std::string::npos ? std::string::npos : end - value));
 +  }
 +  return result;
 +}
@@ -902,11 +932,13 @@ index 365c226..143d7ec 100644
 +  report.expected = -1;
 +  report.system_error = 0;
 +
++  // -q must stay first: it keeps a user's .curlrc from turning off certificate checks or following redirects.
 +  std::vector<std::string> arguments = {
-+      "-sS", "-f", "--proto", target.Secure() ? "=https" : "=http", "--connect-timeout",
++      "-q", "-sS", "-f", "-N", "--proto", target.Secure() ? "=https" : "=http", "--connect-timeout",
 +      std::to_string(Seconds(options.connect_timeout_ms)), "--speed-limit", "1", "--speed-time",
 +      std::to_string(Seconds(options.receive_timeout_ms)), "-A", options.user_agent, "-w",
-+      "%{stderr}" + std::string(kResultMarker) + "%{http_code} %{redirect_url}\\n"};
++      "%{stderr}" + std::string(kResultMarker) + "%{http_code} %{redirect_url}\\n" + kRetryMarker +
++          "%header{retry-after}\\n"};
 +  if (options.total_timeout_ms > 0) {
 +    const long long remaining = options.total_timeout_ms - ElapsedMs(started);
 +    arguments.push_back("--max-time");
@@ -917,7 +949,13 @@ index 365c226..143d7ec 100644
 +      arguments.push_back("-H");
 +      arguments.push_back(header.name + ": " + header.value);
 +    }
-+  }
+   }
+-  std::string error;
+-  char buffer[1 << 16];
+-  for (size_t count; (count = fread(buffer, 1, sizeof(buffer), pipe)) > 0;) {
+-    if (options.max_bytes > 0 && out.size() + count > size_t(options.max_bytes) + (follow ? 0 : 4096)) {
+-      error = "The server sent more data than expected.";
+-      break;
 +  arguments.push_back("--");
 +  arguments.push_back(url);
 +
@@ -942,12 +980,12 @@ index 365c226..143d7ec 100644
 +    if (options.max_bytes > 0 && report.bytes + static_cast<long long>(size) > options.max_bytes) {
 +      error = kTooMuch;
 +      return false;
-     }
--    out.append(buffer, count);
++    }
 +    if (!sink(data, size)) {
 +      error = kNotSaved;
 +      return false;
-+    }
+     }
+-    out.append(buffer, count);
 +    report.bytes += static_cast<long long>(size);
      if (task) {
 -      task->Progress(static_cast<long long>(out.size()),
@@ -963,8 +1001,12 @@ index 365c226..143d7ec 100644
 +  while (out_open || err_open) {
 +    pollfd fds[2] = {{out_open ? child.out : -1, POLLIN, 0}, {err_open ? child.err : -1, POLLIN, 0}};
 +    const int ready = poll(fds, 2, 100);
++    // Returning lets ~Child kill curl first; waiting for it while its pipe is no longer read could block forever.
 +    if (ready < 0 && errno != EINTR) {
-+      break;
++      report.system_error = static_cast<unsigned long>(errno);
++      report.transient = true;
++      error = receiving ? kInterrupted : kUnreachable;
++      return Hop::kFailed;
 +    }
 +    const auto now = Clock::now();
 +    if (task && task->cancelled()) {
@@ -1025,11 +1067,13 @@ index 365c226..143d7ec 100644
 +  const int exit_code = child.Wait();
 +  const CurlResult result = ParseResultLine(diagnostics);
 +  report.status = result.status;
++  report.retry_after_ms = result.retry_after_ms;
 +  report.system_error = static_cast<unsigned long>(exit_code < 0 ? 0 : exit_code);
 +
 +  if (exit_code == 0 && IsRedirectStatus(report.status)) {
 +    location = result.redirect;
-+    if (!location.empty()) {
++    // A redirect body large enough to have been released already reached the sink.
++    if (!location.empty() && !releasing) {
 +      return Hop::kRedirect;
 +    }
 +    error = StatusError(report);
@@ -1040,7 +1084,7 @@ index 365c226..143d7ec 100644
 -    out.clear();
 -    return "The download failed. Check your internet connection and try again.";
 +  if (exit_code == 0) {
-+    if (report.status != 200 && report.status != 0) {
++    if (report.status != 200) {
 +      error = StatusError(report);
 +      return Hop::kFailed;
 +    }

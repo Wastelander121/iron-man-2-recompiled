@@ -144,7 +144,8 @@ std::string Sha256Hex(std::string_view data) {
   return text;
 }
 
-std::string Sha256FileHex(const std::filesystem::path& path, std::string& error) {
+std::string Sha256FileHex(const std::filesystem::path& path, std::string& error,
+                          const std::function<bool(std::uint64_t)>& progress) {
   std::ifstream file(path, std::ios::binary);
   if (!file) {
     error = "Cannot read " + Utf8Path(path) + ".";
@@ -152,11 +153,17 @@ std::string Sha256FileHex(const std::filesystem::path& path, std::string& error)
   }
   Sha256 hash;
   std::vector<char> buffer(1 << 20);
+  std::uint64_t done = 0;
   while (file) {
     file.read(buffer.data(), std::streamsize(buffer.size()));
     const std::streamsize count = file.gcount();
     if (count > 0) {
       hash.Update(buffer.data(), size_t(count));
+      done += std::uint64_t(count);
+      if (progress && !progress(done)) {
+        error = "The update was cancelled.";
+        return {};
+      }
     }
   }
   if (file.bad()) {

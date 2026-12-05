@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <trg/platform.h>
@@ -24,8 +26,12 @@ enum class UpdateState {
   kAvailable,
   kDownloading,
   kVerifying,
+  kPreparing,
   kReadyToRestart,
+  kCancelled,
   kFailed,
+  kRecoveryAvailable,
+  kRecoveryFailed,
 };
 
 enum class UpdatePackageKind { kZip, kAppImage };
@@ -41,6 +47,13 @@ struct UpdateConfig {
   std::function<bool(const std::string& url)> url_filter;
   int connect_timeout_ms = 15000;
   int receive_timeout_ms = 30000;
+  // Automatic retries of one request after a transient failure (429, 5xx, timeouts, dropped connections),
+  // all inside the deadline of the whole check or download.
+  int max_attempts = 3;
+  int retry_base_delay_ms = 1000;
+  int retry_max_delay_ms = 30000;
+  int check_deadline_ms = 90000;
+  int download_deadline_ms = 45 * 60 * 1000;
   UpdatePackageKind package_kind = UpdatePackageKind::kZip;
   std::function<std::string(const SemanticVersion&)> asset_name;
   std::function<std::string(const SemanticVersion&)> checksum_asset_name;
@@ -54,6 +67,9 @@ struct UpdateConfig {
   std::optional<std::filesystem::path> release_json_override;
   std::optional<std::string> sha256_override;
   std::function<void(std::string_view)> log;
+  // Tests replace the background removal of old workspaces and the free space of a volume.
+  std::function<void()> workspace_cleanup;
+  std::function<std::optional<std::uintmax_t>(const std::filesystem::path&)> free_space;
 };
 
 struct UpdateSnapshot {
@@ -61,14 +77,20 @@ struct UpdateSnapshot {
   std::string current_version;
   std::string latest_version;
   std::string release_url;
+  std::string release_notes;
   std::string asset_name;
   std::string error;
   std::string install_unsupported_reason;
   float progress = -1.0f;
+  std::uint64_t bytes_received = 0;
+  std::uint64_t bytes_total = 0;
   bool install_supported = false;
   bool retry_available = false;
   bool retry_check = false;
   bool manual_check = false;
+  bool cancel_available = false;
+  bool no_release = false;
+  bool stable_channel = true;
 };
 
 class UpdateController {
@@ -84,6 +106,9 @@ class UpdateController {
   bool Retry();
   bool RetryNeedsInstall() const { return snapshot_.state == UpdateState::kFailed && retry_kind_ == RetryKind::kInstall; }
   bool BeginInstall();
+  // Restores the files an interrupted install replaced; true when the helper started and the launcher must exit.
+  bool BeginRecovery();
+  // Stops a running check or download, or discards a prepared update.
   void Cancel();
   bool Busy() const { return task_.running(); }
   void Poll();
@@ -95,6 +120,8 @@ class UpdateController {
   enum class RetryKind { kCheck, kDownload, kInstall };
 
   struct CheckOutcome;
+  struct DownloadShared;
+  struct Background;
   struct WorkspaceCleanup {
     std::filesystem::path path;
     bool enabled = false;
@@ -105,6 +132,7 @@ class UpdateController {
   void FinishDownload(trg::Task::State state, const std::string& error);
   void FailCheck(std::string error, bool manual);
   void Fail(std::string error, RetryKind retry, bool check_failure);
+  void ShowRecovery();
   bool MakeWorkspace(std::string& error);
   void CleanupWorkspace();
 
@@ -112,10 +140,10 @@ class UpdateController {
   std::optional<SemanticVersion> current_version_;
   UpdateSnapshot snapshot_;
   WorkspaceCleanup cleanup_;
-  trg::Task task_;
   TaskKind task_kind_ = TaskKind::kNone;
   RetryKind retry_kind_ = RetryKind::kCheck;
   std::shared_ptr<CheckOutcome> check_outcome_;
+  std::shared_ptr<DownloadShared> download_;
   std::optional<Release> release_;
   std::optional<ReleaseAsset> asset_;
   std::optional<ReleaseAsset> checksum_asset_;
@@ -124,9 +152,13 @@ class UpdateController {
   std::filesystem::path staging_path_;
   std::filesystem::path backup_path_;
   std::filesystem::path manifest_path_;
-  std::shared_ptr<std::filesystem::path> staging_root_;
-  std::atomic<int> worker_phase_{0};
+  std::filesystem::path recovery_workspace_;
+  bool recovery_shown_ = false;
   bool install_started_ = false;
+  // Workers only reach state through these shared objects, so a leaked or destroyed controller is never touched.
+  std::shared_ptr<Background> background_;
+  std::thread background_thread_;
+  trg::Task task_;
 };
 
 }  // namespace trg::update

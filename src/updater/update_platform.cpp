@@ -34,6 +34,7 @@ extern char** environ;
 
 #include "updater/sha256.h"
 #include "updater/update_paths.h"
+#include "updater/update_zip.h"
 
 namespace trg::update {
 
@@ -200,12 +201,16 @@ bool LaunchApplication(const std::filesystem::path& executable, const std::vecto
 }
 
 bool LaunchUpdateHelper(const std::filesystem::path& helper, const std::filesystem::path& job_file,
-                        std::string& error) {
+                        std::string& error, bool recover) {
   if (!IsRegularFile(helper) || !IsRegularFile(job_file)) {
     error = "The update helper is missing from this installation.";
     return false;
   }
-  return LaunchApplication(helper, {"--job", Utf8Path(job_file)}, job_file.parent_path(), error);
+  std::vector<std::string> arguments = {"--job", Utf8Path(job_file)};
+  if (recover) {
+    arguments.push_back("--recover");
+  }
+  return LaunchApplication(helper, arguments, job_file.parent_path(), error);
 }
 
 bool WaitForProcess(unsigned long pid, int timeout_ms, std::string& error) {
@@ -227,7 +232,7 @@ bool WaitForProcess(unsigned long pid, int timeout_ms, std::string& error) {
 }
 
 bool ApplyAppImageUpdate(const std::filesystem::path&, const std::filesystem::path&,
-                         const std::vector<std::string>&, std::string& error) {
+                         const std::vector<std::string>&, const std::string&, std::string& error) {
   error = "Automatic updates are only available in the Linux AppImage build.";
   return false;
 }
@@ -330,7 +335,7 @@ bool LaunchApplication(const std::filesystem::path& executable, const std::vecto
   return true;
 }
 
-bool LaunchUpdateHelper(const std::filesystem::path&, const std::filesystem::path&, std::string& error) {
+bool LaunchUpdateHelper(const std::filesystem::path&, const std::filesystem::path&, std::string& error, bool) {
   error = "The update helper is only used on Windows.";
   return false;
 }
@@ -348,7 +353,8 @@ bool WaitForProcess(unsigned long pid, int timeout_ms, std::string& error) {
 }
 
 bool ApplyAppImageUpdate(const std::filesystem::path& downloaded, const std::filesystem::path& appimage,
-                         const std::vector<std::string>& arguments, std::string& error) {
+                         const std::vector<std::string>& arguments, const std::string& expected_sha256,
+                         std::string& error) {
   error.clear();
   if (!IsRegularFile(downloaded) || !IsRegularFile(appimage)) {
     error = "The downloaded AppImage or the installed AppImage is missing.";
@@ -358,8 +364,18 @@ bool ApplyAppImageUpdate(const std::filesystem::path& downloaded, const std::fil
     error = "The update was downloaded over the installed AppImage.";
     return false;
   }
+  if (!HasElfX86_64Signature(downloaded)) {
+    error = "The downloaded AppImage is not an x86-64 Linux program.";
+    return false;
+  }
 
   std::error_code ec;
+  const std::uintmax_t needed = std::filesystem::file_size(downloaded, ec) + (32ull << 20);
+  const std::filesystem::space_info space = std::filesystem::space(appimage.parent_path(), ec);
+  if (ec || space.available < needed) {
+    error = "There is not enough free disk space next to the AppImage to install the update.";
+    return false;
+  }
   std::filesystem::path temporary;
   std::filesystem::path backup;
   bool found = false;
@@ -406,7 +422,7 @@ bool ApplyAppImageUpdate(const std::filesystem::path& downloaded, const std::fil
   std::string hash_error;
   const std::string source_hash = Sha256FileHex(downloaded, hash_error);
   const std::string temporary_hash = Sha256FileHex(temporary, hash_error);
-  if (source_hash.empty() || source_hash != temporary_hash) {
+  if (source_hash.empty() || source_hash != temporary_hash || source_hash != expected_sha256) {
     std::filesystem::remove(temporary, ec);
     error = "The updated AppImage could not be verified.";
     return false;

@@ -772,6 +772,22 @@ Saves, achievements and settings are stored in the portable user_data folder	Sav
 Achievement notifications	Notificações de conquistas
 Shows a notice when an achievement unlocks. F7 opens the achievements list while playing.	Mostra um aviso quando uma conquista é desbloqueada. F7 abre a lista de conquistas durante o jogo.
 Secret achievement	Conquista secreta
+Preparing update	Preparando atualização
+Update cancelled	Atualização cancelada
+Interrupted update	Atualização interrompida
+Update recovery failed	Falha ao recuperar a atualização
+Release page	Página da versão
+stable	estável
+pre-release	pré-lançamento
+Download size: 	Tamanho do download:\s
+Checking the SHA-256 checksum.	Conferindo o checksum SHA-256.
+Unpacking and checking the files.	Extraindo e conferindo os arquivos.
+CANCEL	CANCELAR
+Your saves, settings and game files are kept.	Seus saves, configurações e arquivos do jogo são mantidos.
+The download was cancelled. Nothing was changed.	O download foi cancelado. Nada foi alterado.
+RESTORE PREVIOUS VERSION	RESTAURAR VERSÃO ANTERIOR
+An earlier update was interrupted. Restore the previous version before playing.	Uma atualização anterior foi interrompida. Restaure a versão anterior antes de jogar.
+An earlier update could not be undone. Reinstall the game files from the release page.	Uma atualização anterior não pôde ser desfeita. Reinstale os arquivos do jogo pela página da versão.
 )PTBR";
 
 }  // namespace iron_man_2::localization

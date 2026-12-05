@@ -30,7 +30,7 @@ std::string Lower(std::string_view text) {
 bool IsReservedDeviceName(std::string_view segment) {
   const size_t dot = segment.find('.');
   const std::string stem = Lower(dot == std::string_view::npos ? segment : segment.substr(0, dot));
-  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") {
+  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$") {
     return true;
   }
   if (stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '1' && stem[3] <= '9') {

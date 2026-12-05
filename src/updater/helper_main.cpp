@@ -32,6 +32,10 @@ enum ExitCode {
   kRestartFailedRolledBack = 7,
   kInstallFailedRollbackFailed = 8,
   kRestartFailedRollbackFailed = 9,
+  kLocked = 10,
+  kPreflightFailed = 11,
+  kInterrupted = 12,
+  kRecoveryFailed = 13,
 };
 
 ExitCode CodeFor(trg::update::InstallStatus status) {
@@ -51,6 +55,16 @@ ExitCode CodeFor(trg::update::InstallStatus status) {
       return kRestartFailedRolledBack;
     case InstallStatus::kRestartFailedRollbackFailed:
       return kRestartFailedRollbackFailed;
+    case InstallStatus::kLocked:
+      return kLocked;
+    case InstallStatus::kPreflightFailed:
+      return kPreflightFailed;
+    case InstallStatus::kInterrupted:
+      return kInterrupted;
+    case InstallStatus::kRecovered:
+      return kSuccess;
+    case InstallStatus::kRecoveryFailed:
+      return kRecoveryFailed;
   }
   return kInvalidJob;
 }
@@ -69,20 +83,29 @@ std::string ArgumentsText(const std::vector<std::string>& arguments) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+  // The helper runs from a temporary folder: DLLs planted beside it must never load.
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   int argument_count = 0;
   wchar_t** arguments = CommandLineToArgvW(GetCommandLineW(), &argument_count);
   if (!arguments) {
     return kBadJob;
   }
   std::filesystem::path job_path;
-  for (int i = 1; i + 1 < argument_count; ++i) {
-    if (std::wstring_view(arguments[i]) == L"--job") {
-      job_path = std::filesystem::path(arguments[i + 1]);
-      ++i;
+  bool recover = false;
+  bool valid_arguments = argument_count == 3 || argument_count == 4;
+  for (int i = 1; valid_arguments && i < argument_count; ++i) {
+    const std::wstring_view argument(arguments[i]);
+    if (argument == L"--job" && i + 1 < argument_count && job_path.empty()) {
+      job_path = std::filesystem::path(arguments[++i]);
+    } else if (argument == L"--recover" && !recover) {
+      recover = true;
+    } else {
+      valid_arguments = false;
     }
   }
   LocalFree(arguments);
-  if (job_path.filename() != "job.txt" || !trg::update::IsUpdateWorkspace(job_path.parent_path())) {
+  if (!valid_arguments || (argument_count == 4) != recover || job_path.filename() != "job.txt" ||
+      !trg::update::IsUpdateWorkspace(job_path.parent_path())) {
     return kBadJob;
   }
 
@@ -92,7 +115,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     log.flush();
   };
 
-  write("trg-updater starting");
+  write(recover ? "trg-updater starting recovery" : "trg-updater starting");
   write("job: " + trg::update::Utf8Path(job_path));
 
   std::string error;
@@ -125,7 +148,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 
   trg::update::InstallOptions options;
   options.log = write;
-  const trg::update::InstallOutcome outcome = trg::update::InstallFiles(*job, options, true);
+  const trg::update::InstallOutcome outcome =
+      recover ? trg::update::RecoverInstall(*job, options) : trg::update::InstallFiles(*job, options, true);
   const ExitCode code = CodeFor(outcome.status);
   if (outcome.status == trg::update::InstallStatus::kSuccess) {
     write("install result: success");
@@ -133,7 +157,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     std::error_code ec;
     std::filesystem::remove(job_path, ec);
   } else {
-    write("install result: " + outcome.error);
+    write((recover ? "recovery result: " : "install result: ") +
+          (outcome.status == trg::update::InstallStatus::kRecovered ? std::string("success") : outcome.error));
     std::string recovery;
     if (trg::update::LaunchApplication(job->restart_executable, job->restart_arguments, job->install_dir,
                                        recovery, true)) {

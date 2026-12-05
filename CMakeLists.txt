@@ -337,6 +337,66 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_launcher_robustness_tests COMMAND iron_man_2_launcher_robustness_tests)
     set_tests_properties(iron_man_2_launcher_robustness_tests PROPERTIES LABELS "launcher-robustness" TIMEOUT 120)
 
+    # Updater: releases, checksums, ZIP safety, install transaction and recovery, in temporary directories only.
+    # The transaction is built as the helper builds it.
+    set(_updater_hardening_tests iron_man_2_updater_hardening_tests)
+    add_executable(iron_man_2_updater_hardening_tests tests/updater_hardening_tests.cpp
+        src/updater/github_release.cpp src/updater/json.cpp src/updater/version.cpp src/updater/update_zip.cpp
+        src/updater/third_party/miniz/miniz.c src/updater/update_job.cpp src/updater/update_journal.cpp
+        src/updater/install_transaction.cpp src/updater/update_platform.cpp)
+    target_include_directories(iron_man_2_updater_hardening_tests PRIVATE src tests)
+    target_compile_definitions(iron_man_2_updater_hardening_tests PRIVATE IM2_UPDATER_HELPER_BUILD=1
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
+    target_link_libraries(iron_man_2_updater_hardening_tests PRIVATE iron_man_2_common_core Threads::Threads)
+    if(WIN32)
+        target_link_libraries(iron_man_2_updater_hardening_tests PRIVATE shell32)
+        set_source_files_properties(src/updater/third_party/miniz/miniz.c TARGET_DIRECTORY
+            iron_man_2_updater_hardening_tests PROPERTIES
+            COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/UWIN32_LEAN_AND_MEAN,-UWIN32_LEAN_AND_MEAN>")
+    endif()
+    if(MSVC)
+        target_compile_options(iron_man_2_updater_hardening_tests PRIVATE /utf-8)
+    endif()
+    add_test(NAME iron_man_2_updater_hardening_tests COMMAND iron_man_2_updater_hardening_tests)
+    set_tests_properties(iron_man_2_updater_hardening_tests PROPERTIES LABELS "updater-hardening" TIMEOUT 120)
+
+    # The controller against a loopback HTTP server on a free port; nothing reaches the network.
+    if(TARGET iron_man_2_launcher)
+        add_executable(iron_man_2_updater_network_tests tests/updater_network_tests.cpp)
+        target_include_directories(iron_man_2_updater_network_tests PRIVATE src tests)
+        target_compile_definitions(iron_man_2_updater_network_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+            "IM2_PORT_VERSION_TEXT=\"${PROJECT_VERSION}\"")
+        target_link_libraries(iron_man_2_updater_network_tests PRIVATE iron_man_2_launcher Threads::Threads)
+        if(WIN32)
+            target_link_libraries(iron_man_2_updater_network_tests PRIVATE ws2_32 dxgi d3d12)
+        endif()
+        if(MSVC)
+            target_compile_options(iron_man_2_updater_network_tests PRIVATE /utf-8)
+        endif()
+        add_test(NAME iron_man_2_updater_network_tests COMMAND iron_man_2_updater_network_tests)
+        set_tests_properties(iron_man_2_updater_network_tests PROPERTIES LABELS "updater-hardening" TIMEOUT 180)
+        list(APPEND _updater_hardening_tests iron_man_2_updater_network_tests)
+    endif()
+
+    # The real trg-updater against a copied install; the restarted program only writes a marker file.
+    if(TARGET trg-updater)
+        add_executable(iron_man_2_update_restart_marker WIN32 EXCLUDE_FROM_ALL tests/update_restart_marker.cpp)
+        target_link_libraries(iron_man_2_update_restart_marker PRIVATE shell32)
+        add_executable(iron_man_2_updater_helper_tests tests/updater_helper_tests.cpp)
+        target_include_directories(iron_man_2_updater_helper_tests PRIVATE src tests)
+        target_link_libraries(iron_man_2_updater_helper_tests PRIVATE iron_man_2_common_core)
+        if(MSVC)
+            target_compile_options(iron_man_2_updater_helper_tests PRIVATE /utf-8)
+        endif()
+        target_compile_definitions(iron_man_2_updater_helper_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+            "IM2_UPDATER_EXE=\"$<TARGET_FILE:trg-updater>\""
+            "IM2_MARKER_EXE=\"$<TARGET_FILE:iron_man_2_update_restart_marker>\"")
+        add_dependencies(iron_man_2_updater_helper_tests trg-updater iron_man_2_update_restart_marker)
+        add_test(NAME iron_man_2_updater_helper_tests COMMAND iron_man_2_updater_helper_tests)
+        set_tests_properties(iron_man_2_updater_helper_tests PROPERTIES LABELS "updater-hardening" TIMEOUT 120)
+        list(APPEND _updater_hardening_tests iron_man_2_updater_helper_tests)
+    endif()
+
     # Real SDL virtual controllers. Linux only: SDL's Windows joystick driver always opens a device window.
     set(_input_sdl_device_tests)
     if(NOT WIN32)
@@ -382,7 +442,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -411,4 +471,5 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_launcher_parity_group iron_man_2_launcher_parity_tests
         iron_man_2_skip_intro_fixture_tests)
     im2_add_test_group(iron_man_2_launcher_robustness_group iron_man_2_launcher_robustness_tests)
+    im2_add_test_group(iron_man_2_updater_hardening_group ${_updater_hardening_tests})
 endif()

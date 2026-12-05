@@ -16,11 +16,36 @@ using iron_man_2::TrMessage;
 
 namespace {
 
+constexpr size_t kBannerNotesBytes = 240;
+
 bool Visible(const UpdateSnapshot& snapshot) {
-  return snapshot.state == UpdateState::kAvailable || snapshot.state == UpdateState::kDownloading ||
-         snapshot.state == UpdateState::kVerifying || snapshot.state == UpdateState::kReadyToRestart ||
-         snapshot.state == UpdateState::kFailed ||
-         (snapshot.state == UpdateState::kChecking && snapshot.manual_check);
+  switch (snapshot.state) {
+    case UpdateState::kAvailable:
+    case UpdateState::kDownloading:
+    case UpdateState::kVerifying:
+    case UpdateState::kPreparing:
+    case UpdateState::kReadyToRestart:
+    case UpdateState::kCancelled:
+    case UpdateState::kFailed:
+    case UpdateState::kRecoveryAvailable:
+    case UpdateState::kRecoveryFailed:
+      return true;
+    case UpdateState::kChecking:
+      return snapshot.manual_check;
+    default:
+      return false;
+  }
+}
+
+std::string ShortNotes(const std::string& notes) {
+  if (notes.size() <= kBannerNotesBytes) {
+    return notes;
+  }
+  size_t cut = kBannerNotesBytes;
+  while (cut > 0 && (static_cast<unsigned char>(notes[cut]) & 0xc0) == 0x80) {
+    --cut;
+  }
+  return notes.substr(0, cut) + "...";
 }
 
 void Text(const char* text, float size, ImFont* font, const ImVec4& color) {
@@ -48,7 +73,32 @@ bool ActionButton(const char* label, const trg::Theme& theme, float scale, const
   return clicked;
 }
 
+// Two buttons side by side, or one across the banner.
+UpdateUiAction ButtonRow(const char* primary, UpdateUiAction primary_action, const char* secondary,
+                         UpdateUiAction secondary_action, const trg::Theme& theme, float scale, float height) {
+  UpdateUiAction action = UpdateUiAction::kNone;
+  const float spacing = ImGui::GetStyle().ItemSpacing.x;
+  const float half = (ImGui::GetContentRegionAvail().x - spacing) * 0.5f;
+  if (primary && ActionButton(primary, theme, scale, ImVec2(secondary ? half : -FLT_MIN, height))) {
+    action = primary_action;
+  }
+  if (secondary) {
+    if (primary) {
+      ImGui::SameLine();
+    }
+    if (ImGui::Button(secondary, ImVec2(-FLT_MIN, height))) {
+      action = secondary_action;
+    }
+  }
+  return action;
+}
+
 }  // namespace
+
+std::string FormatUpdateBytes(std::uint64_t bytes) {
+  const std::uint64_t tenths = (bytes * 10 + (1ull << 19)) >> 20;
+  return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " MB";
+}
 
 UpdateUiAction DrawUpdateBanner(const UpdateSnapshot& snapshot, const trg::Theme& theme, const trg::Fonts& fonts) {
   if (!Visible(snapshot)) {
@@ -105,25 +155,38 @@ UpdateUiAction DrawUpdateBanner(const UpdateSnapshot& snapshot, const trg::Theme
     case UpdateState::kVerifying:
       title = Tr("Verifying update");
       break;
+    case UpdateState::kPreparing:
+      title = Tr("Preparing update");
+      break;
     case UpdateState::kReadyToRestart:
       title = Tr("Update ready");
       break;
+    case UpdateState::kCancelled:
+      title = Tr("Update cancelled");
+      break;
     case UpdateState::kFailed:
       title = snapshot.retry_check ? Tr("Update check failed") : Tr("Update failed");
+      break;
+    case UpdateState::kRecoveryAvailable:
+      title = Tr("Interrupted update");
+      break;
+    case UpdateState::kRecoveryFailed:
+      title = Tr("Update recovery failed");
       break;
     default:
       break;
   }
 
-  if (snapshot.state == UpdateState::kAvailable && !snapshot.release_url.empty()) {
+  const bool show_link = !snapshot.release_url.empty() && snapshot.state != UpdateState::kChecking;
+  if (show_link) {
     ImGui::PushFont(semibold, title_size);
     ImGui::TextUnformatted(title.c_str());
     ImGui::PopFont();
     ImGui::PushFont(regular, 11.5f * s);
-    const float link_width = ImGui::CalcTextSize(Tr("Release notes")).x;
+    const float link_width = ImGui::CalcTextSize(Tr("Release page")).x;
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(padding, width - padding - link_width));
-    if (ImGui::TextLink(Tr("Release notes"))) {
+    if (ImGui::TextLink(Tr("Release page"))) {
       trg::OpenUrl(snapshot.release_url);
     }
     ImGui::PopFont();
@@ -134,10 +197,19 @@ UpdateUiAction DrawUpdateBanner(const UpdateSnapshot& snapshot, const trg::Theme
   if (snapshot.state == UpdateState::kChecking) {
     WrappedText(Tr("Contacting GitHub..."), body_size, regular, theme.dim, wrap_width);
   } else if (snapshot.state == UpdateState::kAvailable) {
-    detail = Tr("Version ") + snapshot.latest_version + Tr(" is available");
+    detail = Tr("Version ") + snapshot.latest_version + Tr(" is available") + " (" +
+             (snapshot.stable_channel ? Tr("stable") : Tr("pre-release")) + ")";
     WrappedText(detail, body_size, regular, theme.dim, wrap_width);
     detail = Tr("You are using ") + snapshot.current_version;
     WrappedText(detail, body_size, regular, theme.dim, wrap_width);
+    if (snapshot.bytes_total > 0) {
+      WrappedText(Tr("Download size: ") + FormatUpdateBytes(snapshot.bytes_total), body_size, regular, theme.dim,
+                  wrap_width);
+    }
+    if (!snapshot.release_notes.empty()) {
+      ImGui::Dummy(ImVec2(0.0f, 2.0f * s));
+      WrappedText(ShortNotes(snapshot.release_notes), body_size, regular, theme.text, wrap_width);
+    }
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
     if (snapshot.install_supported) {
       if (ActionButton(Tr("UPDATE NOW"), theme, s, ImVec2(-FLT_MIN, button_height))) {
@@ -148,23 +220,51 @@ UpdateUiAction DrawUpdateBanner(const UpdateSnapshot& snapshot, const trg::Theme
                                                               : TrMessage(snapshot.install_unsupported_reason),
                   body_size, regular, theme.dim, wrap_width);
     }
-  } else if (snapshot.state == UpdateState::kDownloading) {
-    detail = snapshot.progress >= 0.0f
-                 ? Tr("Downloading update ") + std::to_string(int(std::clamp(snapshot.progress, 0.0f, 1.0f) * 100.0f + 0.5f)) +
-                       "%"
-                 : Tr("Downloading update");
+  } else if (snapshot.state == UpdateState::kDownloading || snapshot.state == UpdateState::kVerifying ||
+             snapshot.state == UpdateState::kPreparing) {
+    const bool known = snapshot.progress >= 0.0f;
+    const int percent = int(std::clamp(snapshot.progress, 0.0f, 1.0f) * 100.0f + 0.5f);
+    if (snapshot.state == UpdateState::kDownloading) {
+      detail = known && snapshot.bytes_total > 0
+                   ? FormatUpdateBytes(snapshot.bytes_received) + " / " + FormatUpdateBytes(snapshot.bytes_total) +
+                         " (" + std::to_string(percent) + "%)"
+                   : std::string(Tr("Connecting..."));
+    } else if (snapshot.state == UpdateState::kVerifying) {
+      detail = Tr("Checking the SHA-256 checksum.");
+    } else {
+      detail = Tr("Unpacking and checking the files.");
+    }
     WrappedText(detail, body_size, regular, theme.dim, wrap_width);
     ImGui::PushStyleColor(ImGuiCol_PlotHistogram, theme.accent);
-    ImGui::ProgressBar(std::clamp(snapshot.progress, 0.0f, 1.0f), ImVec2(-FLT_MIN, 6.0f * s), "");
+    ImGui::ProgressBar(known ? std::clamp(snapshot.progress, 0.0f, 1.0f) : float(-ImGui::GetTime() * 0.8),
+                       ImVec2(-FLT_MIN, 6.0f * s), "");
     ImGui::PopStyleColor();
-  } else if (snapshot.state == UpdateState::kVerifying) {
-    WrappedText(Tr("Checking the download and preparing the files."), body_size, regular, theme.dim, wrap_width);
+    if (snapshot.cancel_available) {
+      ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+      action = ButtonRow(nullptr, UpdateUiAction::kNone, Tr("CANCEL"), UpdateUiAction::kCancel, theme, s,
+                         button_height);
+    }
   } else if (snapshot.state == UpdateState::kReadyToRestart) {
     detail = Tr("Version ") + snapshot.latest_version + Tr(" is ready. The launcher will restart.");
     WrappedText(detail, body_size, regular, theme.dim, wrap_width);
+    WrappedText(Tr("Your saves, settings and game files are kept."), body_size, regular, theme.dim, wrap_width);
     ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
-    if (ActionButton(Tr("RESTART TO UPDATE"), theme, s, ImVec2(-FLT_MIN, button_height))) {
-      action = UpdateUiAction::kRestart;
+    action = ButtonRow(Tr("RESTART TO UPDATE"), UpdateUiAction::kRestart,
+                       snapshot.cancel_available ? Tr("CANCEL") : nullptr, UpdateUiAction::kCancel, theme, s,
+                       button_height);
+  } else if (snapshot.state == UpdateState::kCancelled) {
+    WrappedText(Tr("The download was cancelled. Nothing was changed."), body_size, regular, theme.dim, wrap_width);
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+    if (ActionButton(Tr("RETRY"), theme, s, ImVec2(-FLT_MIN, button_height))) {
+      action = UpdateUiAction::kRetry;
+    }
+  } else if (snapshot.state == UpdateState::kRecoveryAvailable || snapshot.state == UpdateState::kRecoveryFailed) {
+    WrappedText(TrMessage(snapshot.error), body_size, regular, theme.dim, wrap_width);
+    if (snapshot.state == UpdateState::kRecoveryAvailable) {
+      ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
+      if (ActionButton(Tr("RESTORE PREVIOUS VERSION"), theme, s, ImVec2(-FLT_MIN, button_height))) {
+        action = UpdateUiAction::kRecover;
+      }
     }
   } else if (snapshot.state == UpdateState::kFailed) {
     WrappedText(snapshot.retry_check ? std::string(Tr("Check your connection and try again.")) : TrMessage(snapshot.error), body_size, regular,

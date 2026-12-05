@@ -27,6 +27,8 @@
 namespace trg::update {
 namespace {
 
+constexpr std::uintmax_t kSpaceMargin = 32ull << 20;
+
 unsigned long CurrentProcessIdValue() {
 #if defined(_WIN32)
   return GetCurrentProcessId();
@@ -37,6 +39,7 @@ unsigned long CurrentProcessIdValue() {
 
 struct ManifestEntry {
   std::string relative;
+  std::string sha256;
   std::filesystem::path source;
   std::filesystem::path target;
   std::filesystem::path backup;
@@ -53,6 +56,37 @@ void Log(const InstallOptions& options, std::string_view text) {
   }
 }
 
+bool Interrupted(const InstallOptions& options, std::string_view point) {
+  return options.interrupt && options.interrupt(point);
+}
+
+std::filesystem::path Workspace(const UpdateJob& job) {
+  return job.manifest_file.parent_path();
+}
+
+std::uintmax_t FreeSpace(const InstallOptions& options, const std::filesystem::path& path) {
+  if (options.free_space) {
+    return options.free_space(path).value_or(0);
+  }
+  std::error_code ec;
+  const std::filesystem::space_info info = std::filesystem::space(path, ec);
+  return ec ? 0 : info.available;
+}
+
+bool CheckTarget(const std::string& relative, const UpdateJob& job, std::filesystem::path& target,
+                 std::string& error) {
+  target = job.install_dir / PathFromUtf8(relative);
+  if (!PathIsWithin(target, job.install_dir)) {
+    error = "The update manifest points outside the installation.";
+    return false;
+  }
+  if (HasReparseAncestor(target, job.install_dir)) {
+    error = "The installation contains a link that the update will not follow.";
+    return false;
+  }
+  return true;
+}
+
 bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vector<ManifestEntry>& entries,
                   std::string& error) {
   std::ifstream in(job.manifest_file, std::ios::binary);
@@ -62,6 +96,7 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
   }
   std::set<std::string> seen;
   std::string line;
+  bool format_seen = false;
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') {
       line.pop_back();
@@ -69,9 +104,21 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
     if (line.empty()) {
       continue;
     }
+    if (!format_seen) {
+      if (line != kManifestFormat) {
+        error = "The update manifest format is not supported.";
+        return false;
+      }
+      format_seen = true;
+      continue;
+    }
+    if (line.size() < 66 || line[64] != ' ' || !IsValidSha256(std::string_view(line).substr(0, 64))) {
+      error = "The update manifest is damaged.";
+      return false;
+    }
     std::string normalized;
     std::string reason;
-    if (!NormalizeRelativePath(line, normalized, &reason)) {
+    if (!NormalizeRelativePath(std::string_view(line).substr(65), normalized, &reason)) {
       error = "The update manifest contains an unsafe path (" + reason + ").";
       return false;
     }
@@ -79,24 +126,22 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
       error = "The update manifest contains a protected path: " + normalized + ".";
       return false;
     }
-    if (!seen.insert(normalized).second) {
-      continue;
+    std::string key = normalized;
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    if (!seen.insert(key).second) {
+      error = "The update manifest names a file twice: " + normalized + ".";
+      return false;
     }
     ManifestEntry entry;
     entry.relative = normalized;
+    entry.sha256 = NormalizeSha256(std::string_view(line).substr(0, 64));
     entry.source = job.staging_dir / PathFromUtf8(normalized);
-    entry.target = job.install_dir / PathFromUtf8(normalized);
     entry.backup = job.backup_dir / PathFromUtf8(normalized);
     if (!PathIsWithin(entry.source, job.staging_dir) || !IsRegularFile(entry.source)) {
       error = "The update is missing " + normalized + ".";
       return false;
     }
-    if (!PathIsWithin(entry.target, job.install_dir)) {
-      error = "The update manifest points outside the installation.";
-      return false;
-    }
-    if (HasReparseAncestor(entry.target, job.install_dir)) {
-      error = "The installation contains a link that the update will not follow.";
+    if (!CheckTarget(normalized, job, entry.target, error)) {
       return false;
     }
     entries.push_back(std::move(entry));
@@ -126,24 +171,98 @@ bool ReplaceFileOr(const std::filesystem::path& from, const std::filesystem::pat
   return options.replace ? options.replace(from, to) : ReplaceFile(from, to);
 }
 
+bool FreeTemporaryName(const std::filesystem::path& folder, const std::string& stem, std::filesystem::path& name) {
+  std::error_code ec;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    name = folder / (stem + std::to_string(CurrentProcessIdValue()) + "-" + std::to_string(attempt) + ".tmp");
+    if (std::filesystem::symlink_status(name, ec).type() == std::filesystem::file_type::not_found) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The copy is written beside the target first, so the target is only ever swapped whole.
+bool CopyInto(const std::filesystem::path& from, const std::filesystem::path& to, const std::string& stem,
+              const InstallOptions& options) {
+  std::filesystem::path temporary;
+  if (!FreeTemporaryName(to.parent_path(), stem, temporary)) {
+    return false;
+  }
+  std::error_code ec;
+  std::filesystem::copy_file(from, temporary, std::filesystem::copy_options::overwrite_existing, ec);
+  if (ec || !ReplaceFileOr(temporary, to, options)) {
+    std::filesystem::remove(temporary, ec);
+    return false;
+  }
+  return true;
+}
+
+// Files a running game or launcher still holds are found before anything is changed.
+bool CheckWritable([[maybe_unused]] const ManifestEntry& entry, std::string& error) {
+#if defined(_WIN32)
+  if (!entry.existed) {
+    return true;
+  }
+  const HANDLE file = CreateFileW(entry.target.c_str(), GENERIC_WRITE | DELETE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    error = GetLastError() == ERROR_SHARING_VIOLATION || GetLastError() == ERROR_LOCK_VIOLATION
+                ? "A program is still using " + entry.relative + ". Close the game and try again."
+                : "Cannot write " + entry.relative + ". Check the folder's permissions.";
+    return false;
+  }
+  CloseHandle(file);
+#endif
+  return true;
+}
+
+bool Preflight(const UpdateJob& job, std::vector<ManifestEntry>& entries, const InstallOptions& options,
+               std::string& error) {
+  std::uintmax_t incoming = 0;
+  std::uintmax_t existing = 0;
+  for (ManifestEntry& entry : entries) {
+    std::error_code ec;
+    const std::filesystem::file_status status = std::filesystem::symlink_status(entry.target, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+      entry.existed = false;
+    } else if (ec) {
+      error = "Cannot inspect " + entry.relative + ".";
+      return false;
+    } else if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status)) {
+      error = "The installation has an unexpected file at " + entry.relative + ".";
+      return false;
+    } else {
+      entry.existed = true;
+      existing += std::filesystem::file_size(entry.target, ec);
+    }
+    std::string hash_error;
+    if (Sha256FileHex(entry.source, hash_error) != entry.sha256) {
+      error = "The prepared update was changed after it was verified: " + entry.relative + ".";
+      return false;
+    }
+    incoming += std::filesystem::file_size(entry.source, ec);
+    if (!CheckWritable(entry, error)) {
+      return false;
+    }
+  }
+  const bool shared_volume = job.install_dir.root_name() == job.backup_dir.root_name();
+  const std::uintmax_t install_need = incoming + kSpaceMargin + (shared_volume ? existing : 0);
+  if (FreeSpace(options, job.install_dir) < install_need ||
+      (!shared_volume && FreeSpace(options, job.backup_dir) < existing + kSpaceMargin)) {
+    error = "There is not enough free disk space to install the update.";
+    return false;
+  }
+  return true;
+}
+
 bool MakeBackup(const std::vector<ManifestEntry>& entries, const InstallOptions& options, std::string& error) {
   Log(options, "backup start");
   std::error_code ec;
   for (const ManifestEntry& entry : entries) {
-    const std::filesystem::file_status status = std::filesystem::symlink_status(entry.target, ec);
-    if (status.type() == std::filesystem::file_type::not_found) {
+    if (!entry.existed) {
       continue;
-    }
-    if (ec) {
-      error = "Cannot inspect " + entry.relative + ".";
-      return false;
-    }
-    if (!std::filesystem::exists(status)) {
-      continue;
-    }
-    if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status)) {
-      error = "The installation has an unexpected file at " + entry.relative + ".";
-      return false;
     }
     std::filesystem::create_directories(entry.backup.parent_path(), ec);
     if (ec) {
@@ -151,7 +270,8 @@ bool MakeBackup(const std::vector<ManifestEntry>& entries, const InstallOptions&
       return false;
     }
     std::filesystem::copy_file(entry.target, entry.backup, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) {
+    std::string hash_error;
+    if (ec || Sha256FileHex(entry.backup, hash_error) != Sha256FileHex(entry.target, hash_error)) {
       error = "Cannot back up " + entry.relative + ".";
       return false;
     }
@@ -160,62 +280,71 @@ bool MakeBackup(const std::vector<ManifestEntry>& entries, const InstallOptions&
   return true;
 }
 
-bool VerifyCopy(const ManifestEntry& entry, std::string& error) {
+bool VerifyInstalled(const ManifestEntry& entry, std::string& error) {
   std::string hash_error;
-  const std::string source_hash = Sha256FileHex(entry.source, hash_error);
-  if (source_hash.empty()) {
-    error = "Cannot verify " + entry.relative + ".";
-    return false;
-  }
-  const std::string target_hash = Sha256FileHex(entry.target, hash_error);
-  if (target_hash != source_hash) {
+  if (Sha256FileHex(entry.target, hash_error) != entry.sha256) {
     error = "The installed file does not match the update: " + entry.relative + ".";
     return false;
   }
   return true;
 }
 
-bool Rollback(std::vector<ManifestEntry>& installed, const InstallOptions& options, std::string& error) {
-  Log(options, "rollback start");
+struct JournalEntry {
+  std::string relative;
+  bool existed = false;
+};
+
+bool Restore(const UpdateJob& job, const std::vector<JournalEntry>& changed) {
   bool ok = true;
-  for (auto it = installed.rbegin(); it != installed.rend(); ++it) {
-    ManifestEntry& entry = *it;
+  for (auto it = changed.rbegin(); it != changed.rend(); ++it) {
+    std::filesystem::path target;
+    std::string error;
+    if (!CheckTarget(it->relative, job, target, error)) {
+      ok = false;
+      continue;
+    }
     std::error_code ec;
-    if (!entry.existed) {
-      std::filesystem::remove(entry.target, ec);
-      if (ec) {
-        ok = false;
-      }
+    if (!it->existed) {
+      std::filesystem::remove(target, ec);
+      ok = ok && !ec;
       continue;
     }
-    std::filesystem::path temporary;
-    bool found = false;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-      temporary = entry.target.parent_path() / (".trg-update-rollback-" + std::to_string(CurrentProcessIdValue()) +
-                                                 "-" + std::to_string(attempt) + ".tmp");
-      if (!std::filesystem::exists(temporary, ec) && !ec) {
-        found = true;
-        break;
-      }
-      ec.clear();
-    }
-    if (!found) {
+    const std::filesystem::path backup = job.backup_dir / PathFromUtf8(it->relative);
+    std::string hash_error;
+    const std::string expected = Sha256FileHex(backup, hash_error);
+    if (expected.empty()) {
       ok = false;
       continue;
     }
-    std::filesystem::copy_file(entry.backup, temporary, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec || !ReplaceFile(temporary, entry.target)) {
-      std::filesystem::remove(temporary, ec);
+    if (Sha256FileHex(target, hash_error) == expected) {
+      continue;
+    }
+    InstallOptions plain;
+    if (!CopyInto(backup, target, ".trg-update-rollback-", plain) || Sha256FileHex(target, hash_error) != expected) {
       ok = false;
     }
-  }
-  if (!ok) {
-    error = "The previous files could not be restored.";
-    Log(options, "rollback failed");
-  } else {
-    Log(options, "rollback complete");
   }
   return ok;
+}
+
+bool Rollback(const UpdateJob& job, const std::vector<JournalEntry>& changed, const InstallOptions& options,
+              std::string& error) {
+  Log(options, "rollback start");
+  if (!Restore(job, changed)) {
+    AppendJournal(Workspace(job), "rollback-failed");
+    error = "The previous files could not be restored.";
+    Log(options, "rollback failed");
+    return false;
+  }
+  AppendJournal(Workspace(job), "rolledback");
+  Log(options, "rollback complete");
+  return true;
+}
+
+void RemoveWorkFolders(const UpdateJob& job) {
+  std::error_code ec;
+  std::filesystem::remove_all(job.backup_dir, ec);
+  std::filesystem::remove_all(job.staging_dir, ec);
 }
 
 }  // namespace
@@ -274,13 +403,23 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
     outcome.status = InstallStatus::kInvalidJob;
     return outcome;
   }
+  const UpdateInstallLock lock(job.install_dir);
+  if (!lock.held()) {
+    outcome.error = "Another update or recovery is already running for this installation.";
+    outcome.status = InstallStatus::kLocked;
+    return outcome;
+  }
+  if (ReadJournalState(Workspace(job)) != JournalState::kNone) {
+    outcome.error = "This update was already attempted; it will not be applied twice.";
+    outcome.status = InstallStatus::kInvalidJob;
+    return outcome;
+  }
 
   std::vector<ManifestEntry> entries;
   if (!ReadManifest(job, options, entries, outcome.error)) {
     outcome.status = InstallStatus::kInvalidJob;
     return outcome;
   }
-
   std::string restart_relative;
   if (!NormalizeRelativePath(RelativePath(job.restart_executable, job.install_dir), restart_relative)) {
     outcome.error = "The restart program is not inside the installation.";
@@ -293,70 +432,47 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
     outcome.status = InstallStatus::kInvalidJob;
     return outcome;
   }
-
-  for (ManifestEntry& entry : entries) {
-    std::error_code ec;
-    const std::filesystem::file_status status = std::filesystem::symlink_status(entry.target, ec);
-    if (status.type() == std::filesystem::file_type::not_found) {
-      entry.existed = false;
-      continue;
-    }
-    if (ec) {
-      outcome.error = "Cannot inspect " + entry.relative + ".";
-      outcome.status = InstallStatus::kInvalidJob;
-      return outcome;
-    }
-    entry.existed = std::filesystem::exists(status);
+  if (!Preflight(job, entries, options, outcome.error)) {
+    Log(options, "preflight failed: " + outcome.error);
+    outcome.status = InstallStatus::kPreflightFailed;
+    return outcome;
   }
-
   if (!MakeBackup(entries, options, outcome.error)) {
     Log(options, "backup failed: " + outcome.error);
-    std::error_code ec;
-    std::filesystem::remove_all(job.backup_dir, ec);
-    std::filesystem::remove_all(job.staging_dir, ec);
+    RemoveWorkFolders(job);
+    outcome.status = InstallStatus::kBackupFailed;
+    return outcome;
+  }
+  if (!AppendJournal(Workspace(job), "begin")) {
+    outcome.error = "Cannot write the update journal.";
     outcome.status = InstallStatus::kBackupFailed;
     return outcome;
   }
 
   Log(options, "replacing " + std::to_string(entries.size()) + " files");
-  std::vector<ManifestEntry> installed;
+  std::vector<JournalEntry> changed;
   std::string failure;
-  for (size_t index = 0; index < entries.size(); ++index) {
-    ManifestEntry& entry = entries[index];
+  for (const ManifestEntry& entry : entries) {
+    if (Interrupted(options, "replace")) {
+      outcome.status = InstallStatus::kInterrupted;
+      return outcome;
+    }
     std::error_code ec;
     std::filesystem::create_directories(entry.target.parent_path(), ec);
     if (ec) {
       failure = "Cannot create the folder for " + entry.relative + ".";
       break;
     }
-    std::filesystem::path temporary;
-    bool found = false;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-      temporary = entry.target.parent_path() / (".trg-update-" + std::to_string(CurrentProcessIdValue()) + "-" +
-                                                 std::to_string(index) + "-" + std::to_string(attempt) + ".tmp");
-      if (!std::filesystem::exists(temporary, ec) && !ec) {
-        found = true;
-        break;
-      }
-      ec.clear();
-    }
-    if (!found) {
-      failure = "Cannot find a free temporary name for " + entry.relative + ".";
+    if (!AppendJournal(Workspace(job), "replace\t" + std::string(entry.existed ? "1" : "0") + "\t" + entry.relative)) {
+      failure = "Cannot write the update journal.";
       break;
     }
-    std::filesystem::copy_file(entry.source, temporary, std::filesystem::copy_options::overwrite_existing, ec);
-    if (ec) {
-      std::filesystem::remove(temporary, ec);
-      failure = "Cannot write " + entry.relative + ".";
-      break;
-    }
-    if (!ReplaceFileOr(temporary, entry.target, options)) {
-      std::filesystem::remove(temporary, ec);
+    changed.push_back({entry.relative, entry.existed});
+    if (!CopyInto(entry.source, entry.target, ".trg-update-", options)) {
       failure = "Cannot replace " + entry.relative + ".";
       break;
     }
-    installed.push_back(entry);
-    if (!VerifyCopy(entry, failure)) {
+    if (!VerifyInstalled(entry, failure)) {
       break;
     }
   }
@@ -364,18 +480,19 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
   if (!failure.empty()) {
     Log(options, "install failed: " + failure);
     outcome.error = failure;
-    const bool restored = Rollback(installed, options, outcome.error);
+    const bool restored = Rollback(job, changed, options, outcome.error);
     if (restored) {
-      std::error_code ec;
-      std::filesystem::remove_all(job.backup_dir, ec);
-      std::filesystem::remove_all(job.staging_dir, ec);
+      RemoveWorkFolders(job);
     }
-    outcome.status = restored ? InstallStatus::kInstallFailedRolledBack
-                              : InstallStatus::kInstallFailedRollbackFailed;
+    outcome.status = restored ? InstallStatus::kInstallFailedRolledBack : InstallStatus::kInstallFailedRollbackFailed;
     return outcome;
   }
   Log(options, "replacement complete");
   Log(options, "verification complete");
+  if (Interrupted(options, "verified")) {
+    outcome.status = InstallStatus::kInterrupted;
+    return outcome;
+  }
 
   if (restart) {
     Log(options, "restart start");
@@ -383,23 +500,75 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
     if (!LaunchApplication(job.restart_executable, job.restart_arguments, job.install_dir, restart_error, true)) {
       Log(options, "restart failed: " + restart_error);
       outcome.error = restart_error;
-      const bool restored = Rollback(installed, options, outcome.error);
+      const bool restored = Rollback(job, changed, options, outcome.error);
       if (restored) {
-        std::error_code ec;
-        std::filesystem::remove_all(job.backup_dir, ec);
-        std::filesystem::remove_all(job.staging_dir, ec);
+        RemoveWorkFolders(job);
       }
-      outcome.status = restored ? InstallStatus::kRestartFailedRolledBack
-                                : InstallStatus::kRestartFailedRollbackFailed;
+      outcome.status =
+          restored ? InstallStatus::kRestartFailedRolledBack : InstallStatus::kRestartFailedRollbackFailed;
       return outcome;
     }
     Log(options, "restart complete");
   }
 
-  std::error_code ec;
-  std::filesystem::remove_all(job.backup_dir, ec);
-  std::filesystem::remove_all(job.staging_dir, ec);
+  AppendJournal(Workspace(job), "committed");
+  RemoveWorkFolders(job);
   outcome.status = InstallStatus::kSuccess;
+  return outcome;
+}
+
+InstallOutcome RecoverInstall(const UpdateJob& job, const InstallOptions& options) {
+  InstallOutcome outcome;
+  if (!ValidateInstallJob(job, outcome.error)) {
+    outcome.status = InstallStatus::kInvalidJob;
+    return outcome;
+  }
+  const UpdateInstallLock lock(job.install_dir);
+  if (!lock.held()) {
+    outcome.error = "Another update or recovery is already running for this installation.";
+    outcome.status = InstallStatus::kLocked;
+    return outcome;
+  }
+  const JournalState state = ReadJournalState(Workspace(job));
+  if (state != JournalState::kOpen) {
+    outcome.error = state == JournalState::kRecoveryAttempted
+                        ? "The interrupted update was already recovered once without success."
+                        : "There is no interrupted update to recover.";
+    outcome.status = InstallStatus::kRecoveryFailed;
+    return outcome;
+  }
+
+  std::vector<JournalEntry> changed;
+  for (const std::string& line : JournalLines(Workspace(job))) {
+    if (!line.starts_with("replace\t") || line.size() < 11 || line[9] != '\t' || (line[8] != '0' && line[8] != '1')) {
+      continue;
+    }
+    std::string relative;
+    std::filesystem::path target;
+    if (!NormalizeRelativePath(std::string_view(line).substr(10), relative) || IsProtectedRelativePath(relative) ||
+        !CheckTarget(relative, job, target, outcome.error)) {
+      outcome.error = "The update journal is damaged.";
+      outcome.status = InstallStatus::kRecoveryFailed;
+      return outcome;
+    }
+    changed.push_back({relative, line[8] == '1'});
+  }
+  if (!AppendJournal(Workspace(job), "recovery")) {
+    outcome.error = "Cannot write the update journal.";
+    outcome.status = InstallStatus::kRecoveryFailed;
+    return outcome;
+  }
+  Log(options, "recovery of " + std::to_string(changed.size()) + " files");
+  if (!Restore(job, changed)) {
+    outcome.error = "The previous files could not be restored.";
+    outcome.status = InstallStatus::kRecoveryFailed;
+    Log(options, "recovery failed");
+    return outcome;
+  }
+  AppendJournal(Workspace(job), "recovered");
+  RemoveWorkFolders(job);
+  Log(options, "recovery complete");
+  outcome.status = InstallStatus::kRecovered;
   return outcome;
 }
 

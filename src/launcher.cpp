@@ -751,6 +751,23 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
           Finish(cb_.quit);
         }
         break;
+      case trg::update::UpdateUiAction::kCancel:
+        updater_->Cancel();
+        break;
+      case trg::update::UpdateUiAction::kRecover:
+        if (install_.running()) {
+          launcher_->SetStatus("Wait for the current install to finish.", 5.0);
+          break;
+        }
+        if (!launcher_->Save()) {
+          break;
+        }
+        SavePlacement(placement_.Flush());
+        if (RestartForUpdate([this] { return updater_->BeginRecovery(); })) {
+          skip_finish_save_ = true;
+          Finish(cb_.quit);
+        }
+        break;
       case trg::update::UpdateUiAction::kNone:
         break;
     }
