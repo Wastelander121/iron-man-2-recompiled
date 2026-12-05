@@ -37,6 +37,9 @@ struct GraphicsAdapter {
 // integrated) comes first.
 std::vector<GraphicsAdapter> ListGraphicsAdapters();
 
+// The cards GraphicsAdapters() found, waiting for a detection in progress or starting one.
+std::vector<GraphicsAdapter> CachedGraphicsAdapters();
+
 struct GraphicsAdapterDetails {
   int index = -1;
   std::string name;

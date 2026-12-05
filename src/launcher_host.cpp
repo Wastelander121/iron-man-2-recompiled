@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,17 +37,22 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "frame_counter.h"
 #include "game_files.h"
 #include "game_manifest.h"
+#include "graphics_adapters.h"
+#include "graphics_detection.h"
+#include "graphics_failure.h"
 #include "hang_watchdog.h"
 #include "input_focus.h"
 #include "input_summary.h"
 #include "internal_render_scale.h"
 #include "launcher.h"
+#include "launcher_frame_rate.h"
 #include "log_filter.h"
 #include "log_path.h"
 #include "modal_dialog.h"
 #include "platform.h"
 #include "port_version.h"
 #include "profile_fix.h"
+#include "retained_resources.h"
 #include "session_lifecycle.h"
 #include "session_log.h"
 #include "xmsg_diagnostics.h"
@@ -140,6 +146,10 @@ class LauncherHost final : public rex::ReXApp {
   }
 
   void OnPostInitLogging() override {
+#if defined(_WIN32)
+    // The Graphics card is applied before the window exists; the cards are found while the settings load.
+    GraphicsAdapters().Start();
+#endif
     InitializeProcessUptime();
     InstallCrashReports();
     BeginSession();
@@ -180,6 +190,7 @@ class LauncherHost final : public rex::ReXApp {
   }
 
   void OnPreSetup(rex::RuntimeConfig&) override {
+    rex::cvar::SetFlagByName(kShowAfterFirstPresentCvar, "true");
     settings_.Capture(PlayerSettingsPath(user_data_root()), shipped_config_);
     show_launcher_ = !guest_ready_ || ShouldShowLauncher(game_data_root());
     if (show_launcher_) {
@@ -201,10 +212,42 @@ class LauncherHost final : public rex::ReXApp {
     if (ReXApp::SetupPresentation() && imgui_drawer()) {
       return true;
     }
-    ReportStartupFailure(StartupPhase::kGraphicsInit, "Graphics unavailable");
+    const GraphicsFailure failure = DescribeGraphicsFailure(GraphicsFailureFactsNow());
+    ReportStartupFailure(StartupPhase::kGraphicsInit, failure.component + ": " + failure.reason);
+    for (const std::string& action : failure.actions) {
+      REXLOG_ERROR("Graphics recovery: {}", action);
+    }
     const auto check = CheckGameFiles(game_data_root());
-    RunLauncherWithoutGraphics({Utf8(game_data_root()), check.detail, check.state == GameFiles::kReady});
+    GraphicsFallbackInfo info{Utf8(game_data_root()), check.detail, check.state == GameFiles::kReady,
+                              failure.component, GraphicsFailureText(failure)};
+    if (!rex::cvar::GetFlagByName(kGraphicsAdapterSetting).empty()) {
+      info.reset_graphics_card = [file = PlayerSettingsPath(user_data_root())] { return ResetGraphicsCardChoice(file); };
+    }
+    RunLauncherWithoutGraphics(info);
     return false;
+  }
+
+  GraphicsFailureFacts GraphicsFailureFactsNow() const {
+    GraphicsFailureFacts facts;
+    facts.backend = GraphicsBackendName();
+    facts.gpu_plugin = rex::cvar::GetFlagByName("gpu_plugin");
+    facts.config_file = Utf8(shipped_config_.filename());
+    std::error_code ec;
+    facts.config_found = !shipped_config_.empty() && fs::is_regular_file(shipped_config_, ec);
+    if (facts.config_found) {
+      std::ifstream config(shipped_config_, std::ios::binary);
+      const std::string text((std::istreambuf_iterator<char>(config)), std::istreambuf_iterator<char>());
+      facts.config_names_plugin = text.find("gpu_plugin") != std::string::npos;
+    }
+    facts.saved_card = rex::cvar::GetFlagByName(kGraphicsAdapterSetting);
+    const std::vector<GraphicsAdapter> adapters = CachedGraphicsAdapters();
+    facts.usable_cards = int(adapters.size());
+    if (const auto choice = ResolveGraphicsAdapter(facts.saved_card, adapters)) {
+      facts.selected_card = GraphicsAdapterLabel(choice->adapter, adapters);
+    }
+    facts.settings_file = Utf8(PlayerSettingsPath(user_data_root()));
+    facts.log_file = Utf8(ActiveLogFile());
+    return facts;
   }
 
   void OnConfigureFonts(ImFontAtlas* atlas) override {
@@ -351,6 +394,9 @@ class LauncherHost final : public rex::ReXApp {
       runtime()->input_system()->Shutdown();
     }
 #endif
+    // Joined and released here, on the UI thread between frames, rather than in static destruction.
+    GraphicsAdapters().Shutdown();
+    LauncherResources().ReleaseNow();
     DetachWindowHost();
     EndSession();
     if (IsNormalExit(GlobalLifecycle().exit_classification())) {

@@ -28,6 +28,7 @@
 #include "active_log.h"
 #include "crash_report.h"
 #include "dpi.h"
+#include "graphics_failure.h"
 #include "localization/ui_text.h"
 #include "port_version.h"
 #include "relaunch_command.h"
@@ -63,6 +64,7 @@ BOOL CALLBACK AddMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM user) {
   found.work_width = info.rcWork.right - info.rcWork.left;
   found.work_height = info.rcWork.bottom - info.rcWork.top;
   found.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+  found.device = Utf8(std::filesystem::path(info.szDevice));
   DEVMODEW mode{};
   mode.dmSize = sizeof(mode);
   if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
@@ -91,6 +93,27 @@ PreShowPlan g_plan;
 WindowPlacement g_saved;
 HHOOK g_hook = nullptr;
 std::optional<PreShowResult> g_result;
+// Where the window was created, when PlaceHiddenWindow moved it before it was shown.
+std::optional<Rect> g_created;
+
+// Maximized with `normal` as its restored rectangle. Window placement uses workspace coordinates, which exclude a
+// taskbar at the top or left of the display.
+void MaximizeWithRestoreRect(HWND window, const Rect& normal) {
+  const RECT screen{normal.left, normal.top, normal.right, normal.bottom};
+  MONITORINFO info{sizeof(info)};
+  WINDOWPLACEMENT placement{sizeof(placement)};
+  if (!GetMonitorInfoW(MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST), &info) ||
+      !GetWindowPlacement(window, &placement)) {
+    ShowWindow(window, SW_MAXIMIZE);
+    return;
+  }
+  const LONG dx = info.rcWork.left - info.rcMonitor.left;
+  const LONG dy = info.rcWork.top - info.rcMonitor.top;
+  placement.rcNormalPosition = {normal.left - dx, normal.top - dy, normal.right - dx, normal.bottom - dy};
+  placement.showCmd = SW_SHOWMAXIMIZED;
+  placement.flags = 0;
+  SetWindowPlacement(window, &placement);
+}
 
 LRESULT CALLBACK PreShowProc(int code, WPARAM wparam, LPARAM lparam) {
   const auto* message = reinterpret_cast<const CWPSTRUCT*>(lparam);
@@ -101,13 +124,15 @@ LRESULT CALLBACK PreShowProc(int code, WPARAM wparam, LPARAM lparam) {
     const HWND window = message->hwnd;
     RECT before;
     GetWindowRect(window, &before);
-    g_result = PreShowResult{{{before.left, before.top, before.right, before.bottom}, false}, g_saved};
-    if (g_plan.normal) {
+    const Rect created = g_created.value_or(Rect{before.left, before.top, before.right, before.bottom});
+    g_created.reset();
+    g_result = PreShowResult{{created, false}, g_saved};
+    // A window already placed while hidden is at its final size here, so neither call below resizes it.
+    if (g_plan.maximized) {
+      MaximizeWithRestoreRect(window, g_plan.normal.value_or(created));
+    } else if (g_plan.normal) {
       SetWindowPos(window, nullptr, g_plan.normal->left, g_plan.normal->top, g_plan.normal->width(),
                    g_plan.normal->height(), SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    if (g_plan.maximized) {
-      ShowWindow(window, SW_MAXIMIZE);
     }
     UnhookWindowsHookEx(hook);
     return 0;
@@ -282,6 +307,9 @@ std::vector<MonitorInfo> ListMonitors() {
       found.refresh_hz = int(mode->refresh_rate + 0.5f);
     }
     found.primary = displays[i] == primary;
+    if (const char* name = SDL_GetDisplayName(displays[i])) {
+      found.device = name;
+    }
     monitors.push_back(found);
   }
   SDL_free(displays);
@@ -310,10 +338,18 @@ void SetApplicationId() {}
 
 void ReportGraphicsFailure() {}
 
-void RunLauncherWithoutGraphics(const GraphicsFallbackInfo&) {
-  rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error,
-                            TrMessage("The game needs a working DirectX 12 graphics driver. Update your graphics driver, "
-                                      "then see the logs folder for details."));
+void RunLauncherWithoutGraphics(const GraphicsFallbackInfo& info) {
+  const std::string text = TrMessage("The game needs a working DirectX 12 graphics driver. Update your graphics "
+                                     "driver, then see the logs folder for details.");
+  const std::string message = info.failure_text.empty() ? text : info.failure_text + "\n\n" + text;
+  if (!info.reset_graphics_card) {
+    rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, message);
+    return;
+  }
+  const std::wstring question = PathFromUtf8(message + "\n\n" + kResetGraphicsCardQuestion).wstring();
+  if (MessageBoxW(nullptr, question.c_str(), L"Iron Man 2", MB_ICONERROR | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+    info.reset_graphics_card();
+  }
 }
 
 std::vector<Rect> WorkAreas() {
@@ -340,6 +376,11 @@ std::optional<WindowState> QueryWindowState(void* native_handle) {
   return state;
 }
 
+bool WindowVisible(void* native_handle) {
+  const HWND window = static_cast<HWND>(native_handle);
+  return window && IsWindow(window) && IsWindowVisible(window);
+}
+
 void ApplyWindowPlacement(void* native_handle, const WindowPlacement& placement) {
   const HWND window = static_cast<HWND>(native_handle);
   if (!window || !IsWindow(window)) {
@@ -353,6 +394,48 @@ void ApplyWindowPlacement(void* native_handle, const WindowPlacement& placement)
   }
 }
 
+void PlaceHiddenWindow(void* native_handle, const PreShowPlan& plan) {
+  const HWND window = static_cast<HWND>(native_handle);
+  if (!window || !IsWindow(window) || IsWindowVisible(window) || !plan.Needed()) {
+    return;
+  }
+  Rect target;
+  if (plan.maximized) {
+    RECT near_rect{};
+    if (plan.normal) {
+      near_rect = {plan.normal->left, plan.normal->top, plan.normal->right, plan.normal->bottom};
+    } else {
+      GetWindowRect(window, &near_rect);
+    }
+    const HMONITOR monitor = MonitorFromRect(&near_rect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(info)};
+    UINT dpi_x = 0;
+    UINT dpi_y = 0;
+    if (!GetMonitorInfoW(monitor, &info) || FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y))) {
+      return;
+    }
+    RECT framed = info.rcWork;
+    const DWORD style = DWORD(GetWindowLongPtrW(window, GWL_STYLE));
+    const DWORD ex_style = DWORD(GetWindowLongPtrW(window, GWL_EXSTYLE));
+    if (!AdjustWindowRectExForDpi(&framed, style, FALSE, ex_style, dpi_x)) {
+      return;
+    }
+    target = MaximizedWindowRect({info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom},
+                                 {framed.left, framed.top, framed.right, framed.bottom});
+  } else {
+    target = *plan.normal;
+  }
+  RECT created{};
+  if (!g_created && GetWindowRect(window, &created)) {
+    g_created = Rect{created.left, created.top, created.right, created.bottom};
+  }
+  // The first move may cross to a display of another DPI, where SDL keeps the old client size; the second sets it.
+  for (int pass = 0; pass < 2; ++pass) {
+    SetWindowPos(window, nullptr, target.left, target.top, target.width(), target.height(),
+                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+  }
+}
+
 void InstallPreShowPlacement(const PreShowPlan& plan, const WindowPlacement& saved) {
   if (g_hook || !plan.Needed()) {
     return;
@@ -360,6 +443,7 @@ void InstallPreShowPlacement(const PreShowPlan& plan, const WindowPlacement& sav
   g_plan = plan;
   g_saved = saved;
   g_result.reset();
+  g_created.reset();
   g_hook = SetWindowsHookExW(WH_CALLWNDPROC, PreShowProc, nullptr, GetCurrentThreadId());
 }
 
@@ -401,6 +485,8 @@ bool RelaunchSelf(std::wstring_view extra_args) {
   }
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESHOWWINDOW;
+  startup.wShowWindow = SW_SHOWNORMAL;
   PROCESS_INFORMATION process{};
   if (!CreateProcessW(exe, command_line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
                       &process)) {
@@ -408,6 +494,9 @@ bool RelaunchSelf(std::wstring_view extra_args) {
     CancelSessionLogHandoff();
     return false;
   }
+  // This process is in the foreground and about to exit, so the new window may take the foreground from it.
+  const bool foreground = AllowSetForegroundWindow(process.dwProcessId) != FALSE;
+  REXLOG_INFO("Relaunch: process {} started, foreground handed over: {}", process.dwProcessId, foreground);
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
   return true;
@@ -624,7 +713,11 @@ void DrawLauncherWithoutGraphics(SDL_Window* window, const SoftwareText& text, S
   row_y += kFallbackRowStep;
   DrawStatusRow(surface, text, row_y, "Folder", FitToWidth(text, info.game_dir, max_value_width), kDimText);
   row_y += kFallbackRowStep;
-  DrawStatusRow(surface, text, row_y, "Graphics", "Vulkan setup required", kWarningText);
+  DrawStatusRow(surface, text, row_y, "Graphics",
+                FitToWidth(text, info.graphics_status.empty() ? std::string("Vulkan setup required")
+                                                              : info.graphics_status + " failed",
+                           max_value_width),
+                kWarningText);
 
   DrawButton(surface, text, kPlayButton, "PLAY", true, hovered == FallbackButton::kPlay);
   DrawButton(surface, text, kQuitButton, "QUIT", false, hovered == FallbackButton::kQuit);
@@ -677,6 +770,18 @@ void ReportGraphicsFailure() {
 }
 
 void RunLauncherWithoutGraphics(const GraphicsFallbackInfo& info) {
+  if (info.reset_graphics_card) {
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "No"},
+        {0, 1, "Yes"},
+    };
+    const std::string question = info.failure_text + "\n\n" + kResetGraphicsCardQuestion;
+    const SDL_MessageBoxData box{SDL_MESSAGEBOX_ERROR, nullptr, kWindowTitle, question.c_str(), 2, buttons, nullptr};
+    int pressed = 0;
+    if (SDL_ShowMessageBox(&box, &pressed) && pressed == 1) {
+      info.reset_graphics_card();
+    }
+  }
   const SoftwareText text;
   SDL_Window* window = SDL_CreateWindow(kWindowTitle, kFallbackWidth, kFallbackHeight, 0);
   if (!window || !SDL_GetWindowSurface(window)) {
@@ -780,6 +885,10 @@ std::optional<WindowState> QueryWindowState(void*) {
   return state;
 }
 
+bool WindowVisible(void*) {
+  return true;
+}
+
 void ApplyWindowPlacement(void*, const WindowPlacement& placement) {
   SDL_Window* window = LauncherWindow();
   if (!window) {
@@ -795,6 +904,8 @@ void ApplyWindowPlacement(void*, const WindowPlacement& placement) {
 }
 
 void InstallPreShowPlacement(const PreShowPlan&, const WindowPlacement&) {}
+
+void PlaceHiddenWindow(void*, const PreShowPlan&) {}
 
 std::optional<PreShowResult> TakePreShowResult() {
   return std::nullopt;

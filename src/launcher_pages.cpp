@@ -214,7 +214,11 @@ void RenderResolutionRow(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapte
            "resolution_scale", "1", RenderResolutionOptions(max_scale));
 }
 
-void GraphicsCardRow(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters) {
+void GraphicsCardRow(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters, bool detecting) {
+  if (detecting && adapters.empty()) {
+    ui.Info("Graphics card", "Detecting graphics cards...");
+    return;
+  }
   const auto choice = ResolveGraphicsAdapter(ui.settings().Get(kGraphicsAdapterSetting), adapters);
   if (!choice) {
     ui.Info("Graphics card", "No compatible graphics card was found.");
@@ -399,6 +403,8 @@ trg::PlayCheck PlayCheckFor(PlayBlock block) {
       return {false, "The game files are not ready: see the Play page.", 0};
     case PlayBlock::kNoRuntime:
       return {false, "The native game runtime is unavailable.", 0};
+    case PlayBlock::kDetectingGraphics:
+      return {false, "Detecting graphics cards...", 0};
     case PlayBlock::kNone:
       break;
   }
@@ -438,8 +444,8 @@ void DrawDisplayPage(trg::Ui& ui, const std::vector<MonitorInfo>& monitors) {
            kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str(), FrameRateOptions());
 }
 
-void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters) {
-  GraphicsCardRow(ui, adapters);
+void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters, bool detecting) {
+  GraphicsCardRow(ui, adapters, detecting);
   ui.Info("Renderer", GraphicsBackendName());
   RenderResolutionRow(ui, adapters);
   ui.Combo("Internal render resolution",

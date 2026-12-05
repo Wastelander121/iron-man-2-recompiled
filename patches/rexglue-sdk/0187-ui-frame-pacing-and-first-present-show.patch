@@ -1,0 +1,671 @@
+A UI-only repaint is paced to ui_frame_rate_limit frames per second on absolute monotonic deadlines when the
+display refreshes faster than that, and at 4 Hz while the window is minimized or occluded; a stall starts a new
+deadline grid instead of drawing the missed frames. While the limit is set, aggregated samples of UI build, submit,
+present, vertical blank wait and UI thread CPU time are logged once each. 0, the default, keeps the display-paced
+behaviour, and a refreshing guest output always takes precedence.
+
+window_show_after_first_present keeps a new window hidden until its first UI thread frame is ready, or until a
+timeout, so it never shows an unpainted client area. Windows shows it after the DXGI present; elsewhere it is mapped
+right before the first Vulkan present, which may block on a surface that was never mapped.
+
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+index 8793105..8bacece 100644
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -33,6 +33,7 @@
+ #include <rex/ui/flags.h>
+ #include <rex/ui/surface.h>
+ #include <rex/ui/ui_drawer.h>
++#include <rex/ui/ui_frame_pacing.h>
+ 
+ #if REX_PLATFORM_WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+@@ -866,6 +867,8 @@ class Presenter {
+   // it, which paints the UI too, instead of presenting the same guest frame again. Otherwise it waits
+   // for the display refresh interval where no vertical blank wait limits it.
+   void ScheduleUIRepaintFromUIThread();
++  void ScheduleUIRepaintAt(uint64_t deadline_ns);
++  void NoteUIFramePainted(PaintResult result, uint64_t wait_ns, uint64_t paint_start_ns);
+   // May be called from any thread.
+   void CancelScheduledUIRepaint();
+   void UIRepaintThread();
+@@ -1013,6 +1016,18 @@ class Presenter {
+   bool ui_repaint_thread_shutdown_ = false;
+   std::thread ui_repaint_thread_;
+ 
++  // The ui_frame_rate_limit pacing of UI-only repaints and its diagnostics. UI thread only.
++  UIFramePacer ui_frame_pacer_;
++  UILoopMonitor ui_loop_monitor_;
++  int64_t ui_drawers_ns_ = 0;
++  int64_t ui_present_call_ns_ = 0;
++
++ protected:
++  // Backends call this right before the present call of a UI thread paint, splitting submit from present time.
++  void NoteUIPresentCall();
++
++ private:
++
+   // Platform-specific, but implementation-agnostic parts, primarily for
+   // limiting of the frame rate of the UI to avoid drawing the UI at extreme
+   // frame rates wasting the CPU and the GPU resources and starving everything
+diff --git a/include/rex/ui/ui_frame_pacing.h b/include/rex/ui/ui_frame_pacing.h
+new file mode 100644
+index 0000000..7b50e37
+--- /dev/null
++++ b/include/rex/ui/ui_frame_pacing.h
+@@ -0,0 +1,257 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace rex::ui {
++
++inline constexpr int64_t kUINsPerSecond = 1'000'000'000;
++inline constexpr int64_t kUINsPerMs = 1'000'000;
++// While the window cannot be seen the UI is drawn only often enough to notice it coming back.
++inline constexpr int64_t kUIHiddenFrameIntervalNs = 250 * kUINsPerMs;
++
++inline int64_t UIFrameIntervalNs(int32_t limit_hz) {
++  return limit_hz > 0 ? kUINsPerSecond / limit_hz : 0;
++}
++
++// A display refreshing no faster than the limit already paces the UI through its vertical blank.
++inline bool UIFrameLimitNeedsPacing(int32_t limit_hz, double refresh_hz) {
++  return limit_hz > 0 && (!(refresh_hz > 0.0) || refresh_hz > double(limit_hz) * 1.05);
++}
++
++// Absolute deadlines on a monotonic clock, so frames stay on one grid without drift, and a stall starts a new grid
++// instead of drawing the missed frames in a burst.
++class UIFramePacer {
++ public:
++  void SetInterval(int64_t interval_ns) {
++    if (interval_ns != interval_) {
++      interval_ = interval_ns;
++      scheduled_ = false;
++    }
++  }
++  int64_t interval_ns() const { return interval_; }
++
++  // When the frame after one presented at `now_ns` is due.
++  int64_t FramePresented(int64_t now_ns) {
++    if (interval_ <= 0) {
++      return now_ns;
++    }
++    // A frame that started on time keeps the grid even when its present ends after the next slot, which is then
++    // painted at once. A stall of two intervals or a clock step starts a new grid instead of drawing missed frames.
++    if (!scheduled_ || deadline_ - now_ns > interval_ || now_ns - deadline_ >= 2 * interval_) {
++      scheduled_ = true;
++      deadline_ = now_ns;
++    }
++    deadline_ += interval_;
++    return deadline_;
++  }
++
++  void Reset() { scheduled_ = false; }
++
++ private:
++  int64_t interval_ = 0;
++  int64_t deadline_ = 0;
++  bool scheduled_ = false;
++};
++
++// Wall-clock time of one UI frame: building and recording the UI, submitting the frame, and the present call.
++struct UIFrameTimes {
++  int64_t build_ns = 0;
++  int64_t submit_ns = 0;
++  int64_t present_ns = 0;
++};
++
++struct UILoopSample {
++  int64_t frames = 0;
++  int64_t elapsed_ns = 0;
++  double hz = 0.0;
++  UIFrameTimes total;
++  int64_t wait_ns = 0;
++  int64_t max_present_ns = 0;
++  int64_t slow_presents = 0;
++  int cpu_pct = -1;  // the UI thread's own CPU time, -1 when unavailable
++  bool first = false;
++  bool excessive_rate = false;
++  bool present_stall = false;
++};
++
++// Aggregates presented frames into wall-clock samples once the UI has run long enough to be stable. Each kind of
++// line is reported once, so a long session does not fill the log.
++class UILoopMonitor {
++ public:
++  static constexpr int64_t kWarmupNs = 5 * kUINsPerSecond;
++  static constexpr int64_t kWindowNs = 5 * kUINsPerSecond;
++  static constexpr int64_t kSlowPresentNs = 50 * kUINsPerMs;
++  static constexpr int64_t kStallMinFrames = 3;
++
++  explicit UILoopMonitor(int32_t target_hz = 60) : target_hz_(target_hz) {}
++
++  void SetTarget(int32_t target_hz) {
++    if (target_hz != target_hz_) {
++      target_hz_ = target_hz;
++      Reset();
++    }
++  }
++  int32_t target_hz() const { return target_hz_; }
++
++  void Waited(int64_t ns) {
++    if (windowed_) {
++      wait_ += ns;
++    }
++  }
++
++  std::optional<UILoopSample> FramePresented(int64_t now_ns, const UIFrameTimes& times,
++                                             int64_t thread_cpu_ns = -1) {
++    if (!active_) {
++      active_ = true;
++      active_since_ = now_ns;
++    }
++    if (!windowed_) {
++      if (now_ns - active_since_ >= kWarmupNs) {
++        StartWindow(now_ns, thread_cpu_ns);
++      }
++      return std::nullopt;
++    }
++    ++frames_;
++    total_.build_ns += times.build_ns;
++    total_.submit_ns += times.submit_ns;
++    total_.present_ns += times.present_ns;
++    max_present_ = std::max(max_present_, times.present_ns);
++    slow_presents_ += times.present_ns > kSlowPresentNs ? 1 : 0;
++    const int64_t elapsed = now_ns - window_start_;
++    if (elapsed < kWindowNs) {
++      return std::nullopt;
++    }
++    UILoopSample sample;
++    sample.frames = frames_;
++    sample.elapsed_ns = elapsed;
++    sample.hz = double(frames_) * double(kUINsPerSecond) / double(elapsed);
++    sample.total = total_;
++    sample.wait_ns = wait_;
++    sample.max_present_ns = max_present_;
++    sample.slow_presents = slow_presents_;
++    if (thread_cpu_ns >= 0 && window_cpu_ >= 0) {
++      sample.cpu_pct = int(std::clamp<int64_t>((thread_cpu_ns - window_cpu_) * 100 / elapsed, 0, 100));
++    }
++    sample.first = !sampled_;
++    sample.excessive_rate = target_hz_ > 0 && sample.hz > target_hz_ * 1.5 && !rate_reported_;
++    sample.present_stall = frames_ >= kStallMinFrames && slow_presents_ * 2 >= frames_ && !stall_reported_;
++    sampled_ = true;
++    rate_reported_ = rate_reported_ || sample.excessive_rate;
++    stall_reported_ = stall_reported_ || sample.present_stall;
++    StartWindow(now_ns, thread_cpu_ns);
++    return sample;
++  }
++
++  // The UI stopped being drawn at the paced rate (hidden, or the limit was lifted): the next frames warm up again.
++  void Reset() {
++    active_ = false;
++    windowed_ = false;
++  }
++
++ private:
++  void StartWindow(int64_t now_ns, int64_t thread_cpu_ns) {
++    windowed_ = true;
++    window_start_ = now_ns;
++    window_cpu_ = thread_cpu_ns;
++    frames_ = 0;
++    total_ = {};
++    wait_ = 0;
++    max_present_ = 0;
++    slow_presents_ = 0;
++  }
++
++  int32_t target_hz_;
++  bool active_ = false;
++  bool windowed_ = false;
++  bool sampled_ = false;
++  bool rate_reported_ = false;
++  bool stall_reported_ = false;
++  int64_t active_since_ = 0;
++  int64_t window_start_ = 0;
++  int64_t window_cpu_ = -1;
++  int64_t frames_ = 0;
++  UIFrameTimes total_;
++  int64_t wait_ = 0;
++  int64_t max_present_ = 0;
++  int64_t slow_presents_ = 0;
++};
++
++namespace ui_loop_detail {
++inline double AverageMs(int64_t total_ns, int64_t frames) {
++  return frames > 0 ? double(total_ns) / double(frames) / double(kUINsPerMs) : 0.0;
++}
++inline int Percent(int64_t part_ns, int64_t whole_ns) {
++  return whole_ns > 0 ? int(std::clamp<int64_t>(part_ns * 100 / whole_ns, 0, 100)) : 0;
++}
++inline std::string Body(std::string_view renderer, const UILoopSample& s) {
++  char body[352];
++  std::snprintf(body, sizeof(body),
++                "renderer=%.*s frames=%lld elapsed_ms=%lld effective_hz=%.1f avg_build_ms=%.2f avg_submit_ms=%.2f "
++                "avg_present_ms=%.2f max_present_ms=%.1f avg_wait_ms=%.2f present_pct=%d wait_pct=%d",
++                int(renderer.size()), renderer.data(), static_cast<long long>(s.frames),
++                static_cast<long long>(s.elapsed_ns / kUINsPerMs), s.hz, AverageMs(s.total.build_ns, s.frames),
++                AverageMs(s.total.submit_ns, s.frames), AverageMs(s.total.present_ns, s.frames),
++                double(s.max_present_ns) / double(kUINsPerMs), AverageMs(s.wait_ns, s.frames),
++                Percent(s.total.present_ns, s.elapsed_ns), Percent(s.wait_ns, s.elapsed_ns));
++  std::string text = body;
++  if (s.cpu_pct >= 0) {
++    text += " ui_thread_cpu_pct=" + std::to_string(s.cpu_pct);
++  }
++  return text;
++}
++}  // namespace ui_loop_detail
++
++inline std::string UILoopSampleLine(std::string_view renderer, const UILoopSample& sample) {
++  return "UI frame pacing: loop_sample " + ui_loop_detail::Body(renderer, sample);
++}
++
++inline std::string UIExcessiveRateLine(std::string_view renderer, int32_t target_hz, const UILoopSample& sample) {
++  return "UI frame pacing: excessive_rate target_hz=" + std::to_string(target_hz) + " " +
++         ui_loop_detail::Body(renderer, sample);
++}
++
++inline std::string UIPresentStallLine(std::string_view renderer, const UILoopSample& sample) {
++  return "UI frame pacing: present_stall slow_presents=" + std::to_string(sample.slow_presents) + " " +
++         ui_loop_detail::Body(renderer, sample);
++}
++
++// Keeps a new window hidden until its first frame has been presented, so it never shows an unpainted client area.
++// Shown anyway once the timeout passes, so a renderer that never presents does not leave an invisible process.
++class DeferredWindowShow {
++ public:
++  enum class Show { kNo, kPresented, kTimedOut };
++
++  static constexpr int64_t kTimeoutNs = 4 * kUINsPerSecond;
++
++  void Defer(int64_t now_ns, int64_t timeout_ns = kTimeoutNs) {
++    pending_ = true;
++    deferred_at_ = now_ns;
++    deadline_ = now_ns + timeout_ns;
++  }
++  bool pending() const { return pending_; }
++  int64_t deferred_at() const { return deferred_at_; }
++
++  Show FramePresented() { return Resolve(Show::kPresented); }
++
++  Show Tick(int64_t now_ns) { return pending_ && now_ns >= deadline_ ? Resolve(Show::kTimedOut) : Show::kNo; }
++
++ private:
++  Show Resolve(Show why) {
++    if (!pending_) {
++      return Show::kNo;
++    }
++    pending_ = false;
++    return why;
++  }
++
++  bool pending_ = false;
++  int64_t deferred_at_ = 0;
++  int64_t deadline_ = 0;
++};
++
++}  // namespace rex::ui
+diff --git a/include/rex/ui/window.h b/include/rex/ui/window.h
+index f022e8f..5057243 100644
+--- a/include/rex/ui/window.h
++++ b/include/rex/ui/window.h
+@@ -740,6 +740,12 @@ class Window {
+   // Last, so the other virtual functions keep the vtable slots the game, built against the
+   // unpatched header, calls them through.
+   virtual double GetDisplayRefreshRate() const { return 0.0; }
++  // Minimized or covered, so a drawn UI frame cannot be seen. UI thread only.
++  virtual bool IsHiddenFromView() const { return false; }
++  // The presenter has presented a frame from the UI thread.
++  virtual void OnUIFramePresented() {}
++  // The presenter is about to present a frame drawn on the UI thread.
++  virtual void OnUIFrameReadyToPresent() {}
+ };
+ 
+ }  // namespace ui
+diff --git a/include/rex/ui/window_sdl.h b/include/rex/ui/window_sdl.h
+index af5e0e7..4d11340 100644
+--- a/include/rex/ui/window_sdl.h
++++ b/include/rex/ui/window_sdl.h
+@@ -20,6 +20,7 @@
+ 
+ #include <SDL3/SDL.h>
+ 
++#include <rex/ui/ui_frame_pacing.h>
+ #include <rex/ui/window.h>
+ #include <rex/ui/windowed_app_context_sdl.h>
+ 
+@@ -33,6 +34,9 @@ class WindowSDL final : public Window {
+ 
+   void* GetNativeWindowHandle() const override;
+   double GetDisplayRefreshRate() const override;
++  bool IsHiddenFromView() const override;
++  void OnUIFramePresented() override;
++  void OnUIFrameReadyToPresent() override;
+   bool SetRelativeMouseMode(bool enable) override;
+   bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) override;
+ 
+@@ -75,6 +79,8 @@ class WindowSDL final : public Window {
+   void ApplyCursorVisibilityNow();
+   void ApplyTextInputActiveNow();
+   void RearmCursorAutoHideTimer();
++  void ShowDeferredWindowIfDue();
++  static Uint32 DeferredShowTimerCallback(void* userdata, SDL_TimerID timer_id, Uint32 interval);
+ 
+   // Ratio between SDL window coordinates and the physical pixels listeners
+   // expect. Never zero.
+@@ -85,6 +91,9 @@ class WindowSDL final : public Window {
+   std::atomic<bool> paint_pending_{false};
+   // Auto-hide cursor bookkeeping (CursorVisibility::kAutoHidden).
+   SDL_TimerID cursor_hide_timer_ = 0;
++  DeferredWindowShow deferred_show_;
++  bool deferred_show_presented_ = false;
++  SDL_TimerID deferred_show_timer_ = 0;
+ };
+ 
+ }  // namespace rex::ui
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index efe66ad..be49d39 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -13,6 +13,7 @@
+ #include <atomic>
+ #include <cctype>
+ #include <chrono>
++#include <ctime>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+@@ -31,6 +32,10 @@
+ REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
+                     "Allow presentation from non-UI thread");
+ 
++REXCVAR_DEFINE_INT32(ui_frame_rate_limit, 0, "UI/Presenter",
++                     "Most UI-only frames drawn per second while no guest output is shown; 0 follows the display")
++    .range(0, 1000);
++
+ REXCVAR_DEFINE_BOOL(present_letterbox, true, "UI/Presenter",
+                     "Enable letterboxing for non-native aspect ratios");
+ 
+@@ -259,6 +264,32 @@ uint64_t SteadyNowNs() {
+                       .count());
+ }
+ 
++// CPU time the calling thread has used, -1 when unavailable.
++int64_t ThreadCpuNs() {
++#if REX_PLATFORM_WIN32
++  FILETIME created, exited, kernel, user;
++  if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
++    return -1;
++  }
++  const auto ticks = [](const FILETIME& time) {
++    return (int64_t(time.dwHighDateTime) << 32) | int64_t(time.dwLowDateTime);
++  };
++  return (ticks(kernel) + ticks(user)) * 100;
++#else
++  timespec time{};
++  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0) {
++    return -1;
++  }
++  return int64_t(time.tv_sec) * rex::ui::kUINsPerSecond + time.tv_nsec;
++#endif
++}
++
++#if REX_PLATFORM_WIN32
++constexpr char kUIRendererLabel[] = "d3d12";
++#else
++constexpr char kUIRendererLabel[] = "vulkan";
++#endif
++
+ // How long a UI repaint waits for the next guest frame, so a guest refreshing at under 20 Hz still
+ // gets the UI drawn at least that often.
+ constexpr uint64_t kUIRepaintGuestOutputWaitNs = 50'000'000;
+@@ -502,9 +533,14 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+       // in a way so that the UI won't be stealing all the remaining GPU
+       // resources if it's repainted continuously, and the window system itself
+       // doesn't limit the frame rate.
++      const uint64_t wait_start_ns = SteadyNowNs();
+       WaitForUITickFromUIThread();
++      const uint64_t paint_start_ns = SteadyNowNs();
++      ui_drawers_ns_ = 0;
++      ui_present_call_ns_ = 0;
+ 
+       paint_result = PaintAndPresent(draw_ui);
++      NoteUIFramePainted(paint_result, paint_start_ns - wait_start_ns, paint_start_ns);
+       if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+         // Request another PaintFromUIThread which will try to recover from the
+         // outdated connection in the next frame (not immediately, so the
+@@ -570,6 +606,47 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+   } else if (request_repaint_at_tick) {
+     ScheduleUIRepaintFromUIThread();
+   }
++  if ((paint_result == PaintResult::kPresented || paint_result == PaintResult::kPresentedSuboptimal) && window_) {
++    window_->OnUIFramePresented();
++  }
++}
++
++void Presenter::NoteUIPresentCall() {
++  if (is_in_ui_thread_paint_) {
++    ui_present_call_ns_ = int64_t(SteadyNowNs());
++    window_->OnUIFrameReadyToPresent();
++  }
++}
++
++void Presenter::NoteUIFramePainted(PaintResult result, uint64_t wait_ns, uint64_t paint_start_ns) {
++  const int32_t limit = REXCVAR_GET(ui_frame_rate_limit);
++  if (limit <= 0 || window_->IsHiddenFromView() ||
++      (result != PaintResult::kPresented && result != PaintResult::kPresentedSuboptimal)) {
++    ui_loop_monitor_.Reset();
++    return;
++  }
++  const int64_t end = int64_t(SteadyNowNs());
++  const int64_t start = int64_t(paint_start_ns);
++  const int64_t present_call = ui_present_call_ns_ >= start ? ui_present_call_ns_ : end;
++  UIFrameTimes times;
++  times.build_ns = std::min(ui_drawers_ns_, present_call - start);
++  times.submit_ns = present_call - start - times.build_ns;
++  times.present_ns = end - present_call;
++  ui_loop_monitor_.SetTarget(limit);
++  ui_loop_monitor_.Waited(int64_t(wait_ns));
++  const auto sample = ui_loop_monitor_.FramePresented(end, times, ThreadCpuNs());
++  if (!sample) {
++    return;
++  }
++  if (sample->first) {
++    REXLOG_INFO("{}", UILoopSampleLine(kUIRendererLabel, *sample));
++  }
++  if (sample->excessive_rate) {
++    REXLOG_WARN("{}", UIExcessiveRateLine(kUIRendererLabel, limit, *sample));
++  }
++  if (sample->present_stall) {
++    REXLOG_WARN("{}", UIPresentStallLine(kUIRendererLabel, *sample));
++  }
+ }
+ 
+ bool Presenter::RefreshGuestOutput(
+@@ -1234,6 +1311,7 @@ void Presenter::ExecuteUIDrawersFromUIThread(UIDrawContext& ui_draw_context) {
+   // iterator validity in this case.
+   assert_false(is_executing_ui_drawers_);
+   ui_draw_next_iterator_ = ui_drawers_.begin();
++  const uint64_t drawers_start_ns = SteadyNowNs();
+   is_executing_ui_drawers_ = true;
+   while (ui_draw_next_iterator_ != ui_drawers_.end()) {
+     // The current iterator may be invalidated, and ui_draw_next_iterator_ may
+@@ -1252,6 +1330,7 @@ void Presenter::ExecuteUIDrawersFromUIThread(UIDrawContext& ui_draw_context) {
+     }
+   }
+   is_executing_ui_drawers_ = false;
++  ui_drawers_ns_ += int64_t(SteadyNowNs() - drawers_start_ns);
+   ++ui_draw_current_;
+ }
+ 
+@@ -1590,7 +1669,19 @@ void Presenter::ScheduleUIRepaintFromUIThread() {
+   if (last_guest_output_refresh && now - last_guest_output_refresh < kUIRepaintGuestOutputWaitNs) {
+     deadline = last_guest_output_refresh + kUIRepaintGuestOutputWaitNs;
+   } else {
+-    double refresh_rate = window_->GetDisplayRefreshRate();
++    const int32_t limit = REXCVAR_GET(ui_frame_rate_limit);
++    const double refresh_rate = window_->GetDisplayRefreshRate();
++    if (limit > 0 && window_->IsHiddenFromView()) {
++      ui_frame_pacer_.SetInterval(kUIHiddenFrameIntervalNs);
++    } else if (UIFrameLimitNeedsPacing(limit, refresh_rate)) {
++      ui_frame_pacer_.SetInterval(UIFrameIntervalNs(limit));
++    } else {
++      ui_frame_pacer_.SetInterval(0);
++    }
++    if (ui_frame_pacer_.interval_ns() > 0) {
++      ScheduleUIRepaintAt(uint64_t(ui_frame_pacer_.FramePresented(int64_t(now))));
++      return;
++    }
+     bool vblank_limited = surface_paint_connection_has_implicit_vsync_;
+ #if REX_PLATFORM_WIN32
+     vblank_limited |= AreUITicksNeededFromUIThread();
+@@ -1605,9 +1696,13 @@ void Presenter::ScheduleUIRepaintFromUIThread() {
+       return;
+     }
+   }
++  ScheduleUIRepaintAt(deadline);
++}
++
++void Presenter::ScheduleUIRepaintAt(uint64_t deadline_ns) {
+   {
+     std::scoped_lock<std::mutex> ui_repaint_lock(ui_repaint_mutex_);
+-    ui_repaint_deadline_ns_ = deadline;
++    ui_repaint_deadline_ns_ = deadline_ns;
+   }
+   ui_repaint_condition_.notify_all();
+ }
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index e8dff0d..9b6fc91 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -14,6 +14,7 @@
+ #include <rex/ui/window_sdl.h>
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstring>
+ #include <filesystem>
+@@ -80,6 +81,15 @@ uint32_t ResolveWindowHeight(uint32_t requested_height) {
+   return requested_height;
+ }
+ 
++REXCVAR_DEFINE_BOOL(window_show_after_first_present, false, "UI/Window",
++                    "Keep a new window hidden until its first frame is ready to be seen");
++
++int64_t MonotonicNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
+ // SDL timer callback (runs on SDL's timer thread): defer the actual hide to
+ // the UI thread. The deferred function only touches the global SDL cursor and
+ // the window's nonvirtual cursor-visibility getter; the window owns the timer
+@@ -183,7 +193,16 @@ bool WindowSDL::OpenImpl() {
+   // desired state so a reopened window comes back with the state it had.
+   ApplyTextInputActiveNow();
+   ApplyCursorVisibilityNow();
+-  SDL_ShowWindow(sdl_window_);
++  if (REXCVAR_GET(window_show_after_first_present)) {
++    deferred_show_.Defer(MonotonicNs());
++    deferred_show_presented_ = false;
++    const uint64_t packed = (uint64_t(sdl_app_context().paint_event_type()) << 32) | sdl_window_id_;
++    deferred_show_timer_ =
++        SDL_AddTimer(Uint32(DeferredWindowShow::kTimeoutNs / kUINsPerMs) + 1, DeferredShowTimerCallback,
++                     reinterpret_cast<void*>(uintptr_t(packed)));
++  } else {
++    SDL_ShowWindow(sdl_window_);
++  }
+ 
+   // Actualize state for the common Window code. Listener dispatch is handled
+   // by Window::Open after OpenImpl returns; these only record initial state.
+@@ -220,6 +239,10 @@ void WindowSDL::DestroySDLWindow() {
+     SDL_RemoveTimer(cursor_hide_timer_);
+     cursor_hide_timer_ = 0;
+   }
++  if (deferred_show_timer_) {
++    SDL_RemoveTimer(deferred_show_timer_);
++    deferred_show_timer_ = 0;
++  }
+   if (sdl_window_) {
+     sdl_app_context().UnregisterWindow(sdl_window_id_);
+     SDL_DestroyWindow(sdl_window_);
+@@ -248,6 +271,63 @@ double WindowSDL::GetDisplayRefreshRate() const {
+   return mode ? double(mode->refresh_rate) : 0.0;
+ }
+ 
++bool WindowSDL::IsHiddenFromView() const {
++  return sdl_window_ && (SDL_GetWindowFlags(sdl_window_) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) != 0;
++}
++
++// Shown from the next paint event rather than inside the presenter's paint, so the show and the placement it
++// triggers never run within a paint.
++void WindowSDL::OnUIFramePresented() {
++  if (deferred_show_.pending() && !deferred_show_presented_) {
++    deferred_show_presented_ = true;
++    RequestPaintImpl();
++  }
++}
++
++// Vulkan may block presenting to a surface that was never mapped (Wayland waits for a frame callback), so outside
++// Windows the window is mapped right before its first present instead of after it.
++void WindowSDL::OnUIFrameReadyToPresent() {
++#if !REX_PLATFORM_WIN32
++  if (deferred_show_.pending() && !deferred_show_presented_) {
++    deferred_show_presented_ = true;
++    ShowDeferredWindowIfDue();
++  }
++#endif
++}
++
++// Carries the paint event type and the window ID by value: the event reaches the window only while it is
++// registered with the app context.
++Uint32 WindowSDL::DeferredShowTimerCallback(void* userdata, SDL_TimerID, Uint32) {
++  const uint64_t packed = uint64_t(reinterpret_cast<uintptr_t>(userdata));
++  SDL_Event event{};
++  event.type = Uint32(packed >> 32);
++  event.user.windowID = SDL_WindowID(packed & 0xFFFFFFFFu);
++  SDL_PushEvent(&event);
++  return 0;
++}
++
++void WindowSDL::ShowDeferredWindowIfDue() {
++  if (!deferred_show_.pending() || !sdl_window_) {
++    return;
++  }
++  const int64_t now = MonotonicNs();
++  const auto show = deferred_show_presented_ ? deferred_show_.FramePresented() : deferred_show_.Tick(now);
++  if (show == DeferredWindowShow::Show::kNo) {
++    return;
++  }
++  if (deferred_show_timer_) {
++    SDL_RemoveTimer(deferred_show_timer_);
++    deferred_show_timer_ = 0;
++  }
++  SDL_ShowWindow(sdl_window_);
++  const int64_t waited_ms = (now - deferred_show_.deferred_at()) / kUINsPerMs;
++  if (show == DeferredWindowShow::Show::kPresented) {
++    REXLOG_INFO("Window shown with its first frame ({} ms)", waited_ms);
++  } else {
++    REXLOG_WARN("Window shown without a presented frame after {} ms", waited_ms);
++  }
++}
++
+ bool WindowSDL::SetRelativeMouseMode(bool enable) {
+   if (!sdl_window_) {
+     return false;
+@@ -444,6 +524,7 @@ void WindowSDL::RequestPaintImpl() {
+ 
+ void WindowSDL::HandlePaintEvent() {
+   paint_pending_.store(false, std::memory_order_release);
++  ShowDeferredWindowIfDue();
+   OnPaint();
+ }
+ 

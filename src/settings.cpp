@@ -178,7 +178,7 @@ std::string ChoiceLabel(std::initializer_list<std::pair<std::string_view, std::s
 }
 
 std::string SelectedGraphicsCardLabel(const GameSettings& settings) {
-  const std::vector<GraphicsAdapter> adapters = ListGraphicsAdapters();
+  const std::vector<GraphicsAdapter> adapters = CachedGraphicsAdapters();
   const auto choice = ResolveGraphicsAdapter(settings.Get(kGraphicsAdapterSetting, ""), adapters);
   if (!choice) {
     return "Unavailable";
@@ -417,6 +417,25 @@ void FitGameWindow(const MonitorInfo& display) {
   rex::cvar::SetFlagByName("window_height", std::to_string(fit.height));
   REXLOG_INFO("Window reduced from {}x{} to {}x{} to fit the display", saved.width, saved.height, fit.width,
               fit.height);
+}
+
+bool ResetGraphicsCardChoice(const std::filesystem::path& player_file) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(player_file, ec)) {
+    return false;
+  }
+  trg::TextFileSettings file = OpenPlayerFile(player_file);
+  const std::string stored = file.Get(kGraphicsAdapterSetting, "");
+  if (stored.empty() || stored == TomlString("")) {
+    return false;
+  }
+  file.Set(kGraphicsAdapterSetting, TomlString(""));
+  if (!file.Save()) {
+    REXLOG_ERROR("Cannot reset the Graphics card choice in {}", Utf8(player_file.filename()));
+    return false;
+  }
+  REXLOG_WARN("Graphics card choice reset in {} at the player's request", Utf8(player_file.filename()));
+  return true;
 }
 
 void ApplyGraphicsAdapter(const std::filesystem::path& player_file,

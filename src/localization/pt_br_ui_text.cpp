@@ -520,6 +520,7 @@ Verifying update	Verificando atualização
 Version 	Versão\s
 View / Back	View / Back
 VSync	VSync
+Detecting graphics cards...	Detectando placas de vídeo...
 Wait for the current install to finish.	Aguarde a instalação atual terminar.
 Wait for the install to finish.	Aguarde a instalação terminar.
 What other players see: up to 16 letters, digits, - or _.	O que os outros jogadores veem: até 16 letras, dígitos, - ou _.
@@ -719,6 +720,7 @@ No game files are included with this port: the installer copies them (about 6 GB
 Supported version	Versão compatível
 Xbox 360 disc, Title ID 53450836, Media ID 2DF670B9, version 0.0.0.1	Disco de Xbox 360, Title ID 53450836, Media ID 2DF670B9, versão 0.0.0.1
 Game files verified	Arquivos do jogo verificados
+The chosen display was disconnected. The game will open on the primary display.	A tela escolhida foi desconectada. O jogo vai abrir na tela principal.
 The native game runtime is unavailable.	O runtime nativo do jogo está indisponível.
 Launcher language	Idioma do launcher
 Sets the Xbox 360 system language when the game starts.	Define o idioma do sistema Xbox 360 ao iniciar o jogo.

@@ -1,5 +1,7 @@
 #include "graphics_adapters.h"
 
+#include "graphics_detection.h"
+
 #if defined(_WIN32)
 
 #include <windows.h>
@@ -360,3 +362,16 @@ GraphicsAdapterDetails EffectiveGraphicsAdapter(int configured_index) {
 }  // namespace iron_man_2
 
 #endif
+
+namespace iron_man_2 {
+
+GraphicsAdapterDetection& GraphicsAdapters() {
+  static GraphicsAdapterDetection detection(ListGraphicsAdapters);
+  return detection;
+}
+
+std::vector<GraphicsAdapter> CachedGraphicsAdapters() {
+  return GraphicsAdapters().Wait().adapters;
+}
+
+}  // namespace iron_man_2

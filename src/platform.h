@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,10 +49,15 @@ struct GraphicsFallbackInfo {
   std::string game_dir;
   std::string game_files_status;
   bool game_files_ready = false;
+  std::string graphics_status;  // the component that failed
+  std::string failure_text;     // what failed, why, and what the player can do
+  // Set when a graphics card choice is saved: clears only that choice, after the player agrees.
+  std::function<bool()> reset_graphics_card;
 };
 
 // Linux: the launcher's window when graphics cannot start, drawn on an SDL surface with no GPU. It shows the game
-// files and graphics status; Play reports the graphics failure. Returns when the player closes it. A no-op on Windows.
+// files and graphics status; Play reports the graphics failure. Returns when the player closes it. Windows: a message
+// box with the failure text.
 void RunLauncherWithoutGraphics(const GraphicsFallbackInfo& info);
 
 // True while Shift is held. On Linux SDL only knows the keyboard once a window has focus.
@@ -64,6 +70,7 @@ struct MonitorInfo {
   float scale = 1.0f;                   // display scaling
   bool primary = false;
   int refresh_hz = 0;                   // current mode, 0 when unavailable
+  std::string device;                   // the system's name for the display, to find it again after a change
 };
 
 // In the order ReXGlue's `monitor` setting numbers them: SDL's display order.
@@ -81,8 +88,15 @@ std::vector<Rect> WorkAreas();
 // The native window's state, or nothing when the handle is not a window.
 std::optional<WindowState> QueryWindowState(void* native_handle);
 
+// Whether the window is on screen yet. A window kept hidden until its first frame is not; Linux windows always are.
+bool WindowVisible(void* native_handle);
+
 // Puts the window at the placement: the restored rectangle first, then maximized when asked.
 void ApplyWindowPlacement(void* native_handle, const WindowPlacement& placement);
+
+// Windows: gives a window still hidden before its first frame the size the pre-show plan will show it at, so that
+// frame is drawn at its final size. Elsewhere the launcher places the hidden window itself.
+void PlaceHiddenWindow(void* native_handle, const PreShowPlan& plan);
 
 struct PreShowResult {
   WindowPlacement startup;  // where the window was created

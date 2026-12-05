@@ -37,6 +37,13 @@ iron_man_2::WindowSize CurrentDrawableSize(rex::ui::Window* window);
 void PushCursorOverlay();
 void PopCursorOverlay();
 
+// While set, the next mouse, keyboard or controller input repaints the window at once, so a UI drawn at a low idle
+// rate answers the first input without waiting for its next frame. Cleared by that input.
+void SetWakeOnInput(bool wake);
+
+// While the launcher is open F11 is its own fullscreen, which it saves and restores; the game's F11 stands aside.
+void SetLauncherHandlesF11(bool launcher);
+
 // Whether this window has keyboard focus, so a background instance never reads local input.
 bool LocalInputAccepted();
 

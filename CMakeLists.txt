@@ -296,6 +296,29 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E false)
     endif()
 
+    # UI pacing, first-present show, graphics failure reporting, placement, F11 and lifecycle; headless.
+    add_executable(iron_man_2_launcher_robustness_tests tests/launcher_robustness_tests.cpp)
+    target_include_directories(iron_man_2_launcher_robustness_tests PRIVATE src tests
+        "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include")
+    target_compile_definitions(iron_man_2_launcher_robustness_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_SDK_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src\"")
+    target_link_libraries(iron_man_2_launcher_robustness_tests PRIVATE iron_man_2_common_logging
+        iron_man_2_common_core Threads::Threads)
+    # The graphics card reset edits a real settings file through the launcher's own code.
+    if(TARGET iron_man_2_launcher)
+        target_link_libraries(iron_man_2_launcher_robustness_tests PRIVATE iron_man_2_launcher)
+        target_compile_definitions(iron_man_2_launcher_robustness_tests PRIVATE IM2_ROBUSTNESS_LAUNCHER=1)
+        if(WIN32)
+            target_link_libraries(iron_man_2_launcher_robustness_tests PRIVATE dxgi d3d12)
+        endif()
+    endif()
+    if(MSVC)
+        target_compile_options(iron_man_2_launcher_robustness_tests PRIVATE /utf-8)
+    endif()
+    add_test(NAME iron_man_2_launcher_robustness_tests COMMAND iron_man_2_launcher_robustness_tests)
+    set_tests_properties(iron_man_2_launcher_robustness_tests PROPERTIES LABELS "launcher-robustness" TIMEOUT 120)
+
     # Real SDL virtual controllers. Linux only: SDL's Windows joystick driver always opens a device window.
     set(_input_sdl_device_tests)
     if(NOT WIN32)
@@ -341,7 +364,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -367,4 +390,5 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests ${_input_sdl_device_tests})
     im2_add_test_group(iron_man_2_launcher_parity_group iron_man_2_launcher_parity_tests
         iron_man_2_skip_intro_fixture_tests)
+    im2_add_test_group(iron_man_2_launcher_robustness_group iron_man_2_launcher_robustness_tests)
 endif()

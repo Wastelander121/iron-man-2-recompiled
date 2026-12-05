@@ -39,6 +39,7 @@
 #include "hang_watchdog.h"
 #include "input_activity.h"
 #include "input_focus.h"
+#include "retained_resources.h"
 #include "settings.h"
 #include "window_title.h"
 
@@ -68,6 +69,9 @@ iron_man_2::CursorHider g_cursor;
 // Guarded by the input system's callback lock.
 std::unordered_map<uint64_t, iron_man_2::ControllerActivityFilter> g_controller_filters;
 std::optional<double> g_title_fps;
+std::atomic<bool> g_wake_on_input{false};
+// UI thread only.
+bool g_launcher_handles_f11 = false;
 std::string g_shown_title;
 
 std::mutex g_sample_mutex;
@@ -109,6 +113,13 @@ void CountGuestFrame(uint32_t width, uint32_t height) {
 
 bool UiWantsMouse() { return g_ui_wants_mouse && g_ui_wants_mouse(); }
 
+// UI thread only.
+void WakeForInput() {
+  if (g_window && g_wake_on_input.exchange(false, std::memory_order_relaxed)) {
+    g_window->RequestPaint();
+  }
+}
+
 void UpdateCursor() {
   if (!g_window || !g_active.load(std::memory_order_relaxed)) {
     return;
@@ -141,6 +152,7 @@ void OnControllerActivity(rex::input::DeviceId device,
       if (!g_active.load(std::memory_order_relaxed)) {
         return;
       }
+      WakeForInput();
       g_cursor.ControllerActivity();
       UpdateCursor();
     });
@@ -170,21 +182,29 @@ class WindowHost final : public rex::ui::WindowListener, public rex::ui::WindowI
   // A zero-delta move is the cursor being re-shown or a window change, not the player.
   void OnMouseMove(rex::ui::MouseEvent& e) override {
     if (iron_man_2::MouseMotionIsActivity(e.dx(), e.dy())) {
+      WakeForInput();
       NoteMouse(e);
     }
   }
-  void OnMouseDown(rex::ui::MouseEvent& e) override { NoteMouse(e); }
-  void OnMouseWheel(rex::ui::MouseEvent& e) override { NoteMouse(e); }
+  void OnMouseDown(rex::ui::MouseEvent& e) override {
+    WakeForInput();
+    NoteMouse(e);
+  }
+  void OnMouseWheel(rex::ui::MouseEvent& e) override {
+    WakeForInput();
+    NoteMouse(e);
+  }
 
   void OnKeyDown(rex::ui::KeyEvent& e) override {
     if (e.target() != g_window || !g_window->HasFocus()) {
       return;
     }
+    WakeForInput();
     if (iron_man_2::IsFrameCounterKeyRepeat(e)) {
       e.set_handled(true);
       return;
     }
-    if (e.virtual_key() == rex::ui::VirtualKey::kF11) {
+    if (e.virtual_key() == rex::ui::VirtualKey::kF11 && !g_launcher_handles_f11) {
       e.set_handled(true);
       if (e.prev_state()) {
         return;
@@ -264,6 +284,10 @@ void PopCursorOverlay() {
 
 bool LocalInputAccepted() { return g_input_focus.accepted(); }
 
+void SetWakeOnInput(bool wake) { g_wake_on_input.store(wake, std::memory_order_relaxed); }
+
+void SetLauncherHandlesF11(bool launcher) { g_launcher_handles_f11 = launcher; }
+
 iron_man_2::WindowSize CurrentDrawableSize(rex::ui::Window* window) {
   if (window == nullptr) {
     return {};
@@ -287,8 +311,22 @@ void CreateCursorSync(rex::ui::ImGuiDrawer* drawer) {
   new CursorSync(drawer);  // retained by the drawer for the session
 }
 
+namespace iron_man_2 {
+
+DeferredRelease& LauncherResources() {
+  static auto* resources = new DeferredRelease([](std::function<void()> release) {
+    std::lock_guard lock(g_sample_mutex);
+    return g_app_context != nullptr && g_app_context->CallInUIThreadDeferred(std::move(release));
+  });
+  return *resources;
+}
+
+}  // namespace iron_man_2
+
 // The guest can end without the window receiving OnClosing.
 void DetachWindowHost() {
+  g_wake_on_input.store(false, std::memory_order_relaxed);
+  g_launcher_handles_f11 = false;
   rex::input::SetInputActivityCallback(nullptr);
   RestoreCursor();
   g_active.store(false, std::memory_order_relaxed);

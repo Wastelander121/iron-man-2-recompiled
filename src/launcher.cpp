@@ -28,14 +28,18 @@
 #include "trg/launcher.h"
 #include "trg/platform.h"
 
+#include "display_changes.h"
+#include "display_configuration.h"
 #include "dpi.h"
 #include "game_files.h"
 #include "graphics_adapters.h"
+#include "graphics_detection.h"
 #include "imgui_gamepad.h"
 #include "incident_page.h"
 #include "language.h"
 #include "launcher_achievements.h"
 #include "launcher_assets.h"
+#include "launcher_frame_rate.h"
 #include "launcher_pages.h"
 #include "launcher_quit.h"
 #include "localization/active_language.h"
@@ -46,6 +50,7 @@
 #include "platform.h"
 #include "play_gate.h"
 #include "port_version.h"
+#include "retained_resources.h"
 #include "session_lifecycle.h"
 #include "settings.h"
 #include "update_config.h"
@@ -61,6 +66,8 @@ constexpr std::pair<int, int> kLauncherWindowSize = {1280, 720};
 constexpr double kLauncherMaxShare = 0.9;
 // How long the saved message stays on screen before the game starts.
 constexpr double kPlayFeedbackSeconds = 0.4;
+// The sidebar may ask for a few sizes at once (collapsed, expanded) besides a display scale change.
+constexpr size_t kPageIconSizesKept = 4;
 constexpr ImGuiConfigFlags kNavFlags = ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
 
 const ImVec4 kAccent = ImVec4(0.98f, 0.72f, 0.33f, 1.0f);
@@ -163,8 +170,9 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
         cb_(std::move(callbacks)),
         settings_(settings),
         monitors_(ListMonitors()),
-        graphics_adapters_(ListGraphicsAdapters()) {
+        graphics_(GraphicsAdapters().Poll()) {
     g_dialog = this;
+    opened_at_ = ImGui::GetTime();
     RecoverInterruptedInstall(paths_.game_dir);
     game_files_ = CheckAndLogGameFiles(paths_.game_dir);
     header_art_ = LoadLauncherImage(paths_.immediate_drawer, "header-art.png");
@@ -176,18 +184,28 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     launcher_ = std::make_unique<trg::Launcher>(MakeConfig());
     updater_ = std::make_unique<trg::update::UpdateController>(MakeUpdateConfig(PortFolder()));
     updater_->StartCheck();
-    if (WindowFullscreen()) {
-      restore_when_windowed_ = true;
-      RequestFullscreen(false);
-    } else {
-      StartInSavedState();
+    ApplyFrameRate(kLauncherFrameRate);
+    SetLauncherHandlesF11(true);
+    // The first frame is drawn at the size the window is shown at, so showing it does not resize the swap chain.
+    if (void* window = WindowHandle(); window && !WindowVisible(window)) {
+      PlaceHiddenWindow(window, PlanPreShow(SavedLauncherPlacement(), WorkAreas()));
     }
+    PlaceOnceShown();
   }
 
   ~LauncherDialog() override {
     if (g_dialog == this) {
       g_dialog = nullptr;
     }
+    ApplyFrameRate(0);
+    SetLauncherHandlesF11(false);
+    DeferredRelease& resources = LauncherResources();
+    resources.Add(std::move(header_art_));
+    resources.Add(std::move(sponsor_icon_));
+    for (auto& [key, slot] : page_icons_) {
+      resources.Add(std::move(slot.texture));
+    }
+    resources.Add(std::move(achievements_));
   }
 
   void FileDropped(const std::filesystem::path& path) {
@@ -206,8 +224,11 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       return;
     }
     localization::SetActiveLanguage(settings_.Get(kUiLanguageSetting, kLanguageDefault));
+    UpdateFrameRate(io);
     PollInstall();
     PollUpdate();
+    PollGraphics();
+    WatchDisplays();
     TrackPlacement();
     if (!nav_taken_) {
       saved_nav_flags_ = io.ConfigFlags & kNavFlags;
@@ -256,7 +277,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
 
   // Every PLAY (mouse, Enter, Xbox Start) ends here. The one save happens here; StartGame never saves.
   void RequestPlay() {
-    if (starting_ || EvaluatePlayGate(install_.running(), game_files_, bool(cb_.play)) != PlayBlock::kNone) {
+    if (starting_ || CurrentPlayBlock() != PlayBlock::kNone) {
       return;
     }
     game_files_ = CheckAndLogGameFiles(paths_.game_dir);
@@ -314,6 +335,8 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
  private:
   void Finish(std::function<void()> action, bool starting_game = false) {
     done_ = true;
+    ApplyFrameRate(0);
+    SetLauncherHandlesF11(false);
     if (updater_) {
       updater_->Cancel();
       if (updater_->Busy()) {
@@ -334,6 +357,41 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   void* WindowHandle() const { return cb_.window_handle ? cb_.window_handle() : nullptr; }
 
   bool WindowFullscreen() const { return cb_.window_fullscreen && cb_.window_fullscreen(); }
+
+  // 0 lifts the limit, so the game's own pacing is untouched.
+  void ApplyFrameRate(int rate) {
+    if (rate == applied_rate_) {
+      return;
+    }
+    applied_rate_ = rate;
+    rex::cvar::SetFlagByName(kUiFrameRateLimitCvar, std::to_string(rate));
+    SetWakeOnInput(rate == kLauncherIdleFrameRate);
+  }
+
+  void UpdateFrameRate(const ImGuiIO& io) {
+    bool input = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseWheel != 0.0f ||
+                 io.MouseWheelH != 0.0f || io.InputQueueCharacters.Size > 0 || ImGui::IsAnyMouseDown();
+    for (int key = ImGuiKey_NamedKey_BEGIN; !input && key < ImGuiKey_NamedKey_END; ++key) {
+      input = ImGui::IsKeyDown(ImGuiKey(key));
+    }
+    ApplyFrameRate(frame_rate_.Update(ImGui::GetTime(), input, starting_ || install_.running()));
+  }
+
+  // A window kept hidden until its first frame is placed once it is shown, when the pre-show placement has run.
+  void PlaceOnceShown() {
+    void* window = WindowHandle();
+    if (window && !WindowVisible(window)) {
+      waiting_for_show_ = true;
+      return;
+    }
+    waiting_for_show_ = false;
+    if (WindowFullscreen()) {
+      restore_when_windowed_ = true;
+      RequestFullscreen(false);
+    } else {
+      StartInSavedState();
+    }
+  }
 
   void StartInSavedState() {
     RestorePlacement();
@@ -393,6 +451,12 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   }
 
   void TrackPlacement() {
+    if (waiting_for_show_) {
+      PlaceOnceShown();
+      if (waiting_for_show_) {
+        return;
+      }
+    }
     const double now = ImGui::GetTime();
     const FullscreenGate::Step step = fullscreen_gate_.Update(WindowFullscreen(), now);
     if (restore_when_windowed_) {
@@ -448,7 +512,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
         result.draw = [this](trg::Ui& ui) { DrawDisplayPage(ui, monitors_); };
         break;
       case LauncherPage::kGraphics:
-        result.draw = [this](trg::Ui& ui) { DrawGraphicsPage(ui, graphics_adapters_); };
+        result.draw = [this](trg::Ui& ui) { DrawGraphicsPage(ui, graphics_.adapters, graphics_.detecting()); };
         break;
       case LauncherPage::kGameplay:
         result.draw = DrawGameplayPage;
@@ -493,6 +557,17 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     if (!paths_.immediate_drawer || physical_pixels <= 0) {
       return ImTextureID{};
     }
+    if (const auto dropped = page_icon_sizes_.Use(physical_pixels)) {
+      for (auto it = page_icons_.begin(); it != page_icons_.end();) {
+        if (it->first.second == *dropped) {
+          // Possibly already in this frame's draw lists.
+          LauncherResources().Add(std::move(it->second.texture));
+          it = page_icons_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
     PageIconSlot& slot = page_icons_[std::make_pair(page, physical_pixels)];
     if (!slot.tried) {
       slot.tried = true;
@@ -532,7 +607,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     for (const LauncherPageSpec& spec : kLauncherPages) {
       c.pages.push_back(MakePage(spec));
     }
-    c.can_play = [this] { return PlayCheckFor(EvaluatePlayGate(install_.running(), game_files_, bool(cb_.play))); };
+    c.can_play = [this] { return PlayCheckFor(CurrentPlayBlock()); };
     return c;
   }
 
@@ -599,6 +674,43 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   void PollUpdate() {
     if (updater_) {
       updater_->Poll();
+    }
+  }
+
+  // Play waits for a card list that matches the hardware; a list found before a change is not trusted.
+  PlayBlock CurrentPlayBlock() const {
+    return EvaluatePlayGate(install_.running(), game_files_, bool(cb_.play), graphics_.detecting() || graphics_.stale);
+  }
+
+  void PollGraphics() {
+    if (!graphics_probe_started_ && GraphicsProbeDue(++frames_shown_, ImGui::GetTime() - opened_at_)) {
+      graphics_probe_started_ = true;
+      GraphicsAdapters().Start();
+    }
+    graphics_ = GraphicsAdapters().Poll();
+  }
+
+  // Lists the displays again only when the runtime saw them change. The monitor choice keeps naming the same display;
+  // when that display is gone the change is shown and left for Save or Play, never saved here.
+  void WatchDisplays() {
+    if (!display_watch_.Changed(rex::ui::DisplayConfigurationGeneration())) {
+      return;
+    }
+    std::vector<MonitorInfo> monitors = ListMonitors();
+    REXLOG_INFO("Displays changed: {} connected", monitors.size());
+    if (DisplaysAddedOrRemoved(monitors_, monitors)) {
+      GraphicsAdapters().Invalidate();
+    }
+    const MonitorRemap remap = RemapMonitorSetting(settings_.GetInt("monitor", 0), monitors_, monitors);
+    monitors_ = std::move(monitors);
+    if (remap.changed) {
+      settings_.SetInt("monitor", remap.setting);
+    }
+    if (remap.lost) {
+      REXLOG_WARN("The display chosen for the game was disconnected; the game will open on the primary display");
+      launcher_->SetStatus(Tr("The chosen display was disconnected. The game will open on the primary display."), 8.0);
+    } else if (remap.changed) {
+      REXLOG_INFO("The display chosen for the game is now display {}", remap.setting);
     }
   }
 
@@ -719,7 +831,11 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   GameSettings& settings_;
   GameFiles::State game_files_ = GameFiles::kMissing;
   std::vector<MonitorInfo> monitors_;
-  std::vector<GraphicsAdapter> graphics_adapters_;
+  DisplayChangeWatch display_watch_{rex::ui::DisplayConfigurationGeneration()};
+  GraphicsAdapterSnapshot graphics_;
+  bool graphics_probe_started_ = false;
+  int frames_shown_ = 0;
+  double opened_at_ = 0.0;
   std::unique_ptr<rex::ui::ImmediateTexture> header_art_;
   std::unique_ptr<rex::ui::ImmediateTexture> sponsor_icon_;
   std::unique_ptr<trg::Launcher> launcher_;
@@ -735,6 +851,9 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   FullscreenGate fullscreen_gate_;
   LauncherFullscreenPreference fullscreen_pref_{SavedLauncherFullscreen()};
   bool restore_when_windowed_ = false;
+  bool waiting_for_show_ = false;
+  LauncherFrameRate frame_rate_;
+  int applied_rate_ = 0;
   bool leave_requested_ = false;
   bool leave_gave_up_ = false;
   double leave_started_ = 0.0;
@@ -747,6 +866,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   std::unique_ptr<trg::update::UpdateController> updater_;
   std::unique_ptr<IncidentPage> incident_page_;
   std::map<std::pair<LauncherPage, int>, PageIconSlot> page_icons_;
+  RecentSizes page_icon_sizes_{kPageIconSizesKept};
   bool skip_finish_save_ = false;
 };
 

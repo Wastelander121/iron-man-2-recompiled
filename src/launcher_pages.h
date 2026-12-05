@@ -67,7 +67,8 @@ void DrawAchievementsPage(trg::Ui& ui, bool installed, const std::vector<Achieve
                           const AchievementIcon& icon);
 
 void DrawDisplayPage(trg::Ui& ui, const std::vector<MonitorInfo>& monitors);
-void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters);
+// `detecting`: the card list is still being found, so an empty list is not yet "no card".
+void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters, bool detecting = false);
 void DrawGameplayPage(trg::Ui& ui);
 void DrawControlsPage(trg::Ui& ui);
 

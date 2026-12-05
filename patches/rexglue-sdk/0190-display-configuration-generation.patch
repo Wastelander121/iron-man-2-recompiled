@@ -1,0 +1,56 @@
+SDL reports displays added, removed and moved, and changes of mode, content scale, orientation and work area, but
+the UI loop dropped those events. DisplayConfigurationGeneration counts them, so a host can list the displays again
+only when they changed instead of on every frame.
+
+diff --git a/include/rex/ui/display_configuration.h b/include/rex/ui/display_configuration.h
+new file mode 100644
+index 0000000..2b15297
+--- /dev/null
++++ b/include/rex/ui/display_configuration.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::ui {
++
++// Changes whenever SDL reports a display added, removed or moved, or a change of mode, scale, orientation or work
++// area. Readable from any thread.
++uint64_t DisplayConfigurationGeneration();
++
++}  // namespace rex::ui
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index dc0b4c2..4cee442 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -21,10 +21,19 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/flags.h>
++#include <rex/ui/display_configuration.h>
+ #include <rex/ui/window_sdl.h>
+ 
+ namespace rex::ui {
+ 
++namespace {
++std::atomic<uint64_t> g_display_configuration_generation{0};
++}  // namespace
++
++uint64_t DisplayConfigurationGeneration() {
++  return g_display_configuration_generation.load(std::memory_order_acquire);
++}
++
+ SDLWindowedAppContext::~SDLWindowedAppContext() {
+   if (event_watch_registered_) {
+     SDL_RemoveEventWatch(WatchEvent, this);
+@@ -123,6 +132,10 @@ void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
+     }
+     return;
+   }
++  if (event.type >= SDL_EVENT_DISPLAY_FIRST && event.type <= SDL_EVENT_DISPLAY_LAST) {
++    g_display_configuration_generation.fetch_add(1, std::memory_order_release);
++    return;
++  }
+   if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) {
+     if (WindowSDL* window = GetWindow(event.window.windowID)) {
+       window->HandleWindowEvent(event);

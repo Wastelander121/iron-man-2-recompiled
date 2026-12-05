@@ -86,13 +86,26 @@ inline PreShowPlan PlanPreShow(const WindowPlacement& saved, std::span<const Rec
   return plan;
 }
 
+// The window rectangle Windows gives a maximized window: its borders lie outside the work area and its caption inside.
+// `framed_work` is the work area grown by the window frame (AdjustWindowRectEx).
+inline Rect MaximizedWindowRect(const Rect& work, const Rect& framed_work) {
+  const int border = framed_work.bottom - work.bottom;
+  return {framed_work.left, work.top - border, framed_work.right, framed_work.bottom};
+}
+
+// Far beyond any desktop, yet small enough that a position plus a size never overflows.
+inline constexpr int kMaxPlacementCoordinate = 1'000'000;
+
 template <typename Settings>
 WindowPlacement ReadPlacement(const Settings& settings) {
+  const auto read = [&settings](const char* key, int low) {
+    return std::clamp(settings.GetInt(key, 0), low, kMaxPlacementCoordinate);
+  };
   WindowPlacement placement;
-  placement.normal.left = settings.GetInt(kLauncherXKey, 0);
-  placement.normal.top = settings.GetInt(kLauncherYKey, 0);
-  placement.normal.right = placement.normal.left + settings.GetInt(kLauncherWidthKey, 0);
-  placement.normal.bottom = placement.normal.top + settings.GetInt(kLauncherHeightKey, 0);
+  placement.normal.left = read(kLauncherXKey, -kMaxPlacementCoordinate);
+  placement.normal.top = read(kLauncherYKey, -kMaxPlacementCoordinate);
+  placement.normal.right = placement.normal.left + read(kLauncherWidthKey, 0);
+  placement.normal.bottom = placement.normal.top + read(kLauncherHeightKey, 0);
   placement.maximized = settings.GetBool(kLauncherMaximizedKey, false);
   return placement;
 }
@@ -140,9 +153,12 @@ class PlacementTracker {
       return;
     }
     WindowPlacement next = current_.value_or(WindowPlacement{});
-    next.maximized = state.maximized;
-    if (!state.minimized && !state.maximized) {
-      next.normal = state.rect;
+    // Some window managers drop the maximized flag while minimized, so a minimized window changes nothing.
+    if (!state.minimized) {
+      next.maximized = state.maximized;
+      if (!state.maximized) {
+        next.normal = state.rect;
+      }
     }
     if (!saved_) {
       saved_ = next;

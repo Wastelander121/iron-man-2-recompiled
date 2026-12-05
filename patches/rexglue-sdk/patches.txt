@@ -139,3 +139,7 @@
 0184-sdl-unmapped-controller-diagnostics.patch         windows,linux  rexruntime               iron-man-2 shared
 0185-input-rumble-follows-active-pad.patch         windows,linux  rexruntime               iron-man-2 shared
 0186-rexruntime-export-sdl-gamepad-api.windows.patch  windows        rexruntime               iron-man-2 host-sdl
+0187-ui-frame-pacing-and-first-present-show.patch  windows,linux  rexruntime               iron-man-2 pair:0188,0189
+0188-d3d12-ui-present-timing.windows.patch          windows        rexruntime               iron-man-2 pair:0187
+0189-vulkan-ui-present-timing.linux.patch            linux          rexruntime               iron-man-2 pair:0187
+0190-display-configuration-generation.patch       windows,linux  rexruntime               iron-man-2 shared
