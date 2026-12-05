@@ -3,11 +3,16 @@
 #if defined(_WIN32)
 
 #include <windows.h>
+#include <winternl.h>
 
+#include <climits>
 #include <cwchar>
 #include <iterator>
+#include <map>
+#include <utility>
 
 #include <d3d12.h>
+#include <d3dkmthk.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
@@ -43,6 +48,62 @@ uint32_t UserGpuPreference() {
   return preference != nullptr ? uint32_t(wcstoul(preference + 14, nullptr, 10)) : 0;
 }
 
+// The adapter's place on the PCI bus. Its LUID is renewed at every restart.
+std::string PciLocation(const LUID& luid) {
+  const HMODULE gdi = LoadLibraryExW(L"gdi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (gdi == nullptr) {
+    return {};
+  }
+  const auto open = reinterpret_cast<PFND3DKMT_OPENADAPTERFROMLUID>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid"));
+  const auto query = reinterpret_cast<PFND3DKMT_QUERYADAPTERINFO>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo"));
+  const auto close = reinterpret_cast<PFND3DKMT_CLOSEADAPTER>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+  std::string location;
+  D3DKMT_OPENADAPTERFROMLUID opened{};
+  opened.AdapterLuid = luid;
+  if (open != nullptr && query != nullptr && close != nullptr && open(&opened) >= 0) {
+    D3DKMT_ADAPTERADDRESS address{};
+    D3DKMT_QUERYADAPTERINFO info{};
+    info.hAdapter = opened.hAdapter;
+    info.Type = KMTQAITYPE_ADAPTERADDRESS;
+    info.pPrivateDriverData = &address;
+    info.PrivateDriverDataSize = sizeof(address);
+    if (query(&info) >= 0 && address.BusNumber != UINT_MAX) {
+      location = "pci-" + std::to_string(address.BusNumber) + "." + std::to_string(address.DeviceNumber) + "." +
+                 std::to_string(address.FunctionNumber);
+    }
+    D3DKMT_CLOSEADAPTER closing{opened.hAdapter};
+    close(&closing);
+  }
+  FreeLibrary(gdi);
+  return location;
+}
+
+int ResolutionLimit(IDXGIAdapter1* adapter, CreateDeviceFunction create_device) {
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  if (FAILED(create_device(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+    return kMaxResolutionScale;
+  }
+  D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+  const bool tiled = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
+                     options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_1;
+  D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT addresses{};
+  const bool known = SUCCEEDED(
+      device->CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &addresses, sizeof(addresses)));
+  return MaxD3D12ResolutionScale(tiled, known ? addresses.MaxGPUVirtualAddressBitsPerResource : 0);
+}
+
+// Feature queries need a real device, so each adapter is asked once per run.
+std::pair<std::string, int> AdapterTraits(IDXGIAdapter1* adapter, const LUID& luid,
+                                          CreateDeviceFunction create_device) {
+  static std::map<std::pair<LONG, DWORD>, std::pair<std::string, int>> known;
+  const std::pair<LONG, DWORD> id{luid.HighPart, luid.LowPart};
+  auto found = known.find(id);
+  if (found == known.end()) {
+    found = known.emplace(id, std::pair{PciLocation(luid), ResolutionLimit(adapter, create_device)}).first;
+  }
+  return found->second;
+}
+
 }  // namespace
 
 std::vector<GraphicsAdapter> ListGraphicsAdapters() {
@@ -61,7 +122,9 @@ std::vector<GraphicsAdapter> ListGraphicsAdapters() {
         FAILED(create_device(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr))) {
       continue;
     }
-    adapters.push_back({int(index), Utf8Name(desc.Description)});
+    const auto [location, max_scale] = AdapterTraits(adapter.Get(), desc.AdapterLuid, create_device);
+    adapters.push_back(
+        {int(index), Utf8Name(desc.Description), desc.VendorId, desc.DeviceId, desc.SubSysId, location, max_scale});
   }
   return adapters;
 }
@@ -126,6 +189,7 @@ GraphicsAdapterDetails EffectiveGraphicsAdapter(int configured_index) {
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <iterator>
 
 #include <vulkan/vulkan_core.h>
 
@@ -136,6 +200,8 @@ struct VulkanDeviceRecord {
   int index;
   GraphicsAdapterDetails details;
   int rank;
+  std::string location;
+  int max_resolution_scale;
 };
 
 int DeviceTypeRank(VkPhysicalDeviceType type) {
@@ -149,6 +215,41 @@ int DeviceTypeRank(VkPhysicalDeviceType type) {
     default:
       return 0;
   }
+}
+
+// ReXGlue's Vulkan GPU emulation refuses a device without these and silently opens another one.
+bool CanRunRenderer(const VkPhysicalDeviceFeatures& features) {
+  return features.independentBlend && features.fragmentStoresAndAtomics && features.vertexPipelineStoresAndAtomics;
+}
+
+std::string DeviceUuid(PFN_vkGetPhysicalDeviceProperties2 properties_of, VkPhysicalDevice device) {
+  VkPhysicalDeviceIDProperties ids{};
+  ids.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+  VkPhysicalDeviceProperties2 properties{};
+  properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+  properties.pNext = &ids;
+  properties_of(device, &properties);
+  if (std::all_of(std::begin(ids.deviceUUID), std::end(ids.deviceUUID), [](uint8_t byte) { return byte == 0; })) {
+    return {};
+  }
+  std::string uuid = "uuid-";
+  for (const uint8_t byte : ids.deviceUUID) {
+    uuid += "0123456789abcdef"[byte >> 4];
+    uuid += "0123456789abcdef"[byte & 15];
+  }
+  return uuid;
+}
+
+// The most a scaled resolve buffer can take: sparse address space, or else one device-local allocation.
+uint64_t ResolveBufferBytes(const VkPhysicalDeviceFeatures& features, const VkPhysicalDeviceLimits& limits,
+                            const VkPhysicalDeviceMemoryProperties& memory) {
+  uint64_t bytes = features.sparseBinding && features.sparseResidencyBuffer ? limits.sparseAddressSpaceSize : 0;
+  for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
+    if (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+      bytes = std::max<uint64_t>(bytes, memory.memoryHeaps[heap].size);
+    }
+  }
+  return bytes;
 }
 
 // Index = position in vkEnumeratePhysicalDevices, which is what ReXGlue's vulkan_device counts. Software
@@ -166,7 +267,11 @@ std::vector<VulkanDeviceRecord> EnumerateVulkanDevices(const char* library_name)
   }
   VkApplicationInfo application{};
   application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-  application.apiVersion = VK_API_VERSION_1_0;
+  const auto version_of =
+      reinterpret_cast<PFN_vkEnumerateInstanceVersion>(get_proc(nullptr, "vkEnumerateInstanceVersion"));
+  uint32_t version = VK_API_VERSION_1_0;
+  const bool has_ids = version_of != nullptr && version_of(&version) == VK_SUCCESS && version >= VK_API_VERSION_1_1;
+  application.apiVersion = has_ids ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
   VkInstanceCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
   info.pApplicationInfo = &application;
@@ -178,16 +283,25 @@ std::vector<VulkanDeviceRecord> EnumerateVulkanDevices(const char* library_name)
       reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get_proc(instance, "vkEnumeratePhysicalDevices"));
   const auto properties_of = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
       get_proc(instance, "vkGetPhysicalDeviceProperties"));
+  const auto features_of =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(get_proc(instance, "vkGetPhysicalDeviceFeatures"));
+  const auto memory_of = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+      get_proc(instance, "vkGetPhysicalDeviceMemoryProperties"));
+  const auto ids_of = has_ids ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+                                    get_proc(instance, "vkGetPhysicalDeviceProperties2"))
+                              : nullptr;
   const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get_proc(instance, "vkDestroyInstance"));
   uint32_t count = 0;
-  if (enumerate != nullptr && properties_of != nullptr && enumerate(instance, &count, nullptr) == VK_SUCCESS &&
-      count > 0) {
+  if (enumerate != nullptr && properties_of != nullptr && features_of != nullptr && memory_of != nullptr &&
+      enumerate(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
     std::vector<VkPhysicalDevice> physical(count);
     if (enumerate(instance, &count, physical.data()) == VK_SUCCESS || count > 0) {
       for (uint32_t index = 0; index < count && index < physical.size(); ++index) {
         VkPhysicalDeviceProperties properties;
         properties_of(physical[index], &properties);
-        if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        VkPhysicalDeviceFeatures features;
+        features_of(physical[index], &features);
+        if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || !CanRunRenderer(features)) {
           continue;
         }
         GraphicsAdapterDetails details;
@@ -196,7 +310,12 @@ std::vector<VulkanDeviceRecord> EnumerateVulkanDevices(const char* library_name)
         details.vendor_id = properties.vendorID;
         details.device_id = properties.deviceID;
         details.known = true;
-        devices.push_back({int(index), details, DeviceTypeRank(properties.deviceType)});
+        VkPhysicalDeviceMemoryProperties memory{};
+        memory_of(physical[index], &memory);
+        const bool identified = ids_of != nullptr && properties.apiVersion >= VK_API_VERSION_1_1;
+        devices.push_back({int(index), details, DeviceTypeRank(properties.deviceType),
+                           identified ? DeviceUuid(ids_of, physical[index]) : std::string(),
+                           MaxResolutionScaleFor(ResolveBufferBytes(features, properties.limits, memory))});
       }
     }
   }
@@ -215,7 +334,8 @@ constexpr char kVulkanLoader[] = "libvulkan.so.1";
 std::vector<GraphicsAdapter> ListVulkanAdapters(const char* library) {
   std::vector<GraphicsAdapter> adapters;
   for (const VulkanDeviceRecord& device : EnumerateVulkanDevices(library)) {
-    adapters.push_back({device.index, device.details.name});
+    adapters.push_back({device.index, device.details.name, device.details.vendor_id, device.details.device_id, 0,
+                        device.location, device.max_resolution_scale});
   }
   return adapters;
 }

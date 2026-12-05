@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +17,37 @@ constexpr int kPresentedHeight = 720;
 constexpr int kInternalRenderScaleNative = 100;
 constexpr int kInternalRenderScalePerformance = 75;
 constexpr int kInternalRenderScaleLowEnd = 50;
+
+// The renderer draws at most 7x per axis (kMaxDrawResolutionScaleAlongAxis), although the cvar accepts 8.
+constexpr int kMaxResolutionScale = 7;
+// A scaled resolve buffer holds scale_x * scale_y copies of the guest memory (SharedMemory::kBufferSize).
+constexpr uint64_t kScaledResolveSourceBytes = uint64_t(512) << 20;
+
+inline int SupportedResolutionScale(int scale, int max_scale = kMaxResolutionScale) {
+  return std::clamp(scale, 1, std::clamp(max_scale, 1, kMaxResolutionScale));
+}
+
+// The largest scale of both axes whose resolve buffer fits in `bytes`.
+inline int MaxResolutionScaleFor(uint64_t bytes) {
+  int scale = 1;
+  while (scale < kMaxResolutionScale && kScaledResolveSourceBytes * uint64_t((scale + 1) * (scale + 1)) <= bytes) {
+    ++scale;
+  }
+  return scale;
+}
+
+// Mirrors D3D12TextureCache::ClampDrawResolutionScaleToMaxSupported.
+inline int MaxD3D12ResolutionScale(bool tiled_resources, uint32_t address_bits_per_resource) {
+  if (!tiled_resources) {
+    return 1;
+  }
+  return MaxResolutionScaleFor(address_bits_per_resource < 64 ? uint64_t(1) << address_bits_per_resource : ~uint64_t(0));
+}
+
+inline std::string ResolutionScaleLabel(int scale, std::string_view original) {
+  std::string label = scale == 1 ? std::string(original) : std::to_string(scale) + "x";
+  return label + "   " + std::to_string(kPresentedWidth * scale) + " \xC3\x97 " + std::to_string(kPresentedHeight * scale);
+}
 
 // Anything but the two reduced choices draws at 100%, as the SDK does.
 inline int NormalizeInternalRenderScale(int percent) {

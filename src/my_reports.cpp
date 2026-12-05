@@ -45,6 +45,12 @@ void HelpLine(const ImVec4& color, const std::string& text, bool wrap = false) {
   ImGui::PopFont();
 }
 
+void KeepFocus(std::string& focus, const std::string& ticket) {
+  if (focus != ticket) return;
+  ImGui::SetKeyboardFocusHere();
+  focus.clear();
+}
+
 std::string StatusText(const TrackedReport& report) {
   const char* note = report.unavailable ? "No longer available" : report.unseen ? "Updated" : nullptr;
   return ReportStatusLine(report) + (note ? kDot + std::string(Tr(note)) : std::string());
@@ -143,7 +149,7 @@ void DrawDeveloperMessage(trg::Ui& ui, const std::string& message, bool fresh) {
   ImGui::Dummy(ImVec2(width, end.y - origin.y));
 }
 
-void DrawSummary(trg::Ui& ui, const TrackedReport& report, std::string& toggled) {
+void DrawSummary(trg::Ui& ui, const TrackedReport& report, std::string& toggled, std::string& focus) {
   const float scale = ui.scale();
   const ImGuiStyle& style = ImGui::GetStyle();
   const float room = ImGui::GetContentRegionAvail().x;
@@ -168,6 +174,7 @@ void DrawSummary(trg::Ui& ui, const TrackedReport& report, std::string& toggled)
   ImGui::TableSetColumnIndex(1);
   const float spare = height - ImGui::GetFrameHeight();
   if (spare > 0.0f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + spare * 0.5f);
+  KeepFocus(focus, report.ticket);
   if (ImGui::Button(Tr("Hide details"), ImVec2(-FLT_MIN, 0))) toggled = report.ticket;
   ImGui::EndTable();
 }
@@ -342,7 +349,8 @@ void MyReports::DrawHeader(trg::Ui& ui) {
     const float room = ImGui::GetContentRegionAvail().x;
     if (room >= title_width + style.ItemSpacing.x + width) ImGui::SameLine(ImGui::GetCursorPosX() + room - width);
     ImGui::BeginDisabled(check_ != nullptr);
-    if (ImGui::Button(Tr(check_ ? "Checking..." : "Refresh"), ImVec2(width, 0))) Refresh(ServiceConfig(), true);
+    const std::string refresh = std::string(Tr(check_ ? "Checking..." : "Refresh")) + "###refresh";
+    if (ImGui::Button(refresh.c_str(), ImVec2(width, 0))) Refresh(ServiceConfig(), true);
     ImGui::EndDisabled();
   }
   ui.Help("Only reports sent from this PC are listed here.");
@@ -356,7 +364,10 @@ void MyReports::DrawReports(trg::Ui& ui) {
     if (reports[i].ticket == open_ticket_) DrawExpanded(ui, reports[i], i, toggled, removed);
     else DrawRow(ui, reports[i], i, toggled);
   }
-  if (!toggled.empty()) Open(toggled);
+  if (!toggled.empty()) {
+    if (ImGui::GetIO().NavVisible) focus_ticket_ = toggled;
+    Open(toggled);
+  }
   if (removed.empty()) return;
   if (removed == open_ticket_) Collapse();
   history_.Remove(removed);
@@ -371,6 +382,7 @@ void MyReports::DrawRow(trg::Ui& ui, const TrackedReport& report, size_t index, 
   HelpLine(ui.theme().dim, DateText(report.submitted_at));
   ui.RowControl();
   ImGui::PushID(int(index));
+  KeepFocus(focus_ticket_, report.ticket);
   if (ImGui::Button(Tr("View details"), ImVec2(-FLT_MIN, 0))) toggled = report.ticket;
   ImGui::PopID();
 }
@@ -390,9 +402,10 @@ void MyReports::DrawExpanded(trg::Ui& ui, const TrackedReport& report, size_t in
   ImGui::Indent(pad);
   ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
   ImGui::BeginChild("##report_body", ImVec2(std::max(width - pad * 2.0f, 1.0f), 0),
-                    ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
+                    ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
 
-  DrawSummary(ui, report, toggled);
+  DrawSummary(ui, report, toggled, focus_ticket_);
   ImGui::Dummy(ImVec2(0, kDetailGap * scale));
   if (report.unavailable) {
     HelpLine(ui.theme().warn_dot, Tr("This report was removed from the online service. The last known status is shown."), true);
@@ -421,7 +434,7 @@ void MyReports::DrawActions(trg::Ui& ui, const TrackedReport& report, std::strin
   const bool shown = sent_ticket_ == report.ticket;
   ImGui::BeginDisabled(reading_ != nullptr);
   const char* label = reading_ ? "Loading..." : shown ? "Hide report" : "What was sent";
-  const bool toggle_sent = ImGui::Button(Tr(label));
+  const bool toggle_sent = ImGui::Button((std::string(Tr(label)) + "###sent").c_str());
   ImGui::EndDisabled();
   ImGui::SameLine();
   if (ConfirmRemoval(ui)) removed = report.ticket;
@@ -457,7 +470,11 @@ bool MyReports::ConfirmRemoval(trg::Ui& ui) {
     ImGui::CloseCurrentPopup();
   }
   ImGui::SameLine();
-  if (ImGui::Button(Tr("Cancel"), ImVec2(150 * scale, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+  const bool cancelled = ImGui::Button(Tr("Cancel"), ImVec2(150 * scale, 0));
+  ImGui::SetItemDefaultFocus();
+  if (cancelled || ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+    ImGui::CloseCurrentPopup();
+  }
   ImGui::EndPopup();
   return confirmed;
 }

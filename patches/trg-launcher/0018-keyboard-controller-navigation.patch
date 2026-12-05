@@ -1,0 +1,170 @@
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -92,6 +92,11 @@ ImFont* LoadFirstFont(std::initializer_list<std::string> paths, float size) {
+   return nullptr;
+ }
+ 
++// Escape, or B / Circle.
++bool CancelPressed() {
++  return ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
++}
++
+ // Draws `text` at `pos` and returns its advance. A non-empty url makes it a
+ // hyperlink: always underlined except while hovered, then the hand cursor and a
+ // click that opens it.
+@@ -103,7 +108,7 @@ float LinkText(ImDrawList* dl, const char* id, ImVec2 pos, ImFont* font, float s
+   if (!url.empty()) {
+     ImGui::PushID(id);
+     ImGui::SetCursorScreenPos(pos);
+-    if (ImGui::InvisibleButton("##link", extent)) OpenUrl(url);
++    if (ImGui::InvisibleButton("##link", extent, ImGuiButtonFlags_EnableNav)) OpenUrl(url);
+     hovered = ImGui::IsItemHovered();
+     if (hovered) {
+       ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+@@ -649,7 +654,10 @@ void Ui::InfoGrid(const std::vector<std::pair<std::string, std::string>>& items)
+ bool Ui::ButtonRow(const char* label, const char* help, const char* button, bool accent) {
+   Row(label, help);
+   ImGui::PushID(label);
+-  const bool r = accent ? AccentButton(button) : ImGui::Button(T(button), ImVec2(-FLT_MIN, 0));
++  // One ID whatever the button says now, so the focus survives the change.
++  if (accent) PushActionButton(theme(), scale_);
++  const bool r = ImGui::Button((std::string(T(button)) + "###action").c_str(), ImVec2(-FLT_MIN, 0));
++  if (accent) PopActionButton();
+   ImGui::PopID();
+   return r;
+ }
+@@ -675,8 +683,10 @@ bool Ui::ConfirmRow(const char* label, const char* help, const char* button, con
+       ImGui::CloseCurrentPopup();
+     }
+     ImGui::SameLine();
+-    if (ImGui::Button(T(cancel), ImVec2(150 * scale_, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+-      ImGui::CloseCurrentPopup();
++    const bool cancelled = ImGui::Button(T(cancel), ImVec2(150 * scale_, 0));
++    // A question opens on its safe answer.
++    ImGui::SetItemDefaultFocus();
++    if (cancelled || CancelPressed()) ImGui::CloseCurrentPopup();
+     ImGui::EndPopup();
+   }
+   ImGui::PopID();
+@@ -704,11 +714,15 @@ void Ui::ResetAllRow() {
+ std::optional<ImGuiKey> Ui::KeyCapture(const char* id, const std::string& shown, float width) {
+   ImGui::PushID(id);
+   std::optional<ImGuiKey> result;
++  // Both states share one ID, so the focus stays on the row.
+   if (capturing_ == id) {
+-    if (AccentButton("Press a key...  (Esc cancels)", ImVec2(width, 0))) capturing_.clear();
++    const std::string waiting = std::string(T("Press a key...  (Esc cancels)")) + "###key";
++    PushActionButton(theme(), scale_);
++    if (ImGui::Button(waiting.c_str(), ImVec2(width, 0))) capturing_.clear();
++    PopActionButton();
+     // Wait a frame so the click or Enter that started the capture is not taken.
+     if (!capturing_.empty() && ImGui::GetFrameCount() > capture_frame_) {
+-      if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
++      if (CancelPressed()) {
+         capturing_.clear();
+       } else {
+         for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_GamepadStart; ++k) {
+@@ -719,7 +733,8 @@ std::optional<ImGuiKey> Ui::KeyCapture(const char* id, const std::string& shown,
+         }
+       }
+     }
+-  } else if (ImGui::Button(T(shown.empty() ? "(none)" : shown.c_str()), ImVec2(width, 0))) {
++  } else if (ImGui::Button((std::string(T(shown.empty() ? "(none)" : shown.c_str())) + "###key").c_str(),
++                           ImVec2(width, 0))) {
+     capturing_ = id;
+     capture_frame_ = ImGui::GetFrameCount();
+   }
+@@ -934,7 +949,6 @@ void Ui::AchievementCardView(const AchievementCard& a, float width) {
+   const float card_w = width > 0 ? width : ImGui::GetContentRegionAvail().x;
+   const float card_h = 86 * s, icon = 60 * s;
+   const ImVec2 p = ImGui::GetCursorScreenPos();
+-  ImGui::Dummy(ImVec2(card_w, card_h));
+   ImDrawList* dl = ImGui::GetWindowDrawList();
+   dl->AddRectFilled(p, ImVec2(p.x + card_w, p.y + card_h), Col(a.unlocked ? t.frame_hot : t.frame), 10 * s);
+   if (a.unlocked)
+@@ -958,6 +972,9 @@ void Ui::AchievementCardView(const AchievementCard& a, float width) {
+   dl->AddText(f.regular, base * 0.84f, ImVec2(tx, p.y + 38 * s), Col(t.dim), T(desc.c_str()), nullptr, right - tx);
+   if (a.unlocked)
+     dl->AddText(f.semibold, base * 0.72f, ImVec2(tx, p.y + card_h - 22 * s), Col(t.accent), T("UNLOCKED"));
++  // A stop for keyboard and controller focus, which is how they scroll the list.
++  ImGui::SetCursorScreenPos(p);
++  ImGui::InvisibleButton("##card", ImVec2(card_w, card_h), ImGuiButtonFlags_EnableNav);
+ }
+ 
+ void Ui::AchievementGrid(const std::vector<AchievementCard>& cards, int max_columns) {
+@@ -1067,9 +1084,10 @@ void Launcher::DrawPrompt() {
+     if (other[i]->accent ? ui_.AccentButton(other[i]->label.c_str(), ImVec2(-FLT_MIN, 0))
+                          : ImGui::Button(T(other[i]->label.c_str()), ImVec2(-FLT_MIN, 0)))
+       chosen = other[i];
++    if (i == 0) ImGui::SetItemDefaultFocus();
+     ImGui::PopID();
+   }
+-  if (!chosen && !other.empty() && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) chosen = other.front();
++  if (!chosen && !other.empty() && CancelPressed()) chosen = other.front();
+   if (chosen) {
+     const PromptButton b = *chosen;  // copied: the prompt is reset below
+     ImGui::CloseCurrentPopup();
+@@ -1163,16 +1181,22 @@ Result Launcher::Frame() {
+   ImGui::PopFont();
+   ImGui::GetStyle() = saved_style;
+ 
+-  // Arrow keys must not move the keyboard focus while a key is being bound.
++  // Neither arrows nor a controller may move the focus while a key is being bound.
+   ImGuiIO& io = ImGui::GetIO();
+   if (capturing_key() && !nav_suspended_) {
+-    saved_nav_flags_ = io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard;
+-    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
++    saved_nav_flags_ = io.ConfigFlags & (ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
++    io.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
+     nav_suspended_ = true;
+   } else if (!capturing_key() && nav_suspended_) {
+     io.ConfigFlags |= saved_nav_flags_;
++    // Suspended navigation hid the focus, and a hidden focus cannot be activated.
++    ImGui::SetNavCursorVisible(true);
+     nav_suspended_ = false;
+   }
++  // Cancel with nothing to close drops the focus, and Tab only starts over from a hidden one.
++  if (CancelPressed() && !ImGui::IsAnyItemFocused() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
++    ImGui::SetNavCursorVisible(false);
++  }
+ 
+   if (want_quit_) {
+     want_quit_ = want_play_ = false;
+@@ -1278,7 +1302,7 @@ void Launcher::DrawSidebar(ImVec2 size) {
+     ImGui::SetNextWindowScroll(ImVec2(-1.0f, scroll * s_));
+   }
+   ImGui::SetNextWindowContentSize(ImVec2(0.0f, layout::SidebarHeight(pages, row) * s_));
+-  ImGui::BeginChild("##sidebar", size, ImGuiChildFlags_None);
++  ImGui::BeginChild("##sidebar", size, ImGuiChildFlags_NavFlattened);
+   const float pad = layout::kSidebarPadding * s_;
+   const float item_h = row * s_;
+   const float framebuffer = std::max(ImGui::GetIO().DisplayFramebufferScale.x, 1.0f);
+@@ -1348,7 +1372,7 @@ void Launcher::DrawSidebar(ImVec2 size) {
+ 
+ void Launcher::DrawContent(ImVec2 size) {
+   OutlinePanel(size);
+-  ImGui::BeginChild("##content", size, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
++  ImGui::BeginChild("##content", size, ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollbar);
+   if (config_.pages.empty()) {
+     ImGui::EndChild();
+     return;
+@@ -1391,7 +1415,8 @@ void Launcher::DrawContent(ImVec2 size) {
+   ImGui::PushID(current_page);
+   const float body_w = size.x - pad * 2;
+   ImGui::SetNextWindowContentSize(ImVec2(layout::StableContentWidth(body_w, ImGui::GetStyle().ScrollbarSize), 0.0f));
+-  ImGui::BeginChild("##page_body", ImVec2(body_w, size.y - body_y - layout::kContentBottom * s_), ImGuiChildFlags_None);
++  ImGui::BeginChild("##page_body", ImVec2(body_w, size.y - body_y - layout::kContentBottom * s_),
++                    ImGuiChildFlags_NavFlattened);
+   ui_.BeginPage();
+   if (page.draw) page.draw(ui_);
+   ui_.EndPage();
+@@ -1506,7 +1531,7 @@ void Launcher::DrawPlayButton(ImVec2 size, bool can_play) {
+   p = ImVec2(layout::SnapDown(p.x, pixel_scale), layout::SnapDown(p.y, pixel_scale));
+   ImGui::SetCursorScreenPos(p);
+   // Still clickable when the game cannot start: that explains why.
+-  const bool clicked = ImGui::InvisibleButton("##play", size);
++  const bool clicked = ImGui::InvisibleButton("##play", size, ImGuiButtonFlags_EnableNav);
+   const bool hot = ImGui::IsItemHovered();
+   const bool held = ImGui::IsItemActive();
+   ImDrawList* dl = ImGui::GetWindowDrawList();

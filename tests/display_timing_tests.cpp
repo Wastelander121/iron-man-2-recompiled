@@ -278,7 +278,7 @@ void TestSettingIndependence() {
 
   const std::filesystem::path repo(IM2_REPO_ROOT);
   const std::string settings = ReadText(repo / "src/settings.cpp");
-  const std::string launcher = ReadText(repo / "src/launcher.cpp");
+  const std::string launcher = ReadText(repo / "src/launcher.cpp") + ReadText(repo / "src/launcher_pages.cpp");
   EXPECT(!settings.empty() && !launcher.empty());
   EXPECT(Has(settings, "const std::vector<std::string> kWindowKeys = WindowSettingKeys();"));
   EXPECT(Has(settings, "keys.emplace_back(kLetterboxSetting);"));
@@ -294,8 +294,10 @@ void TestSettingIndependence() {
     }
   }
   // The render resolution never changes the window, nor the window the render resolution.
-  EXPECT(!Has(launcher, "SetInt(\"resolution_scale\""));
-  EXPECT(Count(launcher, "\"resolution_scale\"") == 1);
+  // Its only other write lowers it to what the Graphics card draws.
+  EXPECT(Count(launcher, "SetInt(\"resolution_scale\"") == 1);
+  EXPECT(Has(launcher, "SetInt(\"resolution_scale\", max_scale);"));
+  EXPECT(Count(launcher, "\"resolution_scale\"") == 3);
   // Internal render resolution is its own row between Render resolution and Anti-aliasing, saved with the others.
   EXPECT(Has(settings, "      \"resolution_scale\",\n      kInternalRenderScaleSetting,\n"));
   const size_t render = launcher.find("ui.Combo(\"Render resolution\"");
@@ -649,7 +651,7 @@ void TestUltrawideDiagnostics() {
   }
   const std::string host = ReadText(root / "src/launcher_host.cpp");
   EXPECT(Has(host, "    LogUltrawideDiagnosticsState();\n    EnterStartupPhase(StartupPhase::kGuestExecution);"));
-  const std::string launcher = ReadText(root / "src/launcher.cpp");
+  const std::string launcher = ReadText(root / "src/launcher.cpp") + ReadText(root / "src/launcher_pages.cpp");
   EXPECT(!Has(launcher, kUltrawideDiagnosticsSetting));
   EXPECT(!Has(launcher, "render_target_diagnostics"));
   EXPECT(KeepWithoutDetailedLogging(LogSeverity::kInfo, "Ultrawide diagnostics: projection fov 1"));
@@ -769,7 +771,7 @@ void TestFrameRatePolicy() {
   EXPECT(Has(rate, "REX_HOOK_RAW(sub_8241E0A0)"));
   EXPECT(Has(rate, "REXCVAR_DEFINE_INT32(iron_man_2_frame_rate, iron_man_2::kFrameRateOriginal"));
   EXPECT(Has(ReadText(src / "settings.cpp"), "keys.emplace_back(kFrameRateSetting);"));
-  EXPECT(Has(ReadText(src / "launcher.cpp"), "kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str()"));
+  EXPECT(Has(ReadText(src / "launcher_pages.cpp"), "kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str()"));
   EXPECT(!IsWindowSetting(WindowSettingKeys(), kFrameRateSetting));
   const std::string launcher_cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "cmake/Launcher.cmake");
   const std::string cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "CMakeLists.txt");

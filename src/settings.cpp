@@ -22,6 +22,7 @@
 #include "controller_glyphs.h"
 #include "crash_report.h"
 #include "diagnostics.h"
+#include "dpi.h"
 #include "frame_rate.h"
 #include "game_files.h"
 #include "game_manifest.h"
@@ -32,6 +33,7 @@
 #include "language.h"
 #include "localization/active_language.h"
 #include "legacy_settings.h"
+#include "skip_intro.h"
 #include "system_info.h"
 #include "window_settings.h"
 #include "updater/sha256.h"
@@ -77,7 +79,7 @@ std::vector<std::string> GameSettingKeys() {
       "window_height",
       "monitor",
       kTearingSetting,
-      "iron_man_2_graphics_adapter",
+      kGraphicsAdapterSetting,
       "iron_man_2_aspect_ratio",
       kLanguageSetting,
       kUiLanguageSetting,
@@ -98,6 +100,7 @@ std::vector<std::string> GameSettingKeys() {
   }
   keys.emplace_back(kLetterboxSetting);
   keys.emplace_back(kFrameRateSetting);
+  keys.emplace_back(kSkipIntroSetting);
   for (const KeyboardAction& action : kKeyboardActions) {
     keys.emplace_back(action.key);
   }
@@ -176,20 +179,12 @@ std::string ChoiceLabel(std::initializer_list<std::pair<std::string_view, std::s
 
 std::string SelectedGraphicsCardLabel(const GameSettings& settings) {
   const std::vector<GraphicsAdapter> adapters = ListGraphicsAdapters();
-  const std::optional<int> index = ResolveGraphicsAdapter(settings.Get("iron_man_2_graphics_adapter", ""), adapters);
-  if (!index) {
+  const auto choice = ResolveGraphicsAdapter(settings.Get(kGraphicsAdapterSetting, ""), adapters);
+  if (!choice) {
     return "Unavailable";
   }
-  for (const GraphicsAdapter& adapter : adapters) {
-    if (adapter.index != *index) {
-      continue;
-    }
-    const auto same_name = std::count_if(adapters.begin(), adapters.end(), [&](const GraphicsAdapter& other) {
-      return other.name == adapter.name;
-    });
-    return same_name > 1 ? adapter.name + " (" + std::to_string(adapter.index) + ")" : adapter.name;
-  }
-  return "Unavailable";
+  const std::string label = GraphicsAdapterLabel(choice->adapter, adapters);
+  return choice->saved_missing ? label + " (saved card unavailable)" : label;
 }
 
 std::string TextureFilteringName(std::string_view value) {
@@ -226,6 +221,24 @@ std::string GameStateName(GameFiles::State state) {
       return "missing";
   }
   return "unknown";
+}
+
+// Rewrites a value the player file still holds in an older form; values from elsewhere are not written.
+void ReplaceSavedValue(const std::filesystem::path& player_file, const char* key, const std::string& old_value,
+                       const std::string& value) {
+  std::error_code ec;
+  if (!std::filesystem::exists(player_file, ec)) {
+    return;
+  }
+  trg::TextFileSettings file = OpenPlayerFile(player_file);
+  const std::string stored = file.Get(key, "");
+  if (stored != TomlString(old_value) && stored != old_value) {
+    return;
+  }
+  file.Set(key, TomlValue(key, value));
+  if (!file.Save()) {
+    REXLOG_WARN("Cannot write player settings to {}", Utf8(player_file.filename()));
+  }
 }
 
 }  // namespace
@@ -390,29 +403,82 @@ void ApplyInternalRenderPath() {
 #endif
 }
 
-void ApplyGraphicsAdapter() {
+void FitGameWindow(const MonitorInfo& display) {
+  if (rex::cvar::GetFlagByName("fullscreen") == "true") {
+    return;
+  }
+  const DpiWindowSize saved{std::atoi(rex::cvar::GetFlagByName("window_width").c_str()),
+                            std::atoi(rex::cvar::GetFlagByName("window_height").c_str())};
+  const DpiWindowSize fit = FitGameWindowToWorkArea(saved, display.work_width, display.work_height, display.scale);
+  if (fit == saved) {
+    return;
+  }
+  rex::cvar::SetFlagByName("window_width", std::to_string(fit.width));
+  rex::cvar::SetFlagByName("window_height", std::to_string(fit.height));
+  REXLOG_INFO("Window reduced from {}x{} to {}x{} to fit the display", saved.width, saved.height, fit.width,
+              fit.height);
+}
+
+void ApplyGraphicsAdapter(const std::filesystem::path& player_file,
+                          const std::function<std::vector<GraphicsAdapter>()>& list) {
   const std::string setting = REXCVAR_GET(iron_man_2_graphics_adapter);
+  const bool saved = ParseGraphicsAdapter(setting) || ParseGraphicsAdapterKey(setting);
 #if !defined(_WIN32)
   // Until a card is chosen in the launcher the loader's and Mesa's own device selection stands.
-  if (!ParseGraphicsAdapter(setting)) {
+  if (!saved) {
     return;
   }
 #endif
-  const std::vector<GraphicsAdapter> adapters = ListGraphicsAdapters();
-  const std::optional<int> index = ResolveGraphicsAdapter(setting, adapters);
-  if (!index) {
+  const std::vector<GraphicsAdapter> adapters = list();
+  const auto choice = ResolveGraphicsAdapter(setting, adapters);
+  if (!choice) {
     REXLOG_WARN("No usable {} graphics card found", GraphicsBackendName());
     return;
   }
-  const auto chosen = std::find_if(adapters.begin(), adapters.end(),
-                                   [&](const GraphicsAdapter& adapter) { return adapter.index == *index; });
-  if (ParseGraphicsAdapter(setting) && ParseGraphicsAdapter(setting) != index) {
-    REXLOG_WARN("Graphics card {} is not available, using {} (adapter {})", setting, chosen->name, *index);
-  } else {
-    REXLOG_INFO("Graphics card: {} (adapter {})", chosen->name, *index);
+  const int index = choice->adapter.index;
+  rex::cvar::SetFlagByName(kBackendAdapterCvar, std::to_string(index));
+  if (choice->saved_missing) {
+    REXLOG_WARN("Saved graphics card {} is not available; using {} (adapter {}) and keeping the saved choice",
+                setting, choice->adapter.name, index);
+    return;
   }
-  rex::cvar::SetFlagByName(kBackendAdapterCvar, std::to_string(*index));
-  rex::cvar::SetFlagByName("iron_man_2_graphics_adapter", std::to_string(*index));
+  const std::string& location = choice->adapter.location;
+  REXLOG_INFO("Graphics card: {} (adapter {}{})", choice->adapter.name, index,
+              location.empty() ? std::string() : ", " + location);
+  const auto previous = ParseGraphicsAdapterKey(setting);
+  if (location.empty() && previous && !previous->location.empty()) {
+    return;  // a failed location query must not erase the saved one
+  }
+  const std::string key = GraphicsAdapterKey(choice->adapter, adapters);
+  rex::cvar::SetFlagByName(kGraphicsAdapterSetting, key);
+  if (saved && key != setting) {
+    ReplaceSavedValue(player_file, kGraphicsAdapterSetting, setting, key);
+  }
+}
+
+void ApplyResolutionLimit(const std::filesystem::path& player_file,
+                          const std::function<std::vector<GraphicsAdapter>()>& list) {
+  constexpr const char* kKeys[] = {"resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y"};
+  const auto scale_of = [](const char* key) { return std::atoi(rex::cvar::GetFlagByName(key).c_str()); };
+  if (std::none_of(std::begin(kKeys), std::end(kKeys), [&](const char* key) { return scale_of(key) > 1; })) {
+    return;
+  }
+  const auto choice = ResolveGraphicsAdapter(REXCVAR_GET(iron_man_2_graphics_adapter), list());
+  const int card_limit = choice ? choice->adapter.max_resolution_scale : kMaxResolutionScale;
+  for (const char* key : kKeys) {
+    const int scale = scale_of(key);
+    const int drawn = SupportedResolutionScale(scale, card_limit);
+    if (scale <= drawn) {
+      continue;
+    }
+    rex::cvar::SetFlagByName(key, std::to_string(drawn));
+    REXLOG_WARN("{} {}x is not supported; using {}x", key, scale, drawn);
+    if (scale > kMaxResolutionScale) {
+      const bool temporary_card = choice && choice->saved_missing;
+      ReplaceSavedValue(player_file, key, std::to_string(scale),
+                        std::to_string(temporary_card ? kMaxResolutionScale : drawn));
+    }
+  }
 }
 
 void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& display, int monitor,
@@ -443,6 +509,7 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
       OnOff(settings.GetBool("iron_man_2_show_render_resolution", false));
   diagnostics.launcher_gameplay.frame_counter =
       settings.GetBool("iron_man_2_show_frame_counter", false) ? "Shown" : "Hidden";
+  diagnostics.launcher_gameplay.skip_intro = OnOff(settings.GetBool(kSkipIntroSetting, false));
 
   diagnostics.launcher_graphics.graphics_card = selected_card;
   diagnostics.launcher_graphics.render_resolution = scale == 1 ? "Original" : std::to_string(scale) + "x";

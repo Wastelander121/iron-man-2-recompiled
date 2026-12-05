@@ -66,22 +66,21 @@ UpdateUiAction DrawUpdateBanner(const UpdateSnapshot& snapshot, const trg::Theme
   const ImVec2 position(viewport->Pos.x + viewport->Size.x - width - 22.0f * s,
                         viewport->Pos.y + std::max(8.0f * s, (header - 104.0f * s) * 0.5f));
 
-  ImGui::SetNextWindowPos(position, ImGuiCond_Always);
-  ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, FLT_MAX));
+  // Part of TRG's window: Tab and a controller cannot reach a window of its own.
+  ImGui::Begin("##trg_launcher");
+  ImGui::SetCursorScreenPos(position);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, 8.0f * s));
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * s);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f * s);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * s);
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f * s);
   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 7.0f * s);
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * s, 2.0f * s));
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(theme.panel.x, theme.panel.y, theme.panel.z, 0.96f));
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(theme.panel.x, theme.panel.y, theme.panel.z, 0.96f));
   ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(theme.accent.x, theme.accent.y, theme.accent.z, 0.55f));
   ImGui::PushStyleColor(ImGuiCol_Text, theme.text);
   ImGui::PushStyleColor(ImGuiCol_TextLink, theme.link);
-  ImGui::Begin("##trg_update_banner", nullptr,
-               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
-                   ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysAutoResize |
-                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNavFocus);
+  ImGui::BeginChild("##trg_update_banner", ImVec2(width, 0.0f),
+                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
   ImFont* semibold = fonts.semibold ? fonts.semibold : base;
   ImFont* regular = fonts.regular ? fonts.regular : base;
@@ -178,9 +177,10 @@ UpdateUiAction DrawUpdateBanner(const UpdateSnapshot& snapshot, const trg::Theme
     }
   }
 
-  ImGui::End();
+  ImGui::EndChild();
   ImGui::PopStyleColor(4);
   ImGui::PopStyleVar(5);
+  ImGui::End();
   ImGui::PopFont();
   return action;
 }

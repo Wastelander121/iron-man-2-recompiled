@@ -74,7 +74,8 @@ std::vector<std::string> FormatStartupDiagnostics(const StartupDiagnostics& diag
   lines.push_back("Launcher Gameplay: Language=" + diagnostics.launcher_gameplay.language +
                   " | Frame rate in title=" + diagnostics.launcher_gameplay.frame_rate_in_title +
                   " | Render resolution in title=" + diagnostics.launcher_gameplay.render_resolution_in_title +
-                  " | Frame counter=" + diagnostics.launcher_gameplay.frame_counter);
+                  " | Frame counter=" + diagnostics.launcher_gameplay.frame_counter +
+                  " | Skip intro=" + diagnostics.launcher_gameplay.skip_intro);
   lines.push_back("Launcher Graphics: Graphics card=" + diagnostics.launcher_graphics.graphics_card +
                   " | Render resolution=" + diagnostics.launcher_graphics.render_resolution +
                   " | Internal render resolution=" + diagnostics.launcher_graphics.internal_render_resolution +

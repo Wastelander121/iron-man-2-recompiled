@@ -41,4 +41,22 @@ inline DpiWindowSize FitWindowToWorkArea(int width, int height, int work_width, 
   return {std::min(width, max_width), std::min(height, max_height)};
 }
 
+// Title bar height at 100% scaling, which a work area does not account for.
+inline constexpr int kTitleBarHeight = 40;
+
+// Shrinks both sides by one factor until the window fits; never enlarges.
+inline DpiWindowSize FitGameWindowToWorkArea(DpiWindowSize size, int work_width, int work_height, float scale) {
+  const double valid_scale = ValidDpiScale(scale);
+  const double room_width = double(work_width) / valid_scale;
+  const double room_height = double(work_height) / valid_scale - kTitleBarHeight;
+  if (size.width <= 0 || size.height <= 0 || room_width < 1.0 || room_height < 1.0) {
+    return size;
+  }
+  const double factor = std::min(room_width / size.width, room_height / size.height);
+  if (factor >= 1.0) {
+    return size;
+  }
+  return {std::max(1, int(size.width * factor + 1e-6)), std::max(1, int(size.height * factor + 1e-6))};
+}
+
 }  // namespace iron_man_2

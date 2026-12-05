@@ -39,6 +39,9 @@ bool DecodeText(std::string_view escaped, std::string& out) {
       case 't':
         out.push_back('\t');
         break;
+      case 's':
+        out.push_back(' ');
+        break;
       default:
         return false;
     }

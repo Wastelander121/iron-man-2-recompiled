@@ -14,7 +14,6 @@
 #include <vector>
 
 #include <imgui.h>
-#include <imgui_internal.h>
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
@@ -29,18 +28,15 @@
 #include "trg/launcher.h"
 #include "trg/platform.h"
 
-#include "aspect_ratio.h"
 #include "dpi.h"
-#include "frame_rate.h"
-#include "internal_render_scale.h"
 #include "game_files.h"
 #include "graphics_adapters.h"
 #include "imgui_gamepad.h"
 #include "incident_page.h"
-#include "keybinds.h"
 #include "language.h"
 #include "launcher_achievements.h"
 #include "launcher_assets.h"
+#include "launcher_pages.h"
 #include "launcher_quit.h"
 #include "localization/active_language.h"
 #include "localization/ui_text.h"
@@ -71,10 +67,6 @@ const ImVec4 kAccent = ImVec4(0.98f, 0.72f, 0.33f, 1.0f);
 const ImVec4 kGood = ImVec4(0.23f, 0.14f, 0.07f, 1.0f);
 const ImVec4 kAction = ImVec4(0.65f, 0.18f, 0.20f, 1.0f);
 const ImVec4 kActionLink = ImVec4(1.0f, 0.74f, 0.39f, 1.0f);
-
-constexpr const char* kAuthorUrl = "https://github.com/saulob";
-constexpr const char* kRepositoryUrl = "https://github.com/saulob/iron-man-2-recompiled";
-constexpr const char* kSponsorUrl = "https://github.com/sponsors/saulob";
 
 trg::Theme LauncherTheme() {
   trg::Theme theme = trg::Theme::Midnight().WithAccent(kAccent).WithAction(kAction, kAccent, kActionLink);
@@ -159,51 +151,6 @@ struct InstallOutcome {
 
 const char* TranslateLauncherText(const char* english) { return Tr(english); }
 
-std::string Size(int width, int height) {
-  return std::to_string(width) + " \xC3\x97 " + std::to_string(height);
-}
-
-std::string DisplayUrl(const char* url) {
-  const std::string text = url;
-  const size_t scheme = text.find("://");
-  return scheme == std::string::npos ? text : text.substr(scheme + 3);
-}
-
-std::vector<trg::Option> RenderResolutionOptions() {
-  std::vector<trg::Option> options;
-  for (int scale = 1; scale <= 4; ++scale) {
-    std::string label = scale == 1 ? std::string(Tr("Original")) : std::to_string(scale) + "x";
-    options.push_back({std::to_string(scale), label});
-  }
-  return options;
-}
-
-std::vector<trg::Option> AspectRatioOptions() {
-  std::vector<trg::Option> options;
-  for (const AspectRatioInfo& info : kAspectRatios) {
-    if (info.supported) {
-      options.push_back({info.key, info.label});
-    }
-  }
-  return options;
-}
-
-std::vector<trg::Option> FrameRateOptions() {
-  std::vector<trg::Option> options;
-  for (const auto& [value, label] : FrameRateChoices()) {
-    options.push_back({value, label});
-  }
-  return options;
-}
-
-std::vector<trg::Option> LanguageOptions() {
-  std::vector<trg::Option> options;
-  for (const LanguageSetting& language : kLanguages) {
-    options.push_back({language.key, language.label});
-  }
-  return options;
-}
-
 class LauncherDialog;
 LauncherDialog* g_dialog = nullptr;
 
@@ -269,6 +216,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       nav_taken_ = true;
     }
     gamepad_.Update(io, LocalInputAccepted());
+    ForwardShiftModifier(io);
     if (!starting_ && ImGui::IsKeyPressed(ImGuiKey_F11, false) && !fullscreen_gate_.Pending()) {
       ToggleLauncherFullscreen();
     }
@@ -484,17 +432,56 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     }
   }
 
-  // One page entry with its sidebar icon; the icon is rendered at the exact pixel size the sidebar asks for and
-  // cached for the life of the launcher.
-  trg::Page MakePage(LauncherPage page, std::string name, std::string blurb,
-                     std::function<void(trg::Ui&)> draw, std::function<bool()> needs_attention = nullptr) {
+  // The sidebar icon is rendered at the exact pixel size asked for and cached for the life of the launcher.
+  trg::Page MakePage(const LauncherPageSpec& spec) {
     trg::Page result;
-    result.name = std::move(name);
-    result.blurb = std::move(blurb);
-    result.draw = std::move(draw);
-    result.needs_attention = std::move(needs_attention);
-    result.icon = [this, page](int pixels) { return PageIconTexture(page, pixels); };
+    result.name = spec.name;
+    result.blurb = spec.blurb;
+    result.icon = [this, page = spec.page](int pixels) { return PageIconTexture(page, pixels); };
+    switch (spec.page) {
+      case LauncherPage::kPlay:
+        result.draw = [this](trg::Ui& ui) { PagePlay(ui); };
+        result.needs_attention = [this] { return game_files_ != GameFiles::kReady; };
+        result.backdrop = [this](ImDrawList* draw, ImVec2 min, ImVec2 max, float) { DrawPlayBackdrop(draw, min, max); };
+        break;
+      case LauncherPage::kDisplay:
+        result.draw = [this](trg::Ui& ui) { DrawDisplayPage(ui, monitors_); };
+        break;
+      case LauncherPage::kGraphics:
+        result.draw = [this](trg::Ui& ui) { DrawGraphicsPage(ui, graphics_adapters_); };
+        break;
+      case LauncherPage::kGameplay:
+        result.draw = DrawGameplayPage;
+        break;
+      case LauncherPage::kControls:
+        result.draw = DrawControlsPage;
+        break;
+      case LauncherPage::kAchievements:
+        result.draw = [this](trg::Ui& ui) { PageAchievements(ui); };
+        break;
+      case LauncherPage::kBugReport:
+        result.draw = [this](trg::Ui& ui) { incident_page_->Draw(ui, CurrentReportFacts()); };
+        result.needs_attention = [this] { return incident_page_->HasReportUpdates(); };
+        break;
+      case LauncherPage::kAbout:
+        result.draw = [this](trg::Ui& ui) {
+          DrawAboutPage(ui, {paths_.game_dir, paths_.user_dir, paths_.settings_file, paths_.logs_dir,
+                             UserDataFolderHelp(paths_.user_data_outcome), paths_.runtime_fingerprint});
+        };
+        break;
+    }
     return result;
+  }
+
+  void DrawPlayBackdrop(ImDrawList* draw, ImVec2 min, ImVec2 max) const {
+    if (!header_art_) {
+      return;
+    }
+    const float width = std::floor((max.x - min.x) * 0.55f);
+    const float height = std::floor(width * float(header_art_->height) / float(header_art_->width));
+    draw->AddImageRounded(ImTextureRef(reinterpret_cast<ImTextureID>(header_art_.get())),
+                          ImVec2(max.x - width, max.y - height), max, ImVec2(0, 0), ImVec2(1, 1),
+                          IM_COL32(255, 255, 255, 22), ImGui::GetStyle().ChildRounding, ImDrawFlags_RoundCornersBottomRight);
   }
 
   struct PageIconSlot {
@@ -525,11 +512,8 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   trg::LauncherConfig MakeConfig() {
     trg::LauncherConfig c;
     c.settings = &settings_;
-    // PLAY saves in RequestPlay, so a failed save keeps the launcher open.
-    c.save_on_play = false;
     c.theme = LauncherTheme();
-    c.note = "Play applies the changes. Save keeps them without starting.";
-    c.hints = "Enter  Play     Alt+F4  Quit     Ctrl+S  Save";
+    ConfigureLauncherFooter(c);
     c.fonts = g_fonts;
     c.render_scale = g_font_density;
     c.on_file_drop = [this](const std::string& path) { FileDropped(PathFromUtf8(path)); };
@@ -545,97 +529,25 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
                                            header_art_ ? float(header_art_->width) / float(header_art_->height) : 3.0f);
     c.sponsor = {"Sponsor on GitHub", kSponsorUrl,
                  sponsor_icon_ ? reinterpret_cast<ImTextureID>(sponsor_icon_.get()) : ImTextureID{}};
-    c.pages = {
-        MakePage(LauncherPage::kPlay, "Play", "Check the game files and start playing.",
-                 [this](trg::Ui& ui) { PagePlay(ui); }, [this] { return game_files_ != GameFiles::kReady; }),
-        MakePage(LauncherPage::kDisplay, "Display", "Window, monitor and how the picture fits your screen.",
-                 [this](trg::Ui& ui) { PageDisplay(ui); }),
-        MakePage(LauncherPage::kGraphics, "Graphics", "Render resolution, anti-aliasing and texture filtering.",
-                 [this](trg::Ui& ui) { PageGraphics(ui); }),
-        MakePage(LauncherPage::kGameplay, "Gameplay",
-                 "Language and on-screen information.",
-                 [this](trg::Ui& ui) { PageGameplay(ui); }),
-        MakePage(LauncherPage::kControls, "Controls", "Controller and keyboard.",
-                 [](trg::Ui& ui) { PageControls(ui); }),
-        MakePage(LauncherPage::kAchievements, "Achievements", "Your achievements on this PC.",
-                 [this](trg::Ui& ui) { PageAchievements(ui); }),
-        MakePage(LauncherPage::kBugReport, "Bug Report", "Report a problem and send it with one game log.",
-                 [this](trg::Ui& ui) { incident_page_->Draw(ui, CurrentReportFacts()); },
-                 [this] { return incident_page_->HasReportUpdates(); }),
-        MakePage(LauncherPage::kAbout, "About", "About this port, and where your files and settings live.",
-                 [this](trg::Ui& ui) { PageAbout(ui); }),
-    };
-    c.can_play = [this] {
-      switch (EvaluatePlayGate(install_.running(), game_files_, bool(cb_.play))) {
-        case PlayBlock::kInstalling:
-          return trg::PlayCheck{false, "Wait for the install to finish.", 0};
-        case PlayBlock::kFilesNotReady:
-          return trg::PlayCheck{false, "The game files are not ready: see the Play page.", 0};
-        case PlayBlock::kNoRuntime:
-          return trg::PlayCheck{false, "The native game runtime is unavailable.", 0};
-        case PlayBlock::kNone:
-          break;
-      }
-      return trg::PlayCheck{};
-    };
+    for (const LauncherPageSpec& spec : kLauncherPages) {
+      c.pages.push_back(MakePage(spec));
+    }
+    c.can_play = [this] { return PlayCheckFor(EvaluatePlayGate(install_.running(), game_files_, bool(cb_.play))); };
     return c;
   }
 
   void PagePlay(trg::Ui& ui) {
-    const std::string dir = Utf8(paths_.game_dir);
-    if (install_.running()) {
-      ui.StatusCard(trg::Status::kBusy, "Installing game files", nullptr, std::max(0.0f, install_.fraction()));
-    } else {
-      switch (game_files_) {
-        case GameFiles::kReady:
-          ui.StatusCard(trg::Status::kReady, cb_.play ? "Ready to play" : "Game files verified", dir.c_str());
-          break;
-        case GameFiles::kUnsupported:
-          ui.StatusCard(trg::Status::kAttention, "Different version of the game",
-                        DescribeInstall(InstallStatus::kWrongVersion).text.c_str());
-          break;
-        case GameFiles::kIncomplete:
-          ui.StatusCard(trg::Status::kAttention, "Game files missing",
-                        DescribeInstall(InstallStatus::kIncomplete).text.c_str());
-          break;
-        case GameFiles::kMissing:
-          ui.StatusCard(trg::Status::kAttention, "Game files needed",
-                        "Install the game using your original Xbox 360 disc image or its extracted files.");
-          break;
-      }
+    const PlayPageInfo info{game_files_, bool(cb_.play), paths_.game_dir, install_failure_, install_failure_text_};
+    switch (DrawPlayPage(ui, info, install_)) {
+      case PlayPageAction::kInstallImage:
+        BrowseAndInstall(false);
+        break;
+      case PlayPageAction::kUseFolder:
+        BrowseAndInstall(true);
+        break;
+      case PlayPageAction::kNone:
+        break;
     }
-    if (!install_failure_.empty()) {
-      DrawFailure(ui, install_failure_, install_failure_text_);
-    }
-    if (paths_.game_dir.empty()) {
-      ui.Help("No game folder was given: start the game with --game_data_root.");
-    } else {
-      ui.Row("Game files",
-             "No game files are included with this port: the installer copies them (about 6 GB) from your own "
-             "Iron Man 2 disc image or from a folder with the disc's contents. You can also drop one on this window.");
-      if (!ui.TaskProgress(install_)) {
-        const bool installed = game_files_ == GameFiles::kReady;
-        if (installed ? ImGui::Button(Tr("Reinstall from ISO..."), ImVec2(-FLT_MIN, 0))
-                      : ui.AccentButton("Install from ISO...")) {
-          BrowseAndInstall(false);
-        }
-        if (ImGui::Button(Tr("Use extracted folder..."), ImVec2(-FLT_MIN, 0))) {
-          BrowseAndInstall(true);
-        }
-      }
-    }
-    ui.Info("Supported version", "Xbox 360 disc, Title ID 53450836, Media ID 2DF670B9, version 0.0.0.1");
-    ui.LauncherVisibilityRow("iron_man_2_launcher");
-    ui.EndRows();
-  }
-
-  static void DrawFailure(trg::Ui& ui, const std::string& title, const std::string& text) {
-    ui.Spacer(4);
-    ImGui::PushStyleColor(ImGuiCol_Text, ui.theme().warn_dot);
-    ImGui::TextUnformatted(Tr(title).c_str());
-    ImGui::PopStyleColor();
-    ui.Help(Tr(text).c_str());
-    ui.Spacer(4);
   }
 
   void BrowseAndInstall(bool folder) {
@@ -763,304 +675,24 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     launcher_->SetStatus(Tr("Install failed: ") + Tr(install_failure_), 8.0);
   }
 
-  void PageDisplay(trg::Ui& ui) {
-    ui.Toggle("Display mode",
-              "How the game starts. Borderless Fullscreen fills the monitor. F11 switches while playing.", "fullscreen",
-              false, "Windowed", "Borderless Fullscreen");
-    ui.Row("Window size", "The game window's size in Windowed mode.");
-    WindowSizeCombo();
-    ui.Row("Monitor", "The display the game opens on.");
-    MonitorCombo();
-    if (const std::vector<trg::Option> aspect_ratios = AspectRatioOptions();
-        aspect_ratios.size() > 1 && ui.Combo("Aspect Ratio",
-                                             "Sets the game's target rendering format and the Window size choices.",
-                                             "iron_man_2_aspect_ratio", "16:9", aspect_ratios)) {
-      SelectWindowSizeForAspect();
-    }
-    ui.Row("VSync", "On prevents tearing. Off allows it, for the lowest latency and G-Sync/FreeSync.");
-    {
-      const bool tearing = settings_.GetBool(kTearingSetting, true);
-      if (int i = ui.Segmented("vsync", {"Off", "On"}, tearing ? 0 : 1); i >= 0) {
-        for (std::string_view key : kVsyncOffSettings) {
-          settings_.SetBool(key, i == 0);
-        }
-      }
-    }
-    ui.Row("Presentation", "How the picture fits a window or display of another shape. Letterbox keeps the game's "
-                           "proportions with bars; Stretch fills the screen.");
-    {
-      const bool letterbox = settings_.GetBool(kLetterboxSetting, true);
-      if (int i = ui.Segmented("presentation", {"Letterbox", "Stretch"}, LetterboxSegment(letterbox)); i >= 0) {
-        settings_.SetBool(kLetterboxSetting, LetterboxFromSegment(i));
-      }
-    }
-    ui.Combo("Frame rate (experimental)",
-             "30 is the game's own pacing. Higher targets are not yet validated in gameplay: the game scales its "
-             "updates by the measured frame time, but some effects may still run faster or behave differently.",
-             kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str(), FrameRateOptions());
-  }
-
-  const MonitorInfo* SelectedMonitor() const {
-    const int index = settings_.GetInt("monitor", 0);
-    if (index >= 1 && index <= int(monitors_.size())) {
-      return &monitors_[size_t(index - 1)];
-    }
-    for (const MonitorInfo& m : monitors_) {
-      if (m.primary) {
-        return &m;
-      }
-    }
-    return monitors_.empty() ? nullptr : &monitors_.front();
-  }
-
-  AspectRatio SelectedAspectRatio() const {
-    return EffectiveAspectRatio(settings_.Get("iron_man_2_aspect_ratio", "16:9"));
-  }
-
-  static bool WindowSizeFits(int width, int height, const MonitorInfo* monitor) {
-    return !monitor || (width * monitor->scale < monitor->width && height * monitor->scale < monitor->height);
-  }
-
-  // Moves Window size to the new aspect ratio's default, unless the current size already belongs to it.
-  void SelectWindowSizeForAspect() {
-    const AspectRatio aspect = SelectedAspectRatio();
-    const int width = settings_.GetInt("window_width", 0);
-    const int height = settings_.GetInt("window_height", 0);
-    for (const WindowSize& size : kWindowSizes) {
-      if (size.aspect == aspect && size.width == width && size.height == height) {
-        return;
-      }
-    }
-    const AspectRatioInfo& info = InfoFor(aspect);
-    const MonitorInfo* monitor = SelectedMonitor();
-    const WindowSize* chosen = nullptr;
-    for (const WindowSize& size : kWindowSizes) {
-      if (size.aspect != aspect || !WindowSizeFits(size.width, size.height, monitor)) {
-        continue;
-      }
-      if (size.width == info.default_width && size.height == info.default_height) {
-        chosen = &size;
-        break;
-      }
-      if (!chosen || size.width > chosen->width) {
-        chosen = &size;
-      }
-    }
-    if (chosen) {
-      settings_.SetInt("window_width", chosen->width);
-      settings_.SetInt("window_height", chosen->height);
-    }
-  }
-
-  // window_width/height are logical pixels; display scaling enlarges them.
-  void WindowSizeCombo() {
-    const int width = settings_.GetInt("window_width", 0);
-    const int height = settings_.GetInt("window_height", 0);
-    const AspectRatio aspect = SelectedAspectRatio();
-    const MonitorInfo* monitor = SelectedMonitor();
-    const float scale = monitor ? monitor->scale : 1.0f;
-    auto label = [scale](int w, int h) {
-      if (w <= 0 || h <= 0) {
-        return std::string(Tr("Default"));
-      }
-      std::string text = Size(w, h);
-      if (scale != 1.0f) {
-        text += "   (" + Size(int(std::lround(w * scale)), int(std::lround(h * scale))) + Tr(" on screen)");
-      }
-      return text;
-    };
-    if (ImGui::BeginCombo("##window_size", label(width, height).c_str())) {
-      for (const WindowSize& size : kWindowSizes) {
-        if (size.aspect != aspect) {
-          continue;
-        }
-        const bool current = size.width == width && size.height == height;
-        if (!current && !WindowSizeFits(size.width, size.height, monitor)) {
-          continue;
-        }
-        if (ImGui::Selectable(label(size.width, size.height).c_str(), current) && !current) {
-          settings_.SetInt("window_width", size.width);
-          settings_.SetInt("window_height", size.height);
-        }
-      }
-      ImGui::EndCombo();
-    }
-  }
-
-  void MonitorCombo() {
-    const int current = settings_.GetInt("monitor", 0);
-    auto label = [this](int index) {
-      if (index <= 0) {
-        return std::string(Tr("Default"));
-      }
-      if (index > int(monitors_.size())) {
-        return Tr("Display ") + std::to_string(index) + Tr(" (not connected)");
-      }
-      const MonitorInfo& m = monitors_[size_t(index - 1)];
-      return Tr("Display ") + std::to_string(index) + (m.primary ? Tr(" (primary)") : "") + "   " + Size(m.width, m.height);
-    };
-    if (ImGui::BeginCombo("##monitor", label(current).c_str())) {
-      for (int i = 1; i <= int(monitors_.size()); ++i) {
-        if (ImGui::Selectable(label(i).c_str(), i == current) && i != current) {
-          settings_.SetInt("monitor", i);
-        }
-      }
-      ImGui::EndCombo();
-    }
-  }
-
-  void PageGraphics(trg::Ui& ui) {
-    if (const std::optional<int> adapter =
-            ResolveGraphicsAdapter(settings_.Get("iron_man_2_graphics_adapter"), graphics_adapters_)) {
-      const std::string value = std::to_string(*adapter);
-      std::vector<trg::Option> adapters;
-      for (const auto& [option_value, label] : GraphicsAdapterOptions(graphics_adapters_)) {
-        adapters.push_back({option_value, label});
-      }
-      ui.Combo("Graphics card", "Selects which GPU renders the game and restarts the game window.",
-               "iron_man_2_graphics_adapter", value.c_str(), adapters);
-    }
-    ui.Combo("Render resolution",
-             "Draws the game at a multiple of its own picture, then scales it to the window. Higher is sharper and "
-             "costs more GPU time. Window size is separate.",
-             "resolution_scale", "1", RenderResolutionOptions());
-    ui.Combo("Internal render resolution",
-             "Renders the game internally at a lower resolution, then scales it to the selected render resolution. "
-             "Lower values improve GPU performance but reduce image sharpness.",
-             kInternalRenderScaleSetting, "100",
-             {{"100", "100% Native"}, {"75", "75% Performance"}, {"50", "50% Low-end"}});
-    ui.Choice("Anti-aliasing", "Smooths jagged edges after the frame is drawn. Extreme is softer but cleaner.",
-              "swap_post_effect", "none", {{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}});
-    if (rex::cvar::GetFlagInfo("native_2x_msaa")) {
-      ui.Toggle("Multisampling", "Lets the renderer use native 2x MSAA where supported.",
-                "native_2x_msaa", true, "4x MSAA (Compatibility)", "2x MSAA");
-    }
-    ui.Choice("Texture filtering", "Anisotropic filtering keeps textures sharp at oblique angles. Game leaves it to the game.",
-              "anisotropic_override", "-1",
-              {{"-1", "Game"},
-               {"0", "Off"},
-               {"2", "2\xC3\x97"},
-               {"3", "4\xC3\x97"},
-               {"4", "8\xC3\x97"},
-               {"5", "16\xC3\x97"}},
-              6);
-  }
-
-  void PageGameplay(trg::Ui& ui) {
-    ui.Combo("Launcher language", nullptr, kUiLanguageSetting, kLanguageDefault,
-             {{"en", "English"}, {kPortugueseBrazilKey, "Portugu\xC3\xAAs Brasil"}});
-    ui.Combo("Language", kLanguageHelp, kLanguageSetting, kLanguageDefault, LanguageOptions());
-    ui.Toggle("Frame rate in title",
-              "Shows the game's frame rate in the window title.",
-              "iron_man_2_show_fps", true, "Off", "On");
-    ui.Toggle("Render resolution in title", "Shows the game's render resolution in the window title.",
-              "iron_man_2_show_render_resolution", false, "Off", "On");
-    ui.Toggle("Frame counter", "Shows the game's frame rate in the corner. F2 toggles it while playing.",
-              "iron_man_2_show_frame_counter", false, "Hidden", "Shown");
-  }
-
   void PageAchievements(trg::Ui& ui) {
-    if (game_files_ != GameFiles::kReady) {
-      ui.Paragraph("Install the game to see its achievements.");
-      return;
-    }
-    // Read again in the chosen language when it changes; otherwise once, even when reading failed.
-    const uint32_t language = LanguageFor(settings_.Get(kLanguageSetting, kLanguageDefault)).xbox_language;
-    if (achievements_ && achievements_->language() != language) {
-      achievements_.reset();
-      achievements_tried_ = false;
-    }
-    if (!achievements_ && !achievements_tried_) {
-      achievements_tried_ = true;
-      achievements_ = std::make_unique<LauncherAchievements>(paths_.game_dir, paths_.user_dir, language,
-                                                             paths_.immediate_drawer);
-    }
-    if (!achievements_ || !achievements_->ok()) {
-      ui.Paragraph("The achievements could not be read from the game files.");
-      return;
-    }
-    DrawAchievementSummary(ui, Summarize(achievements_->entries()));
-    std::vector<trg::AchievementCard> cards;
-    for (const AchievementEntry& entry : achievements_->entries()) {
-      trg::AchievementCard card;
-      card.icon = achievements_->Icon(entry.info);
-      card.title = entry.info.label;
-      card.description = EntryDescription(entry);
-      card.points = static_cast<int>(entry.info.gamerscore);
-      card.unlocked = entry.unlocked;
-      cards.push_back(std::move(card));
-    }
-    ui.AchievementGrid(cards, 1);
-  }
-
-  static void DrawAchievementSummary(trg::Ui& ui, const AchievementSummary& summary) {
-    ImGui::PushFont(ui.fonts().semibold, 0.0f);
-    ImGui::Text(Tr("%d / %d unlocked"), summary.unlocked, summary.total);
-    ImGui::SameLine();
-    ImGui::TextColored(kAccent, "%dG / %dG", summary.earned_gamerscore, summary.total_gamerscore);
-    ImGui::PopFont();
-    const float fraction = summary.total > 0 ? float(summary.unlocked) / float(summary.total) : 0.0f;
-    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kAccent);
-    ImGui::ProgressBar(fraction, ImVec2(-FLT_MIN, 6.0f * ui.scale()), "");
-    ImGui::PopStyleColor();
-    ui.Spacer(8);
-  }
-
-  static void PageControls(trg::Ui& ui) {
-    ui.Info("Controller",
-            "Automatic: Xbox controllers work without setup. In game, PlayStation and other SDL controllers work too.");
-    if (ui.Choice("Button prompts", "Button names shown on these pages. Auto follows the controller in use.",
-                  kButtonPromptsSetting.data(), "auto",
-                  {{"auto", "Auto"}, {"xbox", "Xbox"}, {"playstation", "PlayStation"}})) {
-      SetButtonPromptPreference(ParseButtonPromptPreference(ui.settings().Get(kButtonPromptsSetting.data())));
-    }
-    ui.Toggle("Keyboard", "Use the keyboard for gameplay controls together with the controller.", "mnk_mode", true,
-              "Off", "On");
-    if (ui.ConfirmRow("Keyboard defaults", "Puts the keyboard controls back to their standard layout.",
-                      "Reset to defaults", "Put every key back to its default?", "Reset")) {
-      ResetKeyboardDefaults(ui.settings());
-      ui.SetStatus("Keyboard controls reset to defaults.");
-    }
-    if (ui.Section(Tr("Keyboard controls"), true)) {
-      ui.Help("Click a key, then press the new one. Esc cancels.");
-      const bool enabled = ui.settings().GetBool("mnk_mode", true);
-      if (!enabled) {
-        ImGui::BeginDisabled();
+    const bool installed = game_files_ == GameFiles::kReady;
+    if (installed) {
+      // Read again in the chosen language when it changes; otherwise once, even when reading failed.
+      const uint32_t language = LanguageFor(settings_.Get(kLanguageSetting, kLanguageDefault)).xbox_language;
+      if (achievements_ && achievements_->language() != language) {
+        achievements_.reset();
+        achievements_tried_ = false;
       }
-      for (const KeyboardAction& action : kKeyboardActions) {
-        KeyboardRow(ui, action);
-      }
-      if (!enabled) {
-        ImGui::EndDisabled();
+      if (!achievements_ && !achievements_tried_) {
+        achievements_tried_ = true;
+        achievements_ = std::make_unique<LauncherAchievements>(paths_.game_dir, paths_.user_dir, language,
+                                                               paths_.immediate_drawer);
       }
     }
-  }
-
-  static void KeyboardRow(trg::Ui& ui, const KeyboardAction& action) {
-    const std::string shown = TrMessage(KeyboardBindingLabel(SavedKeyboardBinding(ui.settings(), action)));
-    const char* label = KeyboardActionLabel(action, CurrentButtonPromptStyle());
-    const std::optional<ImGuiKey> key = ui.KeyBindRow(label, nullptr, shown);
-    if (!key) {
-      return;
-    }
-    if (*key == ImGuiKey_Enter || *key == ImGuiKey_KeypadEnter) {
-      // The launcher's Play hotkey reads Enter later in this frame.
-      ImGui::SetKeyOwner(*key, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
-    }
-    const ImGuiIO& io = ImGui::GetIO();
-    const std::string binding = KeyboardBindingFor(*key, io.KeyShift, io.KeyCtrl, io.KeyAlt);
-    if (binding.empty()) {
-      ui.SetStatus("That key cannot be used.");
-      return;
-    }
-    const KeyboardAction* conflict = FindConflictingKeyboardAction(ui.settings(), action.key, binding);
-    ui.settings().Set(action.key, binding);
-    if (conflict) {
-      ui.SetStatus(std::string(Tr(label)) + ": " + TrMessage(KeyboardBindingLabel(binding)) + ". " +
-                       Tr("That key is also used by") + " " +
-                       Tr(KeyboardActionLabel(*conflict, CurrentButtonPromptStyle())) + ".",
-                   6.0);
-    }
+    const bool readable = installed && achievements_ && achievements_->ok();
+    DrawAchievementsPage(ui, installed, readable ? &achievements_->entries() : nullptr,
+                         [this](const rex::system::AchievementInfo& info) { return achievements_->Icon(info); });
   }
 
   IncidentPage::Places IncidentPlaces() const {
@@ -1080,54 +712,6 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
             "Linux",
 #endif
             operating_system, "ReXGlue SDK " REXGLUE_VERSION_STRING};
-  }
-
-  void PageAbout(trg::Ui& ui) {
-    ui.SponsorCard(
-        "This open source PC port is maintained and developed in my free time. If you enjoy the project and would "
-        "like to support its continued development, you can sponsor my work on GitHub.",
-        "Support is completely optional and helps support ongoing improvements and future projects.");
-    ui.Paragraph("Iron Man 2 for Xbox 360. The launcher uses the game files from your original disc.");
-    ui.Spacer(4);
-    if (!paths_.game_dir.empty()) {
-      ui.FolderRow("Game files", "Where the game data is read from.", "Open game folder", Utf8(paths_.game_dir));
-    }
-    ui.FolderRow("Saves and settings", UserDataFolderHelp(paths_.user_data_outcome), "Open data folder",
-                 Utf8(paths_.user_dir));
-    if (ui.ButtonRow("Settings file", "Your launcher choices, as plain text. Loaded after iron_man_2.toml.",
-                     "Show settings file") &&
-        launcher_->Save()) {
-      std::error_code ec;
-      const bool exists = std::filesystem::exists(paths_.settings_file, ec);
-      trg::OpenInFileManager(Utf8(exists ? paths_.settings_file : paths_.user_dir));
-    }
-    ui.ResetAllRow();
-    ui.Heading("Diagnostics");
-    if (ui.Toggle("Detailed logging",
-                  "On keeps the full log. Off keeps startup, warnings and errors. Crash reports are always kept.",
-                  "detailed_logging", true)) {
-      rex::cvar::SetFlagByName("detailed_logging", settings_.Get("detailed_logging", "true"));
-      iron_man_2::ApplyDetailedLogging();
-    }
-    if (ui.ButtonRow("Logs folder", "Open the folder containing session and crash logs", "Open logs folder")) {
-      OpenLogsFolder();
-    }
-    ui.Info("Port version", PortVersion().c_str());
-    ui.Info("Libraries", "ReXGlue SDK " REXGLUE_VERSION_STRING "   \xC2\xB7   TRG Launcher " IM2_TRG_VERSION);
-    ui.Info("Game", "Xbox 360, title 53450836, media 2DF670B9, version 0.0.0.1");
-    ui.Info("License", "GNU GPL version 2");
-    ui.Link(DisplayUrl(kRepositoryUrl).c_str(), kRepositoryUrl);
-  }
-
-  void OpenLogsFolder() {
-    std::error_code ec;
-    std::filesystem::path folder = paths_.logs_dir;
-    std::filesystem::create_directories(folder, ec);
-    if (!std::filesystem::is_directory(folder, ec)) {
-      REXLOG_WARN("Could not create the logs folder: {}", ec.message());
-      folder = folder.parent_path();
-    }
-    trg::OpenInFileManager(Utf8(folder));
   }
 
   LauncherPaths paths_;

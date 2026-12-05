@@ -867,8 +867,9 @@ void TestSourceIntegration() {
   EXPECT(Has(dialog, "gamepad_.Update(io, LocalInputAccepted());"));
   const std::string launcher = ReadText(root / "src/launcher.cpp");
   EXPECT(Has(launcher, "gamepad_.Update(io, LocalInputAccepted());"));
-  EXPECT(Has(launcher, "FindConflictingKeyboardAction(ui.settings(), action.key, binding)"));
-  EXPECT(Has(launcher, "kButtonPromptsSetting.data(), \"auto\""));
+  const std::string pages = ReadText(root / "src/launcher_pages.cpp");
+  EXPECT(Has(pages, "FindConflictingKeyboardAction(ui.settings(), action.key, binding)"));
+  EXPECT(Has(pages, "kButtonPromptsSetting.data(), \"auto\""));
   const std::string settings = ReadText(root / "src/settings.cpp");
   EXPECT(Has(settings, "REXCVAR_DEFINE_STRING(iron_man_2_button_prompts, \"auto\""));
   EXPECT(Has(settings, "std::string(kButtonPromptsSetting),"));

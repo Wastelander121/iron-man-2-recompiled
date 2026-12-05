@@ -10,7 +10,7 @@ const char kPtBrUiTextTsv[] = R"PTBR(     Accept	     Aceitar
  could not be applied (it is unreadable or contains an invalid value), so no graphics plugin was selected. Extract the whole game folder again.	 não pôde ser aplicado (está ilegível ou contém um valor inválido), então nenhum plugin gráfico foi selecionado. Extraia a pasta inteira do jogo de novo.
  Direct peer connectivity will be verified when joining a match.	 A conexão direta com outros jogadores será verificada ao entrar em uma partida.
  does not select a graphics plugin. Extract the whole game folder again.	 não seleciona um plugin gráfico. Extraia a pasta inteira do jogo de novo.
- failed (error 	 falhou (erro
+ failed (error 	 falhou (erro\s
  installed.	 instalado.
  instead of a WebSocket	 em vez de um WebSocket
  invited you to a party	 convidou você para um grupo
@@ -20,8 +20,8 @@ const char kPtBrUiTextTsv[] = R"PTBR(     Accept	     Aceitar
  is ready. The launcher will restart.	 está pronta. O launcher será reiniciado.
  ms	 ms
  on screen)	 na tela)
- on UDP port 	 na porta UDP
- or 	 ou
+ on UDP port 	 na porta UDP\s
+ or 	 ou\s
  removed. You can install the package again later.	 removida. Você pode instalar o pacote de novo depois.
  wants to be your friend	 quer ser seu amigo
  wants to be your friend.	 quer ser seu amigo.
@@ -69,7 +69,7 @@ Avoid Ice Ray traps in Level 8.	Evite as armadilhas de Raio de Gelo da Fase 8.
 Avoided all traps in Level 3.	Evitou todas as armadilhas da Fase 3.
 Avoided all traps in Level 3. \r\n	Evitou todas as armadilhas da Fase 3.
 Avoided Ice Ray traps in Level 8.	Evitou as armadilhas de Raio de Gelo da Fase 8.
-Avoided Ice Ray traps in Level 8. 	Evitou as armadilhas de Raio de Gelo da Fase 8.
+Avoided Ice Ray traps in Level 8. 	Evitou as armadilhas de Raio de Gelo da Fase 8.\s
 B  Back	B  Voltar
 Back	Voltar
 Borderless Fullscreen	Tela cheia sem bordas
@@ -81,15 +81,15 @@ Cannot create the update staging folder.	Não foi possível criar a pasta de pre
 Cannot create the update workspace.	Não foi possível criar a área de trabalho da atualização.
 Cannot find a free temporary folder for the update.	Não foi possível encontrar uma pasta temporária livre para a atualização.
 Cannot find a temporary folder for the update.	Não foi possível encontrar uma pasta temporária para a atualização.
-Cannot open UDP port 	Não foi possível abrir a porta UDP
+Cannot open UDP port 	Não foi possível abrir a porta UDP\s
 Cannot reach the online service right now. Run the Connection test for details.	Não foi possível acessar o serviço online agora. Execute o Teste de Conexão para ver os detalhes.
 Cannot reach the online service. Check your internet connection.	Não foi possível alcançar o serviço online. Verifique sua conexão com a internet.
 Cannot read the downloaded update.	Não foi possível ler a atualização baixada.
 Cannot read the release fixture.	Não foi possível ler o arquivo de teste da versão.
 Cannot read the update staging folder.	Não foi possível ler a pasta de preparação da atualização.
 Cannot read	Não foi possível ler
-Cannot write 	Não foi possível gravar
-Cannot write the update file 	Não foi possível gravar o arquivo de atualização
+Cannot write 	Não foi possível gravar\s
+Cannot write the update file 	Não foi possível gravar o arquivo de atualização\s
 Cannot write the update manifest.	Não foi possível gravar o manifesto da atualização.
 Check that the file exists and that it is not in use.	Verifique se o arquivo existe e se não está em uso.
 Check that the game folder is writable and not in use.	Verifique se a pasta do jogo permite gravação e não está em uso.
@@ -104,9 +104,9 @@ Complete a level in under 3 minutes.	Conclua uma fase em menos de 3 minutos.
 Complete a level in under 3 minutes.\r\n	Conclua uma fase em menos de 3 minutos.
 Complete a level without having to use a single Power-up.	Conclua uma fase sem usar nenhum Power-up.
 Complete a Survival Mode game. (Normal difficulty onwards)	Conclua uma partida no Modo Sobrevivência. (Dificuldade Normal ou superior)
-Complete a Survival Mode game. (Normal difficulty onwards) 	Conclua uma partida no Modo Sobrevivência. (Dificuldade Normal ou superior)
+Complete a Survival Mode game. (Normal difficulty onwards) 	Conclua uma partida no Modo Sobrevivência. (Dificuldade Normal ou superior)\s
 Complete the game in Story Mode. (Normal difficulty onwards).	Conclua o jogo no Modo História. (Dificuldade Normal ou superior)
-Complete the game in Story Mode. (Normal difficulty onwards). 	Conclua o jogo no Modo História. (Dificuldade Normal ou superior)
+Complete the game in Story Mode. (Normal difficulty onwards). 	Conclua o jogo no Modo História. (Dificuldade Normal ou superior)\s
 Completed a level under 3 minutes.	Concluiu uma fase em menos de 3 minutos.
 Completed a level under 3 minutes. \r\n	Concluiu uma fase em menos de 3 minutos.
 Completed a level without having to use a single Power-up.	Concluiu uma fase sem usar nenhum Power-up.
@@ -114,10 +114,10 @@ Completed a level without having to use a single Power-up. \r\n	Concluiu uma fas
 Completed the game in Story Mode. (Normal difficulty onwards)	Concluiu o jogo no Modo História. (Dificuldade Normal ou superior)
 Completed the game in Story Mode. (Normal difficulty onwards) \r\n	Concluiu o jogo no Modo História. (Dificuldade Normal ou superior)
 Completed the game in Survival Mode. (Normal difficulty onwards)	Concluiu o jogo no Modo Sobrevivência. (Dificuldade Normal ou superior)
-Completed the game in Survival Mode. (Normal difficulty onwards) 	Concluiu o jogo no Modo Sobrevivência. (Dificuldade Normal ou superior)
+Completed the game in Survival Mode. (Normal difficulty onwards) 	Concluiu o jogo no Modo Sobrevivência. (Dificuldade Normal ou superior)\s
 Confirm	Confirmar
 Connected	Conectado
-Connected · 	Conectado ·
+Connected · 	Conectado ·\s
 Connected.	Conectado.
 Connecting	Conectando
 connecting to the online service	conectando ao serviço online
@@ -151,7 +151,7 @@ Decline	Recusar
 Default	Padrão
 Defeat the Final Boss without dying.	Derrote o Chefe Final sem morrer.
 Defeated the Final Boss without dying.	Derrotou o Chefe Final sem morrer.
-Defeated the Final Boss without dying. 	Derrotou o Chefe Final sem morrer.
+Defeated the Final Boss without dying. 	Derrotou o Chefe Final sem morrer.\s
 Destroy more than 5 enemies using a destructible object.	Destrua mais de 5 inimigos com um objeto destrutível.
 Destroyed more than 5 enemies using a destructible object.	Destruiu mais de 5 inimigos com um objeto destrutível.
 Destroyed more than 5 enemies using a destructible object. \r\n	Destruiu mais de 5 inimigos com um objeto destrutível.
@@ -161,11 +161,11 @@ Different version of the game	Versão diferente do jogo
 Direct	Direto
 Direct connections	Conexões diretas
 Display	Tela
-Display 	Tela
+Display 	Tela\s
 Display mode	Modo de tela
 Down	Baixo
 Downloading update	Baixando atualização
-Downloading update 	Baixando atualização
+Downloading update 	Baixando atualização\s
 Downloading update...	Baixando atualização...
 Draws the game at a multiple of its own picture, then scales it to the window. Higher is sharper and costs more GPU time. Window size is separate.	Desenha o jogo em um múltiplo da própria imagem e depois o ajusta à janela. Quanto maior, mais nítido e mais pesado para a GPU. O tamanho da janela é independente.
 Empty	Vazio
@@ -214,14 +214,14 @@ In game	Em jogo
 In your party	No seu grupo
 Install cancelled	Instalação cancelada
 Install failed	Falha na instalação
-Install failed: 	Falha na instalação:
+Install failed: 	Falha na instalação:\s
 Install from package...	Instalar do pacote...
 Install the game to see its achievements.	Instale o jogo para ver as conquistas dele.
 Installed	Instalado
 Installing game files	Instalando arquivos do jogo
 Invincible	Invencível
 Invite friends	Convidar amigos
-Invite sent to 	Convite enviado para
+Invite sent to 	Convite enviado para\s
 Invited	Convidado
 Italian	Italiano
 Joining	Entrando
@@ -292,14 +292,14 @@ Open logs folder	Abrir pasta de logs
 Open the folder containing session and crash logs	Abre a pasta com os logs de sessão e de falhas
 Optional downloadable content	Conteúdo opcional para download
 Original	Original
-Other players see 	Os outros jogadores veem
+Other players see 	Os outros jogadores veem\s
 Party	Grupo
-Party 	Grupo
+Party 	Grupo\s
 Party full	Grupo cheio
 Party invite	Convite para grupo
-PC PORT   ·   	PORT PARA PC   ·
+PC PORT   ·   	PORT PARA PC   ·\s
 Ping display	Exibição do ping
-Ping: 	Ping:
+Ping: 	Ping:\s
 Ping: --	Ping: --
 PLAY	JOGAR
 Play	Jogar
@@ -324,10 +324,10 @@ Reconnecting	Reconectando
 Reinstall from package...	Reinstalar do pacote...
 Relay	Relay
 Release notes	Notas da versão
-Removal failed: 	Falha ao remover:
+Removal failed: 	Falha ao remover:\s
 Remove	Remover
-Remove 	Remover
-Removing 	Removendo
+Remove 	Remover\s
+Removing 	Removendo\s
 Render resolution	Resolução de render
 Render resolution in title	Resolução de render no título
 Render resolution, anti-aliasing and texture filtering.	Resolução de renderização, anti-aliasing e filtragem de textura.
@@ -401,23 +401,23 @@ The game files are not ready: see the Play page.	Os arquivos do jogo não estão
 The game files were not changed.	Os arquivos do jogo não foram alterados.
 The game folder holds other files, so it was not replaced.	A pasta do jogo contém outros arquivos, então não foi substituída.
 The game window's size in Windowed mode.	O tamanho da janela do jogo no modo Em janela.
-The game's 	O arquivo
+The game's 	O arquivo\s
 The host has already left.	O anfitrião já saiu.
 The host left the party.	O anfitrião saiu do grupo.
 The Inflatable Reptilian Hero	O Herói Réptil Inflável
-The Inflatable Reptilian Hero 	O Herói Réptil Inflável
+The Inflatable Reptilian Hero 	O Herói Réptil Inflável\s
 The installed package could not be verified, so it was left in place.	Não foi possível verificar o pacote instalado, então ele foi mantido.
 The invite expired.	O convite expirou.
 The invite has expired.	O convite expirou.
 The invite was cancelled.	O convite foi cancelado.
 The invited match could not be joined.	Não foi possível entrar na partida do convite.
-The latest release does not include 	A versão mais recente não inclui
+The latest release does not include 	A versão mais recente não inclui\s
 The match is not ready yet.	A partida ainda não está pronta.
 the online service address has an invalid host	o endereço do serviço online tem um host inválido
 the online service address has an invalid port	o endereço do serviço online tem uma porta inválida
 the online service address has no host	o endereço do serviço online não tem host
 the online service address must start with ws:// or wss://	o endereço do serviço online deve começar com ws:// ou wss://
-the online service answered HTTP 	o serviço online respondeu HTTP
+the online service answered HTTP 	o serviço online respondeu HTTP\s
 The online service answered unexpectedly.	O serviço online respondeu de forma inesperada.
 The online service did not accept this game.	O serviço online não aceitou este jogo.
 the online service has too many connections from this address	o serviço online tem conexões demais vindas deste endereço
@@ -437,7 +437,7 @@ The release response is too large.	A resposta da versão é grande demais.
 The request headers are not valid.	Os cabeçalhos da requisição não são válidos.
 The selected file is not an Xbox 360 content package.	O arquivo selecionado não é um pacote de conteúdo do Xbox 360.
 The selected file is not Xbox 360 Marketplace content (content type 00000002).	O arquivo selecionado não é conteúdo do Xbox 360 Marketplace (tipo de conteúdo 00000002).
-The server answered 	O servidor respondeu
+The server answered 	O servidor respondeu\s
 The server redirected too many times.	O servidor redirecionou vezes demais.
 The server sent an invalid redirect.	O servidor enviou um redirecionamento inválido.
 The server sent more data than expected.	O servidor enviou mais dados que o esperado.
@@ -458,10 +458,10 @@ Cannot back up the installed AppImage.	Não foi possível fazer backup do AppIma
 Cannot replace the installed AppImage.	Não foi possível substituir o AppImage instalado.
  The previous AppImage could not be restored.	 Não foi possível restaurar o AppImage anterior.
 The update archive contains a path outside the staging folder.	O arquivo da atualização contém um caminho fora da pasta de preparação.
-The update archive contains a protected path: 	O arquivo da atualização contém um caminho protegido:
-The update archive contains a symbolic link: 	O arquivo da atualização contém um link simbólico:
+The update archive contains a protected path: 	O arquivo da atualização contém um caminho protegido:\s
+The update archive contains a symbolic link: 	O arquivo da atualização contém um link simbólico:\s
 The update archive contains an unsafe path (	O arquivo da atualização contém um caminho inseguro (
-The update archive contains the same path twice: 	O arquivo da atualização contém o mesmo caminho duas vezes:
+The update archive contains the same path twice: 	O arquivo da atualização contém o mesmo caminho duas vezes:\s
 The update archive holds an entry without a name.	O arquivo da atualização contém um item sem nome.
 The update archive holds too many files.	O arquivo da atualização contém arquivos demais.
 The update archive is damaged.	O arquivo da atualização está danificado.
@@ -475,11 +475,11 @@ The update download failed.	Falha no download da atualização.
 The update download is incomplete.	O download da atualização está incompleto.
 The update helper is missing from this installation.	O auxiliar de atualização não está presente nesta instalação.
 The update helper is only used on Windows.	O auxiliar de atualização só é usado no Windows.
-The update is missing 	A atualização não tem
+The update is missing 	A atualização não tem\s
 The update package address is not secure.	O endereço do pacote de atualização não é seguro.
 The update package has an invalid size.	O pacote de atualização tem um tamanho inválido.
 The update response could not be read.	Não foi possível ler a resposta da atualização.
-The update staging folder contains a protected path: 	A pasta de preparação da atualização contém um caminho protegido:
+The update staging folder contains a protected path: 	A pasta de preparação da atualização contém um caminho protegido:\s
 The update staging folder contains a symbolic link.	A pasta de preparação da atualização contém um link simbólico.
 The update staging folder contains an unsafe path (	A pasta de preparação da atualização contém um caminho inseguro (
 The update staging folder contains an unsafe path.	A pasta de preparação da atualização contém um caminho inseguro.
@@ -489,7 +489,7 @@ The update staging folder is too large.	A pasta de preparação da atualização
 The update test checksum is not valid.	O checksum de teste da atualização não é válido.
 The update workspace cannot be inside the installation.	A área de trabalho da atualização não pode ficar dentro da instalação.
 The updater has no package name for this build.	O atualizador não tem um nome de pacote para esta compilação.
-The updater requires an invalid file: 	O atualizador exige um arquivo inválido:
+The updater requires an invalid file: 	O atualizador exige um arquivo inválido:\s
 This build's version could not be read.	Não foi possível ler a versão desta compilação.
 This open source PC port is maintained and developed in my free time. If you enjoy the project and would like to support its continued development, you can sponsor my work on GitHub.	Este port para PC de código aberto é mantido e desenvolvido no meu tempo livre. Se você gosta do projeto e quer apoiar seu desenvolvimento contínuo, pode patrocinar meu trabalho pelo GitHub.
 This package uses a layout the installer cannot read.	Este pacote usa um formato que o instalador não consegue ler.
@@ -498,7 +498,7 @@ Toggle ping display	Alternar exibição do ping
 Too many requests. Try again in a moment.	Muitas solicitações. Tente novamente daqui a pouco.
 Turtle Power	Turtle Power
 Turtle Tantrum!	Fúria de Tartaruga!
-Turtle Tantrum! 	Fúria de Tartaruga!
+Turtle Tantrum! 	Fúria de Tartaruga!\s
 UDP endpoint available	Endpoint UDP disponível
 UDP endpoint available through your router	Endpoint UDP disponível pelo seu roteador
 Unable to reach online service.	Não foi possível acessar o serviço online.
@@ -517,7 +517,7 @@ Use 2× MSAA for best performance. Try 4× only if you see graphics problems wit
 Use the keyboard for gameplay controls together with the controller.	Usa o teclado para os controles de jogo junto com o controle.
 Verifying installation...	Verificando a instalação...
 Verifying update	Verificando atualização
-Version 	Versão
+Version 	Versão\s
 View / Back	View / Back
 VSync	VSync
 Wait for the current install to finish.	Aguarde a instalação atual terminar.
@@ -530,7 +530,7 @@ Windowed	Em janela
 Wrong package	Pacote incorreto
 Xbox 360 package	Pacote do Xbox 360
 You are now friends.	Vocês agora são amigos.
-You are using 	Você está usando
+You are using 	Você está usando\s
 You can install the package again later.	Você pode instalar o pacote de novo depois.
 You were removed from the party.	Você foi removido do grupo.
 Your achievements on this PC.	Suas conquistas neste PC.
@@ -732,6 +732,41 @@ Automatic: Xbox controllers work without setup. In game, PlayStation and other S
 Circle	Círculo
 Square	Quadrado
 Triangle	Triângulo
+Render resolution lowered to what this graphics card supports.	Resolução de render reduzida ao que esta placa de vídeo suporta.
+100% Native	100% Nativo
+16:9. True Ultrawide is not available yet.	16:9. O True Ultrawide ainda não está disponível.
+30 (Original)	30 (Original)
+30 is the game's own pacing. Higher targets are not yet validated in gameplay: the game scales its updates by the measured frame time, but some effects may still run faster or behave differently.	30 é o ritmo original do jogo. Metas mais altas ainda não foram validadas no gameplay: o jogo ajusta as atualizações pelo tempo de quadro medido, mas alguns efeitos podem continuar mais rápidos ou se comportar de outro modo.
+Frame rate (experimental)	Taxa de quadros (experimental)
+GNU GPL version 2. Component licenses and credits are listed in the repository.	GNU GPL versão 2. As licenças e os créditos dos componentes estão no repositório.
+Graphics card, render resolution, anti-aliasing and texture filtering.	Placa de vídeo, resolução de render, antisserrilhamento e filtragem de texturas.
+How the picture fits a window or display of another shape. Letterbox keeps the game's proportions with bars; Stretch fills the screen.	Como a imagem se ajusta a uma janela ou tela de outro formato. Barras pretas mantém as proporções do jogo; Esticar preenche a tela.
+50% Low-end	50% Baixo desempenho
+75% Performance	75% Desempenho
+Install the game using your original Xbox 360 disc image or its extracted files.	Instale o jogo usando a imagem do seu disco original de Xbox 360 ou os arquivos extraídos dele.
+Lets the renderer use native 2× MSAA where supported.	Permite ao renderizador usar o MSAA 2× nativo onde houver suporte.
+Internal render resolution	Resolução interna de render
+Iron Man 2 for Xbox 360. The launcher uses the game files from your original disc.	Iron Man 2 de Xbox 360. O launcher usa os arquivos do jogo do seu disco original.
+Language, intro and on-screen information.	Idioma, introdução e informações na tela.
+Letterbox	Barras pretas
+License	Licença
+On keeps the full log. Off keeps startup, warnings and errors. Crash reports are always kept.	Ativado mantém o log completo. Desativado mantém a inicialização, os avisos e os erros. Os relatórios de falha são sempre mantidos.
+Open user folder	Abrir pasta do usuário
+Patched ReXGlue runtime	Runtime ReXGlue corrigido
+Presentation	Apresentação
+Renderer	Renderizador
+Renders the game internally at a lower resolution, then scales it to the selected render resolution. Lower values improve GPU performance but reduce image sharpness.	Renderiza o jogo internamente em resolução menor e depois escala para a resolução de render escolhida. Valores menores melhoram o desempenho da GPU, mas reduzem a nitidez.
+Shift+Up	Shift+Cima
+Shows the game's frame rate in the window title.	Mostra a taxa de quadros do jogo no título da janela.
+Shows the game's render resolution in the window title.	Mostra a resolução de render do jogo no título da janela.
+Skips the logo videos shown while the game starts. Story and gameplay videos still play.	Pula os vídeos de logotipos exibidos na inicialização. Os vídeos da história e do gameplay continuam sendo exibidos.
+Stretch	Esticar
+Supported disc	Disco compatível
+Title ID 53450836, Media ID 2DF670B9	Title ID 53450836, Media ID 2DF670B9
+Saves, achievements and settings are stored in the previous system folder, because moving them into the portable user_data folder failed. It is tried again at the next start	Saves, conquistas e configurações estão na pasta de sistema anterior, porque a mudança para a pasta portátil user_data falhou. Uma nova tentativa será feita na próxima inicialização
+Saves, achievements and settings are stored in the system user data folder, because the portable user_data folder is not writable	Saves, conquistas e configurações estão na pasta de dados do sistema, porque a pasta portátil user_data não permite gravação
+Saves, achievements and settings are stored in the folder given by --user_data_root	Saves, conquistas e configurações estão na pasta indicada por --user_data_root
+Saves, achievements and settings are stored in the portable user_data folder	Saves, conquistas e configurações estão na pasta portátil user_data
 )PTBR";
 
 }  // namespace iron_man_2::localization

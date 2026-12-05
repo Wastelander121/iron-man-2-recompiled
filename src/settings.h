@@ -1,15 +1,18 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <rex/cvar.h>
 
 #include "trg/settings.h"
 
+#include "graphics_adapters.h"
 #include "presentation_setting.h"
 #include "window_placement.h"
 
@@ -52,13 +55,24 @@ void ApplyLanguage();
 
 void ApplyButtonPrompts();
 
-// Sets d3d12_adapter (Windows) or vulkan_device (Linux) from the launcher's Graphics card choice. Call once the player settings are loaded and
-// before the graphics device is created; Automatic leaves the SDK's own preference alone.
-void ApplyGraphicsAdapter();
+inline constexpr char kGraphicsAdapterSetting[] = "iron_man_2_graphics_adapter";
+
+// Sets d3d12_adapter (Windows) or vulkan_device (Linux) from the saved Graphics card. Call once the player settings are
+// loaded and before the graphics device is created.
+void ApplyGraphicsAdapter(const std::filesystem::path& player_file,
+                          const std::function<std::vector<GraphicsAdapter>()>& list = ListGraphicsAdapters);
+
+// Lowers a Render resolution the renderer or the Graphics card cannot draw. Call once the GPU plugin has registered
+// its settings. A saved value above the renderer's own limit is rewritten.
+void ApplyResolutionLimit(const std::filesystem::path& player_file,
+                          const std::function<std::vector<GraphicsAdapter>()>& list = ListGraphicsAdapters);
 
 // Direct3D 12 draws a reduced Internal render resolution only on host render targets; picks them unless the player
 // set a path. Call with the player settings applied, before the graphics device is created.
 void ApplyInternalRenderPath();
+
+// Shrinks a windowed game's Window size that would not fit the display, without changing the saved choice.
+void FitGameWindow(const MonitorInfo& display);
 
 struct StartupWindowInfo {
   int selected_width = -1;

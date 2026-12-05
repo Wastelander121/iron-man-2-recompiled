@@ -47,11 +47,15 @@ void DrawCornerText(const std::string& text, int slot) {
   draw->AddText(font, size, ImVec2(panel.text_x, panel.text_y), kTextColor, text.c_str());
 }
 
-void CreateFrameCounter(rex::ui::ImGuiDrawer* drawer) {
-  new FrameCounterOverlay(drawer);  // retained by the drawer for the session
-  rex::ui::RegisterBind("bind_iron_man_2_frame_counter", "F2", "Toggle frame counter", [] {
+void RegisterFrameCounterBind() {
+  rex::ui::RegisterBind(kFrameCounterBind, "F2", "Toggle frame counter", [] {
     rex::cvar::SetFlagByName("iron_man_2_show_frame_counter", REXCVAR_GET(iron_man_2_show_frame_counter) ? "false" : "true");
   });
+}
+
+void CreateFrameCounter(rex::ui::ImGuiDrawer* drawer) {
+  new FrameCounterOverlay(drawer);  // retained by the drawer for the session
+  RegisterFrameCounterBind();
 }
 
 }  // namespace iron_man_2

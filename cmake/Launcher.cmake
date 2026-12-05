@@ -98,6 +98,7 @@ add_library(iron_man_2_launcher STATIC
     src/input_summary.cpp
     src/launcher.cpp
     src/launcher_achievements.cpp
+    src/launcher_pages.cpp
     src/legacy_settings.cpp
     src/localization/pt_br_ui_text.cpp
     src/localization/ui_text.cpp
@@ -128,7 +129,7 @@ add_library(iron_man_2_launcher STATIC
     "${_icon_code}")
 target_include_directories(iron_man_2_launcher PUBLIC src)
 target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_common_logging iron_man_2_common_core iron_man_2_frame_rate
-    iron_man_2_ultrawide_diagnostics iron_man_2_installer rex::runtime trg::launcher)
+    iron_man_2_ultrawide_diagnostics iron_man_2_skip_intro iron_man_2_installer rex::runtime trg::launcher)
 target_link_libraries(iron_man_2_launcher PRIVATE Threads::Threads)
 if(WIN32)
     set_source_files_properties(src/updater/third_party/miniz/miniz.c PROPERTIES

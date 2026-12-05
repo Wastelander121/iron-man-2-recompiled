@@ -33,6 +33,7 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "active_log.h"
 #include "controller_db.h"
 #include "diagnostics.h"
+#include "frame_counter.h"
 #include "game_files.h"
 #include "game_manifest.h"
 #include "hang_watchdog.h"
@@ -51,6 +52,7 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "xmsg_diagnostics.h"
 #include "settings.h"
 #include "sha256.h"
+#include "skip_intro.h"
 #include "system_info.h"
 #include "ultrawide_diagnostics.h"
 #include "window_host.h"
@@ -173,7 +175,7 @@ class LauncherHost final : public rex::ReXApp {
       REXLOG_ERROR("The compiled guest does not match the staged runtime or entry point. Play is unavailable.");
     }
 #endif
-    ApplyGraphicsAdapter();
+    ApplyGraphicsAdapter(PlayerSettingsPath(user_data_root()));
     ApplyInternalRenderPath();
   }
 
@@ -184,6 +186,9 @@ class LauncherHost final : public rex::ReXApp {
       PrepareLauncherWindow();
     }
     settings_.MarkWindowCreated();
+    if (!show_launcher_) {
+      FitGameWindow(MonitorForSetting(REXCVAR_GET(monitor)));
+    }
   }
 
   void OnPostLoadXexImage() override {
@@ -220,6 +225,7 @@ class LauncherHost final : public rex::ReXApp {
                                                  std::function<void(rex::PathConfig)> resume) override {
     window()->SetTitle(kWindowTitle);
     ApplyWindowIcon();
+    ApplyResolutionLimit(PlayerSettingsPath(user_data_root()));
     settings_.CaptureLateRegistered();
     AttachWindowHost(window(), app_context(), [this] { return imgui_drawer()->GetIO().WantCaptureMouse; });
     CreateCursorSync(imgui_drawer());
@@ -268,7 +274,7 @@ class LauncherHost final : public rex::ReXApp {
     callbacks.set_window_fullscreen = [this](bool fullscreen) { window()->SetFullscreen(fullscreen); };
     const auto logs = LogsFolder(PortFolder(), user_data_root(), ActiveLogFile(), logs_dir_ == user_data_root() / "logs");
     ShowLauncher(imgui_drawer(), {paths.game_data_root, paths.user_data_root, PlayerSettingsPath(paths.user_data_root),
-                                  logs, user_data_.outcome, immediate_drawer()},
+                                  logs, user_data_.outcome, immediate_drawer(), RuntimeFingerprint()},
                  settings_, std::move(callbacks));
     return std::nullopt;
   }
@@ -315,14 +321,16 @@ class LauncherHost final : public rex::ReXApp {
 
   void OnPreLaunchModule() override {
     REXLOG_INFO("{}", DescribeInternalRenderResolution(
-                          std::max(1, std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str())),
+                          SupportedResolutionScale(std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str())),
                           std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str())));
+    LogSkipIntroState();
     LogUltrawideDiagnosticsState();
     EnterStartupPhase(StartupPhase::kGuestExecution);
   }
 
   void OnPostLaunchModule(rex::system::XThread*) override {
     EnterStartupPhase(StartupPhase::kRunning);
+    CreateFrameCounter(imgui_drawer());
     StartHangWatchdog(window()->GetNativeWindowHandle(), RuntimeFingerprint());
   }
 

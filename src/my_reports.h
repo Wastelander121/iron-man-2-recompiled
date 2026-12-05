@@ -68,6 +68,8 @@ class MyReports {
   bool bring_into_view_ = false;
   bool bring_detail_into_view_ = false;
   std::string open_ticket_;
+  // The report whose toggle keeps the keyboard focus once it is redrawn.
+  std::string focus_ticket_;
   // The open report whose developer message was unseen when it was opened; labelled "New reply" until it closes.
   std::string fresh_reply_;
   std::shared_ptr<SentReportRead> reading_;

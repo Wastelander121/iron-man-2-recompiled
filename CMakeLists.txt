@@ -61,6 +61,10 @@ add_library(iron_man_2_frame_rate STATIC src/frame_rate.cpp)
 target_include_directories(iron_man_2_frame_rate PUBLIC src)
 target_link_libraries(iron_man_2_frame_rate PUBLIC rex::runtime)
 
+add_library(iron_man_2_skip_intro STATIC src/skip_intro.cpp)
+target_include_directories(iron_man_2_skip_intro PUBLIC src)
+target_link_libraries(iron_man_2_skip_intro PUBLIC rex::runtime)
+
 add_library(iron_man_2_ultrawide_diagnostics STATIC src/ultrawide_diagnostics.cpp)
 target_include_directories(iron_man_2_ultrawide_diagnostics PUBLIC src)
 target_link_libraries(iron_man_2_ultrawide_diagnostics PUBLIC rex::runtime)
@@ -181,6 +185,30 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_guest_timing_fixture_tests COMMAND iron_man_2_guest_timing_fixture_tests)
     set_tests_properties(iron_man_2_guest_timing_fixture_tests PROPERTIES LABELS "display-timing" TIMEOUT 120)
 
+    set(_skip_fixture_sources)
+    foreach(_function sub_82306688 sub_82305518 sub_82314350 __savegprlr_18 __restgprlr_18 __savegprlr_29
+            __restgprlr_29)
+        set(_fixture "${_fixture_dir}/skip-intro/${_function}.inc")
+        add_custom_command(OUTPUT "${_fixture}"
+            COMMAND "${CMAKE_COMMAND}" "-DGENERATED_DIR=${PROJECT_SOURCE_DIR}/generated/default"
+                "-DFUNCTION=${_function}" "-DOUTPUT=${_fixture}" -P "${PROJECT_SOURCE_DIR}/tests/extract_guest_function.cmake"
+            DEPENDS "${PROJECT_SOURCE_DIR}/generated/codegen-inputs.stamp" "${PROJECT_SOURCE_DIR}/tests/extract_guest_function.cmake"
+            VERBATIM)
+        list(APPEND _skip_fixture_sources "${_fixture}")
+    endforeach()
+    add_executable(iron_man_2_skip_intro_fixture_tests tests/skip_intro_fixture_tests.cpp ${_skip_fixture_sources})
+    target_include_directories(iron_man_2_skip_intro_fixture_tests PRIVATE src tests "${_fixture_dir}/skip-intro"
+        "${PROJECT_SOURCE_DIR}/generated/default" "${IM2_SDK_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include")
+    target_compile_definitions(iron_man_2_skip_intro_fixture_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_IMAGE_FILE=\"${PROJECT_SOURCE_DIR}/game/analysis/default.image.bin\""
+        "IM2_FIXTURE_DIR=\"${_fixture_dir}/skip-intro\"")
+    target_link_libraries(iron_man_2_skip_intro_fixture_tests PRIVATE iron_man_2_skip_intro rex::runtime Threads::Threads)
+    rexglue_apply_target_settings(iron_man_2_skip_intro_fixture_tests)
+    add_test(NAME iron_man_2_skip_intro_fixture_tests COMMAND iron_man_2_skip_intro_fixture_tests)
+    set_tests_properties(iron_man_2_skip_intro_fixture_tests PROPERTIES LABELS "launcher-parity" TIMEOUT 120)
+
     # The draw utilities live in the GPU plugin, which exports none of them: the test builds them from the patched SDK.
     set(_sdk_source "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src")
     set(_render_scale_sdk_sources "${_sdk_source}/src/graphics/util/draw.cpp" "${_sdk_source}/src/graphics/register_file.cpp"
@@ -236,6 +264,38 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E false)
     endif()
 
+    # The launcher's pages, drawn headless: needs the whole launcher library, so the TRG Launcher checkout too.
+    if(IM2_TRG_TEST_INCLUDE)
+        if(NOT TARGET iron_man_2_launcher)
+            get_filename_component(IM2_TRG_LAUNCHER_DIR "${IM2_TRG_TEST_INCLUDE}" DIRECTORY)
+            include(cmake/Launcher.cmake)
+        endif()
+        add_executable(iron_man_2_launcher_parity_tests tests/launcher_parity_tests.cpp)
+        target_include_directories(iron_man_2_launcher_parity_tests PRIVATE tests "${IM2_SDK_DIR}/include")
+        target_compile_definitions(iron_man_2_launcher_parity_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+            "IM2_RUNTIME_FILE=\"$<TARGET_FILE_NAME:rex::runtime>\"")
+        target_link_libraries(iron_man_2_launcher_parity_tests PRIVATE iron_man_2_launcher Threads::Threads)
+        if(MSVC)
+            target_compile_options(iron_man_2_launcher_parity_tests PRIVATE /utf-8)
+        endif()
+        if(WIN32)
+            target_link_libraries(iron_man_2_launcher_parity_tests PRIVATE dxgi d3d12)
+        else()
+            add_library(iron_man_2_fake_vulkan SHARED tests/fake_vulkan_driver.cpp)
+            target_include_directories(iron_man_2_fake_vulkan SYSTEM PRIVATE "${IM2_SDK_DIR}/include")
+            set_target_properties(iron_man_2_fake_vulkan PROPERTIES EXCLUDE_FROM_ALL ON)
+            add_dependencies(iron_man_2_launcher_parity_tests iron_man_2_fake_vulkan)
+            target_compile_definitions(iron_man_2_launcher_parity_tests PRIVATE
+                "IM2_FAKE_VULKAN_LIBRARY=\"$<TARGET_FILE:iron_man_2_fake_vulkan>\"")
+        endif()
+        add_test(NAME iron_man_2_launcher_parity_tests COMMAND iron_man_2_launcher_parity_tests)
+        set_tests_properties(iron_man_2_launcher_parity_tests PROPERTIES LABELS "launcher-parity" TIMEOUT 300)
+    else()
+        add_custom_target(iron_man_2_launcher_parity_tests
+            COMMAND "${CMAKE_COMMAND}" -E echo "TRG Launcher headers not found; set IM2_TRG_LAUNCHER_DIR"
+            COMMAND "${CMAKE_COMMAND}" -E false)
+    endif()
+
     # Real SDL virtual controllers. Linux only: SDL's Windows joystick driver always opens a device window.
     set(_input_sdl_device_tests)
     if(NOT WIN32)
@@ -281,7 +341,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -305,4 +365,6 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
         iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
     im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests ${_input_sdl_device_tests})
+    im2_add_test_group(iron_man_2_launcher_parity_group iron_man_2_launcher_parity_tests
+        iron_man_2_skip_intro_fixture_tests)
 endif()

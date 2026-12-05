@@ -1,0 +1,44 @@
+diff --git a/include/trg/platform.h b/include/trg/platform.h
+--- a/include/trg/platform.h
++++ b/include/trg/platform.h
+@@ -40,6 +40,8 @@
+ // Finder or the Linux file manager.
+ void OpenInFileManager(const std::string& utf8_path);
+ void OpenUrl(const std::string& url);
++// A host that takes over both calls above, such as a headless test; empty restores the system's handlers.
++void SetOpenHandler(std::function<void(const std::string& target)> handler);
+ 
+ // True while Shift is held: the "bring the launcher back" override.
+ bool ShiftHeld();
+diff --git a/src/platform.cpp b/src/platform.cpp
+--- a/src/platform.cpp
++++ b/src/platform.cpp
+@@ -242,7 +242,17 @@
+ 
+ bool FileDialogUnavailable() { return g_dialog_unavailable; }
+ 
++namespace {
++std::function<void(const std::string&)> g_open_handler;
++}  // namespace
++
++void SetOpenHandler(std::function<void(const std::string& target)> handler) { g_open_handler = std::move(handler); }
++
+ void OpenInFileManager(const std::string& utf8_path) {
++  if (g_open_handler) {
++    g_open_handler(utf8_path);
++    return;
++  }
+   std::error_code ec;
+   const auto p = std::filesystem::u8path(utf8_path);
+   const bool is_file = std::filesystem::is_regular_file(p, ec);
+@@ -266,6 +276,10 @@
+ }
+ 
+ void OpenUrl(const std::string& url) {
++  if (g_open_handler) {
++    g_open_handler(url);
++    return;
++  }
+ #if defined(_WIN32)
+   ShellExecuteW(nullptr, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+ #else

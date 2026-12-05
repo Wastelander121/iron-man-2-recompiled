@@ -24,6 +24,7 @@ struct LauncherPaths {
   std::filesystem::path logs_dir;
   UserDataOutcome user_data_outcome = UserDataOutcome::kPortable;
   rex::ui::ImmediateDrawer* immediate_drawer = nullptr;  // for the achievement icons
+  std::string runtime_fingerprint;
 };
 
 struct LauncherCallbacks {

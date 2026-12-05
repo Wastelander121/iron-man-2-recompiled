@@ -33,7 +33,9 @@
 
 #include "aspect_ratio.h"
 #include "cursor_input.h"
+#include "frame_counter.h"
 #include "frame_rate.h"
+#include "frame_sampler.h"
 #include "hang_watchdog.h"
 #include "input_activity.h"
 #include "input_focus.h"
@@ -51,11 +53,10 @@ void VdSwap_entry(mapped_void buffer_ptr, mapped_void fetch_ptr, mapped_void unk
 
 namespace {
 
-constexpr double kSampleSeconds = 1.0;
 // Above the app's own input listener (z-order 0), so F11 never reaches the game.
 constexpr size_t kWindowHostZOrder = 1000;
 
-using Clock = std::chrono::steady_clock;
+using Clock = iron_man_2::FrameSampler::Clock;
 
 std::atomic<bool> g_active{false};
 rex::ui::Window* g_window = nullptr;
@@ -70,27 +71,14 @@ std::optional<double> g_title_fps;
 std::string g_shown_title;
 
 std::mutex g_sample_mutex;
-std::optional<Clock::time_point> g_sample_start;
-uint64_t g_sample_frames = 0;
-uint64_t g_total_frames = 0;
-GuestFrameStats g_stats;
-
-std::optional<std::string> ShownRenderResolution() {
-  if (!REXCVAR_GET(iron_man_2_show_render_resolution)) {
-    return std::nullopt;
-  }
-  const GuestFrameStats stats = GetGuestFrameStats();
-  if (stats.guest_width == 0 || stats.guest_height == 0) {
-    return std::nullopt;
-  }
-  const int scale = std::max(1, std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str()));
-  return iron_man_2::RenderResolutionText(scale, stats.guest_width, stats.guest_height);
-}
+iron_man_2::FrameSampler g_sampler;
 
 // Composes all title parts together, so one update never drops another.
 void RefreshTitle() {
-  const std::optional<double> fps = REXCVAR_GET(iron_man_2_show_fps) ? g_title_fps : std::nullopt;
-  std::string title = iron_man_2::WindowTitleText(ShownRenderResolution(), fps);
+  const iron_man_2::WindowTitleParts parts{
+      REXCVAR_GET(iron_man_2_show_fps), g_title_fps, REXCVAR_GET(iron_man_2_show_render_resolution),
+      std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str())};
+  std::string title = iron_man_2::ComposeWindowTitle(parts, GetGuestFrameStats());
   if (title != g_shown_title) {
     g_shown_title = title;
     g_window->SetTitle(title);
@@ -110,20 +98,10 @@ void CountGuestFrame(uint32_t width, uint32_t height) {
   }
   std::lock_guard lock(g_sample_mutex);
   const auto now = Clock::now();
-  if (!g_sample_start) {
-    g_sample_start = now;
+  if (!g_sampler.Count(now, width, height)) {
     return;
   }
-  ++g_sample_frames;
-  ++g_total_frames;
-  const double elapsed = std::chrono::duration<double>(now - *g_sample_start).count();
-  if (elapsed < kSampleSeconds) {
-    return;
-  }
-  const double fps = g_sample_frames / elapsed;
-  g_stats = {fps, elapsed * 1000.0 / g_sample_frames, g_total_frames, width, height};
-  g_sample_start = now;
-  g_sample_frames = 0;
+  const double fps = g_sampler.Stats(now).fps;
   if (g_app_context) {
     g_app_context->CallInUIThreadDeferred([fps] { ShowFps(fps); });
   }
@@ -200,6 +178,10 @@ class WindowHost final : public rex::ui::WindowListener, public rex::ui::WindowI
 
   void OnKeyDown(rex::ui::KeyEvent& e) override {
     if (e.target() != g_window || !g_window->HasFocus()) {
+      return;
+    }
+    if (iron_man_2::IsFrameCounterKeyRepeat(e)) {
+      e.set_handled(true);
       return;
     }
     if (e.virtual_key() == rex::ui::VirtualKey::kF11) {
@@ -315,16 +297,14 @@ void DetachWindowHost() {
   {
     std::lock_guard lock(g_sample_mutex);
     g_app_context = nullptr;
-    g_sample_start.reset();
-    g_sample_frames = g_total_frames = 0;
-    g_stats = {};
+    g_sampler = {};
   }
   g_window = nullptr;
 }
 
 GuestFrameStats GetGuestFrameStats() {
   std::lock_guard lock(g_sample_mutex);
-  return g_stats;
+  return g_sampler.Stats(Clock::now());
 }
 
 namespace {

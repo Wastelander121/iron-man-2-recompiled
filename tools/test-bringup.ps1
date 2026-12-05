@@ -65,7 +65,8 @@ function Test-GuestHost([string]$Sdk, [string]$Trg) {
             '-DCMAKE_C_COMPILER=clang', '-DCMAKE_CXX_COMPILER=clang++', '-DIM2_BUILD_LAUNCHER=ON', '-DBUILD_TESTING=OFF',
             "-DIM2_REXGLUE_SDK_DIR=$Sdk", "-DIM2_TRG_LAUNCHER_DIR=$Trg")
         $missing = Join-Path $scratch 'missing'
-        if (-not (Test-Path -LiteralPath (Join-Path $Root 'generated/codegen-inputs.stamp'))) {
+        $hasGuest = Test-Path -LiteralPath (Join-Path $Root 'generated/codegen-inputs.stamp')
+        if (-not $hasGuest) {
             $ErrorActionPreference = 'Continue'
             $output = & cmake @options -B $missing -DIM2_REQUIRE_GUEST=ON 2>&1
             $code = $LASTEXITCODE
@@ -73,12 +74,20 @@ function Test-GuestHost([string]$Sdk, [string]$Trg) {
             if ($code -eq 0 -or ($output -join ' ') -notmatch 'Verified guest sources are missing') { throw ($output -join "`n") }
             Write-Host 'CMake rejected the missing guest.'
         }
-        $hook = Join-Path $scratch 'host-syntax.cmake'
-        [IO.File]::WriteAllText($hook, "cmake_language(DEFER CALL im2_configure_guest_host iron_man_2_host_source $('a' * 64))`n")
-        $build = Join-Path $scratch 'host'
-        Invoke-Native 'Configure host syntax check' {
-            cmake @options -B $build "-DCMAKE_PROJECT_iron_man_2_INCLUDE=$hook"
+        # A generated guest already defines the host object; a second definition would redefine the fingerprint.
+        $guest = @()
+        if ($hasGuest) {
+            $stamp = [IO.File]::ReadAllText((Join-Path $Sdk 'rexruntime-patch.txt'))
+            $fingerprint = [regex]::Match($stamp, '(?m)^inputs_sha256=([0-9a-f]+)').Groups[1].Value
+            if (-not $fingerprint) { throw 'The SDK stamp has no runtime fingerprint.' }
+        } else {
+            $fingerprint = 'a' * 64
+            $hook = Join-Path $scratch 'host-syntax.cmake'
+            [IO.File]::WriteAllText($hook, "cmake_language(DEFER CALL im2_configure_guest_host iron_man_2_host_source $fingerprint)`n")
+            $guest = @("-DCMAKE_PROJECT_iron_man_2_INCLUDE=$hook")
         }
+        $build = Join-Path $scratch 'host'
+        Invoke-Native 'Configure host syntax check' { cmake @options -B $build @guest }
         Invoke-Native 'Compile guest-enabled host object' {
             cmake --build $build --target iron_man_2_host_source --parallel 2
         }
@@ -86,7 +95,7 @@ function Test-GuestHost([string]$Sdk, [string]$Trg) {
             cmake --build $build --target CMakeFiles/iron_man_2_launcher.dir/src/launcher.cpp.obj
         }
         $ninja = [IO.File]::ReadAllText((Join-Path $build 'build.ninja'))
-        if ($ninja -notmatch 'IM2_HAS_GUEST=1' -or $ninja -notmatch "IM2_RUNTIME_FINGERPRINT=.*$('a' * 64)") {
+        if ($ninja -notmatch 'IM2_HAS_GUEST=1' -or $ninja -notmatch "IM2_RUNTIME_FINGERPRINT=.*$fingerprint") {
             throw 'The isolated host object was compiled without the guest definitions.'
         }
         if (-not (Select-String -LiteralPath (Join-Path $build 'CMakeFiles/VerifyGlobs.cmake') -SimpleMatch 'generated/codegen-inputs.stamp' -Quiet)) {
@@ -295,7 +304,7 @@ function Test-LauncherSeries([string]$Trg) {
     if (-not $Trg) { throw 'Pass -TrgDir to the Launcher group.' }
     $Trg = (Resolve-Path -LiteralPath $Trg).ProviderPath
     $patches = @(Get-ChildItem -LiteralPath (Join-Path $Root 'patches/trg-launcher') -Filter '*.patch' | Sort-Object Name)
-    if ($patches.Count -lt 15) { throw "Expected the sidebar scroll, sponsor footer and render scale patches. Found $($patches.Count)." }
+    if ($patches.Count -lt 18) { throw "Expected the sidebar, footer, render scale, backdrop, open handler and navigation patches. Found $($patches.Count)." }
     for ($i = 0; $i -lt $patches.Count; ++$i) {
         if ($patches[$i].Name -notmatch ('^{0:D4}-' -f ($i + 1))) { throw "Patch numbering has a gap at $($patches[$i].Name)" }
     }
@@ -312,8 +321,14 @@ function Test-LauncherSeries([string]$Trg) {
             }
         } finally { Remove-Item Env:GIT_CEILING_DIRECTORIES }
         $header = [IO.File]::ReadAllText((Join-Path $scratch 'include/trg/launcher.h'))
-        foreach ($needed in 'SetRenderScale', 'sidebar_scroll_') {
+        foreach ($needed in 'SetRenderScale', 'sidebar_scroll_', 'backdrop') {
             if ($header -notmatch $needed) { throw "Patched launcher.h lacks $needed." }
+        }
+        $platform = [IO.File]::ReadAllText((Join-Path $scratch 'include/trg/platform.h'))
+        if ($platform -notmatch 'SetOpenHandler') { throw 'Patched platform.h lacks SetOpenHandler.' }
+        $source = [IO.File]::ReadAllText((Join-Path $scratch 'src/launcher.cpp'))
+        foreach ($needed in 'CancelPressed', 'ImGuiChildFlags_NavFlattened') {
+            if ($source -notmatch $needed) { throw "Patched launcher.cpp lacks $needed." }
         }
     } finally { Remove-BuildScratch $scratch }
 }
