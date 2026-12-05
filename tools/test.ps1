@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -38,6 +38,7 @@ $CompiledGroups = @(
     @{ Groups = @('CpuRuntime'); Check = 'CPU runtime, synchronization and PowerPC instruction tests'; Target = 'iron_man_2_cpu_runtime_group'; Label = '^cpu-runtime$'; Runtime = $true }
     @{ Groups = @('GpuPerformance'); Check = 'GPU performance, register, EDRAM and submission tests'; Target = 'iron_man_2_gpu_performance_group'; Label = '^gpu-performance$'; Runtime = $true }
     @{ Groups = @('DisplayTiming'); Check = 'Frame pacing, presentation and display settings tests'; Target = 'iron_man_2_display_timing_group'; Label = '^display-timing$'; Runtime = $true }
+    @{ Groups = @('InputController'); Check = 'Controls, keyboard remapping, controller database and cursor tests'; Target = 'iron_man_2_input_controller_group'; Label = '^input-controller$'; Runtime = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
 $ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
@@ -73,7 +74,7 @@ if ($ReadMedia) {
     }
 }
 
-if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming') {
+if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline

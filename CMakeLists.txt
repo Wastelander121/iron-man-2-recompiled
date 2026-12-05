@@ -208,6 +208,45 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_cpu_runtime_tests COMMAND iron_man_2_cpu_runtime_tests)
     set_tests_properties(iron_man_2_cpu_runtime_tests PROPERTIES LABELS "cpu-runtime" TIMEOUT 180)
 
+    # keybinds.h needs the TRG settings interface only, found where tools/build.ps1 looks for the launcher.
+    set(_trg_test_candidates)
+    if(IM2_TRG_LAUNCHER_DIR)
+        list(APPEND _trg_test_candidates "${IM2_TRG_LAUNCHER_DIR}/include")
+    endif()
+    find_path(IM2_TRG_TEST_INCLUDE trg/settings.h NO_DEFAULT_PATH PATHS ${_trg_test_candidates}
+        "${PROJECT_SOURCE_DIR}/third_party/trg-launcher/include"
+        "${PROJECT_SOURCE_DIR}/../tmnt-turtles-in-time-reshelled-recompiled/third_party/trg-launcher/include")
+    if(IM2_TRG_TEST_INCLUDE)
+        add_executable(iron_man_2_input_controller_tests tests/input_controller_tests.cpp src/controller_db.cpp
+            src/imgui_gamepad.cpp src/runtime_sdl.cpp src/sdl_pads.cpp)
+        target_include_directories(iron_man_2_input_controller_tests PRIVATE src tests
+            "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include" "${IM2_SDK_DIR}/include" "${IM2_TRG_TEST_INCLUDE}")
+        target_compile_definitions(iron_man_2_input_controller_tests PRIVATE
+            "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+            "IM2_PATCH_DIR=\"${PROJECT_SOURCE_DIR}/patches/rexglue-sdk\""
+            "IM2_SDK_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src\""
+            "IM2_RUNTIME_FILE=\"$<TARGET_FILE_NAME:rex::runtime>\"")
+        target_link_libraries(iron_man_2_input_controller_tests PRIVATE rex::runtime Threads::Threads)
+        add_test(NAME iron_man_2_input_controller_tests COMMAND iron_man_2_input_controller_tests)
+        set_tests_properties(iron_man_2_input_controller_tests PROPERTIES LABELS "input-controller" TIMEOUT 120)
+    else()
+        message(WARNING "TRG Launcher headers not found: the InputController tests are not built")
+        add_custom_target(iron_man_2_input_controller_tests
+            COMMAND "${CMAKE_COMMAND}" -E echo "TRG Launcher headers not found; set IM2_TRG_LAUNCHER_DIR"
+            COMMAND "${CMAKE_COMMAND}" -E false)
+    endif()
+
+    # Real SDL virtual controllers. Linux only: SDL's Windows joystick driver always opens a device window.
+    set(_input_sdl_device_tests)
+    if(NOT WIN32)
+        add_executable(iron_man_2_input_sdl_device_tests tests/input_sdl_device_tests.cpp src/controller_db.cpp
+            src/imgui_gamepad.cpp src/runtime_sdl.cpp src/sdl_pads.cpp)
+        target_include_directories(iron_man_2_input_sdl_device_tests PRIVATE src tests "${IM2_SDK_DIR}/include")
+        target_link_libraries(iron_man_2_input_sdl_device_tests PRIVATE rex::runtime Threads::Threads)
+        add_test(NAME iron_man_2_input_sdl_device_tests COMMAND iron_man_2_input_sdl_device_tests)
+        set_tests_properties(iron_man_2_input_sdl_device_tests PROPERTIES LABELS "input-controller" TIMEOUT 120)
+        set(_input_sdl_device_tests iron_man_2_input_sdl_device_tests)
+    endif()
     include(cmake/PpcInstructionTests.cmake)
 
     # Every crash-diagnostics test runs headless and writes only inside its own temporary directory.
@@ -242,7 +281,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -265,4 +304,5 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests)
     im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
         iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
+    im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests ${_input_sdl_device_tests})
 endif()

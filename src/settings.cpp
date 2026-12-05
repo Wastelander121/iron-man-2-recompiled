@@ -19,6 +19,7 @@
 #include "trg/settings.h"
 
 #include "aspect_ratio.h"
+#include "controller_glyphs.h"
 #include "crash_report.h"
 #include "diagnostics.h"
 #include "frame_rate.h"
@@ -60,6 +61,8 @@ REXCVAR_DEFINE_INT32(iron_man_2_launcher_height, 0, "Iron Man 2",
 REXCVAR_DEFINE_BOOL(iron_man_2_launcher_maximized, false, "Iron Man 2", "Launcher window was maximized when closed");
 REXCVAR_DEFINE_BOOL(iron_man_2_launcher_fullscreen, false, "Iron Man 2",
                     "Launcher was left in its own F11 fullscreen, written by the launcher");
+REXCVAR_DEFINE_STRING(iron_man_2_button_prompts, "auto", "Iron Man 2",
+                      "Controller button names in the launcher and overlays: auto, xbox or playstation");
 
 namespace iron_man_2 {
 namespace {
@@ -88,6 +91,7 @@ std::vector<std::string> GameSettingKeys() {
       "iron_man_2_show_frame_counter",
       "detailed_logging",
       "mnk_mode",
+      std::string(kButtonPromptsSetting),
   };
   for (std::string_view key : kVsyncOffSettings.subspan(1)) {
     keys.emplace_back(key);
@@ -240,6 +244,11 @@ void LoadPlayerSettings(const std::filesystem::path& path) {
           rex::cvar::SetFlagByName(key, value);
         }
       });
+  ApplyButtonPrompts();
+}
+
+void ApplyButtonPrompts() {
+  SetButtonPromptPreference(ParseButtonPromptPreference(REXCVAR_GET(iron_man_2_button_prompts)));
 }
 
 WindowPlacement SavedLauncherPlacement() {
@@ -360,6 +369,7 @@ void GameSettings::Apply() const {
   }
   ApplyInternalRenderPath();
   ApplyLanguage();
+  ApplyButtonPrompts();
 }
 
 void ApplyLanguage() {

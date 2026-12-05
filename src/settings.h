@@ -26,6 +26,7 @@ REXCVAR_DECLARE(int32_t, iron_man_2_launcher_width);
 REXCVAR_DECLARE(int32_t, iron_man_2_launcher_height);
 REXCVAR_DECLARE(bool, iron_man_2_launcher_maximized);
 REXCVAR_DECLARE(bool, iron_man_2_launcher_fullscreen);
+REXCVAR_DECLARE(std::string, iron_man_2_button_prompts);
 
 namespace iron_man_2 {
 
@@ -48,6 +49,8 @@ void LoadPlayerSettings(const std::filesystem::path& path);
 
 // Sets the game's system language and the launcher's display language.
 void ApplyLanguage();
+
+void ApplyButtonPrompts();
 
 // Sets d3d12_adapter (Windows) or vulkan_device (Linux) from the launcher's Graphics card choice. Call once the player settings are loaded and
 // before the graphics device is created; Automatic leaves the SDK's own preference alone.

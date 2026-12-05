@@ -11,18 +11,47 @@ namespace iron_man_2 {
 enum class CursorInputDevice { kMouse, kKeyboard, kController };
 
 // The last meaningful gameplay input device decides the cursor. Overlays and a
-// lost focus force it visible until they go away.
+// lost focus force it visible; nested overlays are refcounted and closing the
+// last one restores the device that was active before the first opened.
 class CursorHider {
  public:
   bool visible() const { return visible_; }
-  bool overlay_open() const { return overlay_open_; }
+  bool overlay_open() const { return overlay_count_ > 0; }
+  int overlay_depth() const { return overlay_count_; }
+  CursorInputDevice last_device() const { return last_device_; }
 
   std::optional<bool> MouseActivity() { return Note(CursorInputDevice::kMouse); }
   std::optional<bool> KeyboardActivity() { return Note(CursorInputDevice::kKeyboard); }
   std::optional<bool> ControllerActivity() { return Note(CursorInputDevice::kController); }
 
+  std::optional<bool> PushOverlay() {
+    if (overlay_count_ == 0) {
+      device_before_overlay_ = last_device_;
+    }
+    ++overlay_count_;
+    return Recalculate();
+  }
+
+  std::optional<bool> PopOverlay() {
+    if (overlay_count_ == 0) {
+      return std::nullopt;
+    }
+    if (--overlay_count_ == 0) {
+      last_device_ = device_before_overlay_;
+    }
+    return Recalculate();
+  }
+
   std::optional<bool> SetOverlayOpen(bool open) {
-    overlay_open_ = open;
+    if (open) {
+      if (overlay_count_ == 0) {
+        device_before_overlay_ = last_device_;
+        overlay_count_ = 1;
+      }
+    } else if (overlay_count_ > 0) {
+      overlay_count_ = 0;
+      last_device_ = device_before_overlay_;
+    }
     return Recalculate();
   }
 
@@ -33,12 +62,14 @@ class CursorHider {
 
  private:
   std::optional<bool> Note(CursorInputDevice device) {
-    last_device_ = device;
+    if (focused_) {
+      last_device_ = device;
+    }
     return Recalculate();
   }
 
   std::optional<bool> Recalculate() {
-    const bool visible = overlay_open_ || !focused_ || last_device_ == CursorInputDevice::kMouse;
+    const bool visible = overlay_count_ > 0 || !focused_ || last_device_ == CursorInputDevice::kMouse;
     if (visible == visible_) {
       return std::nullopt;
     }
@@ -47,10 +78,18 @@ class CursorHider {
   }
 
   CursorInputDevice last_device_ = CursorInputDevice::kMouse;
-  bool overlay_open_ = false;
+  CursorInputDevice device_before_overlay_ = CursorInputDevice::kMouse;
+  int overlay_count_ = 0;
   bool focused_ = true;
   bool visible_ = true;
 };
+
+inline bool MouseMotionIsActivity(float dx, float dy) { return dx != 0.0f || dy != 0.0f; }
+
+// Release thresholds below the press thresholds, so drift hovering at the
+// deadzone edge cannot keep re-reporting controller activity.
+inline constexpr int32_t kThumbReleaseDeadzone = rex::input::kThumbDeadzone - 1024;
+inline constexpr uint8_t kTriggerReleaseThreshold = rex::input::kTriggerThreshold - 10;
 
 // Reports only the start of meaningful controller input, not a held button,
 // stick, or trigger, so mouse movement is not overridden by input already down.
@@ -74,12 +113,15 @@ inline bool ControllerActivityFilter::Update(const rex::input::X_INPUT_GAMEPAD& 
   buttons_ = buttons;
 
   const auto trigger_started = [&started](uint8_t value, bool& was_active) {
-    const bool active = value >= rex::input::kTriggerThreshold;
+    const bool active =
+        was_active ? value >= kTriggerReleaseThreshold : value >= rex::input::kTriggerThreshold;
     started = started || (active && !was_active);
     was_active = active;
   };
   const auto thumb_started = [&started](rex::be<int16_t> value, bool& was_active) {
-    const bool active = std::abs(static_cast<int>(value.get())) >= rex::input::kThumbDeadzone;
+    const int magnitude = std::abs(static_cast<int>(value.get()));
+    const bool active =
+        was_active ? magnitude >= kThumbReleaseDeadzone : magnitude >= rex::input::kThumbDeadzone;
     started = started || (active && !was_active);
     was_active = active;
   };

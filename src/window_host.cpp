@@ -36,6 +36,7 @@
 #include "frame_rate.h"
 #include "hang_watchdog.h"
 #include "input_activity.h"
+#include "input_focus.h"
 #include "settings.h"
 #include "window_title.h"
 
@@ -60,6 +61,7 @@ std::atomic<bool> g_active{false};
 rex::ui::Window* g_window = nullptr;
 rex::ui::WindowedAppContext* g_app_context = nullptr;
 std::function<bool()> g_ui_wants_mouse;
+iron_man_2::InputFocus g_input_focus;
 // UI thread only.
 iron_man_2::CursorHider g_cursor;
 // Guarded by the input system's callback lock.
@@ -149,7 +151,7 @@ void RestoreCursor() {
 
 void OnControllerActivity(rex::input::DeviceId device,
                           const rex::input::X_INPUT_GAMEPAD& gamepad) {
-  if (!g_active.load(std::memory_order_relaxed)) {
+  if (!g_active.load(std::memory_order_relaxed) || !g_input_focus.accepted()) {
     return;
   }
   const uint64_t id = static_cast<uint64_t>(device);
@@ -176,16 +178,23 @@ class WindowHost final : public rex::ui::WindowListener, public rex::ui::WindowI
   }
 
   void OnGotFocus(rex::ui::UISetupEvent&) override {
+    g_input_focus.Update(true);
     g_cursor.SetFocused(true);
     UpdateCursor();
   }
 
   void OnLostFocus(rex::ui::UISetupEvent&) override {
+    g_input_focus.Update(false);
     g_cursor.SetFocused(false);
     UpdateCursor();
   }
 
-  void OnMouseMove(rex::ui::MouseEvent& e) override { NoteMouse(e); }
+  // A zero-delta move is the cursor being re-shown or a window change, not the player.
+  void OnMouseMove(rex::ui::MouseEvent& e) override {
+    if (iron_man_2::MouseMotionIsActivity(e.dx(), e.dy())) {
+      NoteMouse(e);
+    }
+  }
   void OnMouseDown(rex::ui::MouseEvent& e) override { NoteMouse(e); }
   void OnMouseWheel(rex::ui::MouseEvent& e) override { NoteMouse(e); }
 
@@ -246,6 +255,7 @@ void AttachWindowHost(rex::ui::Window* window, rex::ui::WindowedAppContext& app_
   g_app_context = &app_context;
   g_ui_wants_mouse = std::move(ui_wants_mouse);
   g_cursor = iron_man_2::CursorHider{};
+  g_input_focus.Update(window->HasFocus());
   g_cursor.SetFocused(window->HasFocus());
   g_controller_filters.clear();
   RefreshTitle();
@@ -256,13 +266,21 @@ void AttachWindowHost(rex::ui::Window* window, rex::ui::WindowedAppContext& app_
   UpdateCursor();
 }
 
-void SetCursorOverlayOpen(bool open) {
-  if (!g_active.load(std::memory_order_relaxed)) {
-    return;
+void PushCursorOverlay() {
+  if (g_active.load(std::memory_order_relaxed)) {
+    g_cursor.PushOverlay();
+    UpdateCursor();
   }
-  g_cursor.SetOverlayOpen(open);
-  UpdateCursor();
 }
+
+void PopCursorOverlay() {
+  if (g_active.load(std::memory_order_relaxed)) {
+    g_cursor.PopOverlay();
+    UpdateCursor();
+  }
+}
+
+bool LocalInputAccepted() { return g_input_focus.accepted(); }
 
 iron_man_2::WindowSize CurrentDrawableSize(rex::ui::Window* window) {
   if (window == nullptr) {

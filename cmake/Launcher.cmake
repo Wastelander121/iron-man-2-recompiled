@@ -87,6 +87,7 @@ add_custom_command(OUTPUT "${_icon_code}"
 add_library(iron_man_2_launcher STATIC
     src/achievement_toast.cpp
     src/achievements_overlay.cpp
+    src/controller_db.cpp
     src/frame_counter.cpp
     src/graphics_adapters.cpp
     src/guest_functions.cpp
@@ -108,6 +109,8 @@ add_library(iron_man_2_launcher STATIC
     src/platform.cpp
     src/port_version.cpp
     src/profile_fix.cpp
+    src/runtime_sdl.cpp
+    src/sdl_pads.cpp
     src/xmsg_diagnostics.cpp
     src/settings.cpp
     src/update_config.cpp
@@ -135,7 +138,8 @@ target_compile_definitions(iron_man_2_launcher PRIVATE
     "IM2_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
     "IM2_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
     "IM2_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
-    "IM2_TRG_VERSION=\"${_trg_version}\"")
+    "IM2_TRG_VERSION=\"${_trg_version}\""
+    "IM2_RUNTIME_FILE=\"$<TARGET_FILE_NAME:rex::runtime>\"")
 
 if(IM2_BUG_REPORT_URL)
     string(TOLOWER "${IM2_BUG_REPORT_URL}" _incident_url)

@@ -19,6 +19,8 @@
 #include <rex/version.h>
 
 #if IM2_HAS_GUEST
+#include <rex/input/device_assignment.h>
+#include <rex/input/input_system.h>
 #include <rex/ppc/func.h>
 #include <rex/runtime.h>
 #include <rex/system/interfaces/input.h>
@@ -29,15 +31,18 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #endif
 
 #include "active_log.h"
+#include "controller_db.h"
 #include "diagnostics.h"
 #include "game_files.h"
 #include "game_manifest.h"
 #include "hang_watchdog.h"
+#include "input_focus.h"
 #include "input_summary.h"
 #include "internal_render_scale.h"
 #include "launcher.h"
 #include "log_filter.h"
 #include "log_path.h"
+#include "modal_dialog.h"
 #include "platform.h"
 #include "port_version.h"
 #include "profile_fix.h"
@@ -138,6 +143,7 @@ class LauncherHost final : public rex::ReXApp {
     BeginSession();
     EnterStartupPhase(StartupPhase::kSettingsLoad);
     LoadPlayerSettings(PlayerSettingsPath(user_data_root()));
+    ConfigureHidMappingsFile(user_data_root(), PortFolder());
     ApplyLanguage();
     ApplyDetailedLogging();
     const auto message = DescribeUserData(user_data_);
@@ -287,8 +293,25 @@ class LauncherHost final : public rex::ReXApp {
       ReportStartupFailure(StartupPhase::kRuntimeSetup, "Runtime setup failed");
       return false;
     }
+#if IM2_HAS_GUEST
+    ConfigureGameInput();
+#endif
     return true;
   }
+
+#if IM2_HAS_GUEST
+  // The game plays as user 0 only, so every pad and the keyboard feed it. Input is read only while this window
+  // has focus and no overlay is open, so a second instance in the background stays idle.
+  void ConfigureGameInput() {
+    auto* input = static_cast<rex::input::InputSystem*>(runtime()->input_system());
+    if (!input) {
+      return;
+    }
+    input->SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
+    input->SetActiveCallback([] { return GameReadsInput(LocalInputAccepted(), ModalDialog::AnyOpen()); });
+    REXLOG_INFO("Input: all controllers and the keyboard feed player 1; input follows window focus");
+  }
+#endif
 
   void OnPreLaunchModule() override {
     REXLOG_INFO("{}", DescribeInternalRenderResolution(

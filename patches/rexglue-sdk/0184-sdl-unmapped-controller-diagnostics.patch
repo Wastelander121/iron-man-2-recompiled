@@ -1,0 +1,133 @@
+A joystick SDL has no gamepad mapping for is never opened, so it did nothing and left no trace. Its
+first connection now logs its name, GUID, VID:PID when SDL knows them, the backend and the reason,
+once per GUID, so a player can add the missing gamecontrollerdb.txt line. The hid_mappings_file
+setting is read as UTF-8, a missing or unreadable file no longer throws or logs the user's folder,
+and SDL's built-in mappings keep working in every case.
+
+diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
+index b047264..4e054c8 100644
+--- a/include/rex/input/sdl/sdl_input_driver.h
++++ b/include/rex/input/sdl/sdl_input_driver.h
+@@ -14,6 +14,7 @@
+ #include <atomic>
+ #include <mutex>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include <rex/input/input_driver.h>
+@@ -80,6 +81,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+   void HandleEvent(const SDL_Event& event);
+   std::unique_lock<std::mutex> DrainAndLock();
+   void ProcessEventLocked(const SDL_Event& event);
++  void OnJoystickDeviceAddedLocked(const SDL_Event& event);
+   void OnControllerDeviceAddedLocked(const SDL_Event& event);
+   void OnControllerDeviceRemovedLocked(const SDL_Event& event);
+   void OnControllerDeviceAxisMotionLocked(const SDL_Event& event);
+@@ -107,6 +109,7 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+   std::vector<SDL_Event> pending_events_;
+   // Never rewound, so a handle held past a disconnect resolves to nothing.
+   uint64_t next_device_id_ = 1;
++  std::vector<std::string> unmapped_guids_;
+ };
+ 
+ }  // namespace rex::input::sdl
+diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
+index f17d53a..800f3fb 100644
+--- a/src/input/sdl/sdl_input_driver.cpp
++++ b/src/input/sdl/sdl_input_driver.cpp
+@@ -9,12 +9,16 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
+ #include <array>
+ #include <filesystem>
++#include <string>
++#include <system_error>
+ 
+ #include <rex/assert.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/cvar.h>
++#include <rex/filesystem.h>
+ #include <rex/input/flags.h>
+ #include <rex/input/sdl/sdl_input_driver.h>
+ #include <rex/logging.h>
+@@ -29,6 +33,7 @@ namespace {
+ 
+ // SDL clamps to SDL_MAX_RUMBLE_DURATION_MS, which is not a public constant.
+ constexpr uint32_t kRumbleDurationMs = 0xFFFF;
++constexpr size_t kMaxUnmappedGuids = 32;
+ 
+ }  // namespace
+ 
+@@ -96,17 +101,21 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+       SDL_Gamepad_initialized_ = true;
+ 
+       // Load custom controller mappings if available
++      // The setting is UTF-8, and a missing or unreadable file only costs its extra mappings. The
++      // folder is left out of the log, as it can hold the user's name.
+       if (!REXCVAR_GET(hid_mappings_file).empty()) {
+-        std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
+-        if (!std::filesystem::exists(mappings_path)) {
+-          REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist.",
+-                      REXCVAR_GET(hid_mappings_file));
++        const std::filesystem::path mappings_path = rex::to_path(REXCVAR_GET(hid_mappings_file));
++        const std::string mappings_name = rex::path_to_utf8(mappings_path.filename());
++        std::error_code ec;
++        if (!std::filesystem::is_regular_file(mappings_path, ec)) {
++          REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist; built-in mappings only.",
++                      mappings_name);
+         } else {
+           auto mappings_result =
+               SDL_AddGamepadMappingsFromFile(REXCVAR_GET(hid_mappings_file).c_str());
+           if (mappings_result < 0) {
+-            REXLOG_ERROR("SDL GameControllerDB: error loading file '{}': {}.",
+-                         REXCVAR_GET(hid_mappings_file), mappings_result);
++            REXLOG_WARN("SDL GameControllerDB: could not load '{}': {}; built-in mappings only.",
++                        mappings_name, SDL_GetError());
+           } else {
+             REXLOG_INFO("SDL GameControllerDB: loaded {} mappings.", mappings_result);
+           }
+@@ -459,6 +468,9 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
+     case SDL_EVENT_GAMEPAD_ADDED:
+       OnControllerDeviceAddedLocked(event);
+       break;
++    case SDL_EVENT_JOYSTICK_ADDED:
++      OnJoystickDeviceAddedLocked(event);
++      break;
+     case SDL_EVENT_GAMEPAD_REMOVED:
+       OnControllerDeviceRemovedLocked(event);
+       break;
+@@ -474,6 +486,31 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
+   }
+ }
+ 
++// A joystick without a gamepad mapping is never opened, so without this line nothing shows why it
++// does nothing. Logged once per GUID: reconnecting the same model stays quiet.
++void SDLInputDriver::OnJoystickDeviceAddedLocked(const SDL_Event& event) {
++  const SDL_JoystickID id = event.jdevice.which;
++  if (SDL_IsGamepad(id)) {
++    return;
++  }
++  char guid[33] = {};
++  SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, static_cast<int>(sizeof(guid)));
++  if (unmapped_guids_.size() >= kMaxUnmappedGuids ||
++      std::find(unmapped_guids_.begin(), unmapped_guids_.end(), guid) != unmapped_guids_.end()) {
++    return;
++  }
++  unmapped_guids_.emplace_back(guid);
++  const char* name = SDL_GetJoystickNameForID(id);
++  const uint16_t vendor = SDL_GetJoystickVendorForID(id);
++  const uint16_t product = SDL_GetJoystickProductForID(id);
++  const std::string ids =
++      vendor || product ? fmt::format(", vid:pid {:04x}:{:04x}", vendor, product) : std::string();
++  REXLOG_INFO(
++      "SDL: unrecognised controller \"{}\" (guid {}{}, backend sdl3, reason: no gamepad mapping); add "
++      "its mapping to gamecontrollerdb.txt in the user data folder and restart",
++      name ? name : "", guid, ids);
++}
++
+ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
+   if (GetControllerIndexFromInstanceID(event.gdevice.which)) {
+     return;

@@ -65,13 +65,13 @@ void ModalDialog::DetachEscapeKey() {
 
 ModalDialog::ModalDialog(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {
   g_open.store(this, std::memory_order_release);
-  ::SetCursorOverlayOpen(true);
+  ::PushCursorOverlay();
 }
 
 ModalDialog::~ModalDialog() {
   ModalDialog* self = this;
   g_open.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
-  ::SetCursorOverlayOpen(false);
+  ::PopCursorOverlay();
 }
 
 void ModalDialog::OnDraw(ImGuiIO& io) {
@@ -81,7 +81,7 @@ void ModalDialog::OnDraw(ImGuiIO& io) {
     saved_has_gamepad_ = io.BackendFlags & ImGuiBackendFlags_HasGamepad;
     io.ConfigFlags |= kNavFlags;
   }
-  gamepad_.Update(io);
+  gamepad_.Update(io, LocalInputAccepted());
   TrackPressedKeys();
   if (gamepad_close_ && !close_.requested() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
     close_.Request();

@@ -136,3 +136,6 @@
 0181-render-target-diagnostics.patch                   windows,linux  rexgpu-xenos             iron-man-2 pair:0182,0183
 0182-d3d12-render-target-diagnostics.windows.patch     windows        rexgpu-xenos             iron-man-2 pair:0181
 0183-vulkan-render-target-diagnostics.linux.patch      linux          rexgpu-xenos             iron-man-2 pair:0181
+0184-sdl-unmapped-controller-diagnostics.patch         windows,linux  rexruntime               iron-man-2 shared
+0185-input-rumble-follows-active-pad.patch         windows,linux  rexruntime               iron-man-2 shared
+0186-rexruntime-export-sdl-gamepad-api.windows.patch  windows        rexruntime               iron-man-2 host-sdl

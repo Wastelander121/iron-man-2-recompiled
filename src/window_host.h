@@ -32,8 +32,13 @@ void DetachWindowHost();
 // last size event cached by the window.
 iron_man_2::WindowSize CurrentDrawableSize(rex::ui::Window* window);
 
-// Called by ModalDialog while an in-game overlay is open.
-void SetCursorOverlayOpen(bool open);
+// Called by ModalDialog while an in-game overlay is open. Refcounted, so closing
+// one of two overlays keeps the cursor shown; the last close restores the device in use before.
+void PushCursorOverlay();
+void PopCursorOverlay();
+
+// Whether this window has keyboard focus, so a background instance never reads local input.
+bool LocalInputAccepted();
 
 // Keeps the cursor in step with ImGui overlays that do not use ModalDialog.
 void CreateCursorSync(rex::ui::ImGuiDrawer* drawer);

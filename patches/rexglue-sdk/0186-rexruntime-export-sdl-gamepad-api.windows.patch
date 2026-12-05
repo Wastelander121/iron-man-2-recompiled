@@ -1,0 +1,28 @@
+rexruntime.dll links SDL statically and so does the host, so a host calling SDL directly runs a second, separate
+SDL instance with its own controller handles, joystick threads and device windows. The DLL now exports the gamepad
+and joystick functions a host needs,
+kept out of the import library so they do not clash with the host's static SDL, so a launcher can read
+controllers through the runtime's own SDL instance.
+
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index fc46d86..eed0398 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -55,6 +55,17 @@ add_library(rex::kernel ALIAS rexruntime)
+ 
+ set_target_properties(rexruntime PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
+ 
++# SDL is linked statically here and into the host, which would otherwise run a second SDL instance
++# with its own controllers; the host takes these from this DLL so both share one. PRIVATE keeps them out of
++# the import library, where they would clash with the host's own static SDL.
++foreach(_sdl_export IN ITEMS
++        InitSubSystem QuitSubSystem GetError free UpdateGamepads PeepEvents GetGamepads OpenGamepad
++        CloseGamepad GetGamepadID GetGamepadButton GetGamepadAxis GetGamepadName GetGamepadType
++        AddGamepadMappingsFromFile GetJoysticks IsGamepad GetJoystickGUIDForID GUIDToString
++        GetJoystickNameForID GetJoystickVendorForID GetJoystickProductForID)
++    target_link_options(rexruntime PRIVATE "LINKER:SHELL:/EXPORT:SDL_${_sdl_export},PRIVATE")
++endforeach()
++
+ rex_target_pch(rexruntime
+     <mutex>
+     <unordered_map>

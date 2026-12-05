@@ -8,9 +8,11 @@
 #include <array>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <imgui.h>
 
+#include "controller_glyphs.h"
 #include "trg/settings.h"
 
 namespace iron_man_2 {
@@ -316,6 +318,112 @@ inline std::string KeyboardBindingSlashLabel(std::string_view binding) {
     label.replace(at, 4, " / ");
   }
   return label;
+}
+
+namespace keybind_detail {
+
+// Modifier order and the "Control" alias do not change which key a part names.
+struct CanonicalPart {
+  bool shift = false;
+  bool ctrl = false;
+  bool alt = false;
+  std::string_view name;
+
+  bool operator==(const CanonicalPart&) const = default;
+};
+
+inline CanonicalPart Canonical(std::string_view part) {
+  CanonicalPart out;
+  for (;;) {
+    const std::size_t plus = part.find('+');
+    if (plus == std::string_view::npos || plus == 0) {
+      break;
+    }
+    const std::string_view head = part.substr(0, plus);
+    if (head == "Shift") {
+      out.shift = true;
+    } else if (head == "Ctrl" || head == "Control") {
+      out.ctrl = true;
+    } else if (head == "Alt") {
+      out.alt = true;
+    } else {
+      break;
+    }
+    part.remove_prefix(plus + 1);
+  }
+  out.name = part;
+  return out;
+}
+
+template <typename Visit>
+inline void ForEachPart(std::string_view binding, Visit visit) {
+  while (!binding.empty()) {
+    const std::size_t comma = binding.find(',');
+    const std::string_view part = Trim(binding.substr(0, comma));
+    if (!part.empty() && visit(part)) {
+      return;
+    }
+    if (comma == std::string_view::npos) {
+      return;
+    }
+    binding.remove_prefix(comma + 1);
+  }
+}
+
+}  // namespace keybind_detail
+
+// Another action whose binding already uses a key of `candidate`, or nullptr. A shared key presses
+// both controls at once, so the launcher warns instead of silently allowing it.
+inline const KeyboardAction* FindConflictingKeyboardAction(const trg::SettingsStore& settings, std::string_view target_key,
+                                                 std::string_view candidate) {
+  const KeyboardAction* conflict = nullptr;
+  keybind_detail::ForEachPart(candidate, [&](std::string_view wanted) {
+    const keybind_detail::CanonicalPart want = keybind_detail::Canonical(wanted);
+    for (const KeyboardAction& other : kKeyboardActions) {
+      if (target_key == other.key) {
+        continue;
+      }
+      const std::string saved = SavedKeyboardBinding(settings, other);
+      keybind_detail::ForEachPart(saved, [&](std::string_view used) {
+        if (keybind_detail::Canonical(used) == want) {
+          conflict = &other;
+        }
+        return conflict != nullptr;
+      });
+      if (conflict) {
+        return true;
+      }
+    }
+    return false;
+  });
+  return conflict;
+}
+
+// The Controls page names pad buttons the way the chosen prompt style prints them.
+inline const char* KeyboardActionLabel(const KeyboardAction& action, ButtonPromptStyle style) {
+  if (style != ButtonPromptStyle::kPlayStation) {
+    return action.label;
+  }
+  static constexpr std::array<std::pair<std::string_view, PromptButton>, 12> kPadButtons = {{
+      {"keybind_a", PromptButton::kA},
+      {"keybind_b", PromptButton::kB},
+      {"keybind_x", PromptButton::kX},
+      {"keybind_y", PromptButton::kY},
+      {"keybind_left_shoulder", PromptButton::kLB},
+      {"keybind_right_shoulder", PromptButton::kRB},
+      {"keybind_left_trigger", PromptButton::kLT},
+      {"keybind_right_trigger", PromptButton::kRT},
+      {"keybind_lstick_press", PromptButton::kLStick},
+      {"keybind_rstick_press", PromptButton::kRStick},
+      {"keybind_back", PromptButton::kBack},
+      {"keybind_start", PromptButton::kStart},
+  }};
+  for (const auto& [key, button] : kPadButtons) {
+    if (key == action.key) {
+      return PromptButtonLabel(button, style);
+    }
+  }
+  return action.label;
 }
 
 // Puts every keyboard control back to its pinned ReXGlue default, and nothing else.

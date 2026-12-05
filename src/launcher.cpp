@@ -54,6 +54,7 @@
 #include "settings.h"
 #include "update_config.h"
 #include "updater/update_ui.h"
+#include "window_host.h"
 
 namespace iron_man_2 {
 namespace {
@@ -267,7 +268,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       io.ConfigFlags |= kNavFlags;
       nav_taken_ = true;
     }
-    gamepad_.Update(io);
+    gamepad_.Update(io, LocalInputAccepted());
     if (!starting_ && ImGui::IsKeyPressed(ImGuiKey_F11, false) && !fullscreen_gate_.Pending()) {
       ToggleLauncherFullscreen();
     }
@@ -1006,7 +1007,13 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   }
 
   static void PageControls(trg::Ui& ui) {
-    ui.Info("Controller", "Automatic: Xbox controllers work without setup.");
+    ui.Info("Controller",
+            "Automatic: Xbox controllers work without setup. In game, PlayStation and other SDL controllers work too.");
+    if (ui.Choice("Button prompts", "Button names shown on these pages. Auto follows the controller in use.",
+                  kButtonPromptsSetting.data(), "auto",
+                  {{"auto", "Auto"}, {"xbox", "Xbox"}, {"playstation", "PlayStation"}})) {
+      SetButtonPromptPreference(ParseButtonPromptPreference(ui.settings().Get(kButtonPromptsSetting.data())));
+    }
     ui.Toggle("Keyboard", "Use the keyboard for gameplay controls together with the controller.", "mnk_mode", true,
               "Off", "On");
     if (ui.ConfirmRow("Keyboard defaults", "Puts the keyboard controls back to their standard layout.",
@@ -1031,7 +1038,8 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
 
   static void KeyboardRow(trg::Ui& ui, const KeyboardAction& action) {
     const std::string shown = TrMessage(KeyboardBindingLabel(SavedKeyboardBinding(ui.settings(), action)));
-    const std::optional<ImGuiKey> key = ui.KeyBindRow(action.label, nullptr, shown);
+    const char* label = KeyboardActionLabel(action, CurrentButtonPromptStyle());
+    const std::optional<ImGuiKey> key = ui.KeyBindRow(label, nullptr, shown);
     if (!key) {
       return;
     }
@@ -1045,7 +1053,14 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       ui.SetStatus("That key cannot be used.");
       return;
     }
+    const KeyboardAction* conflict = FindConflictingKeyboardAction(ui.settings(), action.key, binding);
     ui.settings().Set(action.key, binding);
+    if (conflict) {
+      ui.SetStatus(std::string(Tr(label)) + ": " + TrMessage(KeyboardBindingLabel(binding)) + ". " +
+                       Tr("That key is also used by") + " " +
+                       Tr(KeyboardActionLabel(*conflict, CurrentButtonPromptStyle())) + ".",
+                   6.0);
+    }
   }
 
   IncidentPage::Places IncidentPlaces() const {

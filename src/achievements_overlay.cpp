@@ -12,6 +12,7 @@
 #include <rex/ui/immediate_drawer.h>
 #include <rex/ui/style.h>
 
+#include "controller_glyphs.h"
 #include "launcher.h"
 #include "localization/ui_text.h"
 #include "overlay_close_button.h"
@@ -155,7 +156,9 @@ void AchievementsOverlay::DrawContent(ImGuiIO& io) {
 
     ImGui::Dummy(ImVec2(0.0f, kHintPadding * 0.5f));
     ImGui::PushFont(nullptr, hint_size);
-    ImGui::TextColored(style.header_text, "%s", Tr("B  Back"));
+    const std::string hint =
+        std::string(Tr(PromptButtonLabel(PromptButton::kB, CurrentButtonPromptStyle()))) + "  " + Tr("Back");
+    ImGui::TextColored(style.header_text, "%s", hint.c_str());
     ImGui::PopFont();
   }
   ImGui::End();

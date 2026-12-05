@@ -724,6 +724,14 @@ Launcher language	Idioma do launcher
 Sets the Xbox 360 system language when the game starts.	Define o idioma do sistema Xbox 360 ao iniciar o jogo.
 Reading game files...	Lendo os arquivos do jogo...
 The bug report service is not configured.	O serviço de relatórios de bugs ainda não foi configurado.
+Button prompts	Nomes dos botões
+Button names shown on these pages. Auto follows the controller in use.	Nomes dos botões mostrados nestas páginas. Automático segue o controle em uso.
+That key is also used by	Essa tecla também é usada por
+Cross	Xis
+Automatic: Xbox controllers work without setup. In game, PlayStation and other SDL controllers work too.	Automático: controles do Xbox funcionam sem configuração. No jogo, controles de PlayStation e outros compatíveis com SDL também funcionam.
+Circle	Círculo
+Square	Quadrado
+Triangle	Triângulo
 )PTBR";
 
 }  // namespace iron_man_2::localization
