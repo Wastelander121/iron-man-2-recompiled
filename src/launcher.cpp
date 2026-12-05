@@ -31,6 +31,8 @@
 
 #include "aspect_ratio.h"
 #include "dpi.h"
+#include "frame_rate.h"
+#include "internal_render_scale.h"
 #include "game_files.h"
 #include "graphics_adapters.h"
 #include "imgui_gamepad.h"
@@ -181,6 +183,14 @@ std::vector<trg::Option> AspectRatioOptions() {
     if (info.supported) {
       options.push_back({info.key, info.label});
     }
+  }
+  return options;
+}
+
+std::vector<trg::Option> FrameRateOptions() {
+  std::vector<trg::Option> options;
+  for (const auto& [value, label] : FrameRateChoices()) {
+    options.push_back({value, label});
   }
   return options;
 }
@@ -770,9 +780,23 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     {
       const bool tearing = settings_.GetBool(kTearingSetting, true);
       if (int i = ui.Segmented("vsync", {"Off", "On"}, tearing ? 0 : 1); i >= 0) {
-        settings_.SetBool(kTearingSetting, i == 0);
+        for (std::string_view key : kVsyncOffSettings) {
+          settings_.SetBool(key, i == 0);
+        }
       }
     }
+    ui.Row("Presentation", "How the picture fits a window or display of another shape. Letterbox keeps the game's "
+                           "proportions with bars; Stretch fills the screen.");
+    {
+      const bool letterbox = settings_.GetBool(kLetterboxSetting, true);
+      if (int i = ui.Segmented("presentation", {"Letterbox", "Stretch"}, LetterboxSegment(letterbox)); i >= 0) {
+        settings_.SetBool(kLetterboxSetting, LetterboxFromSegment(i));
+      }
+    }
+    ui.Combo("Frame rate (experimental)",
+             "30 is the game's own pacing. Higher targets are not yet validated in gameplay: the game scales its "
+             "updates by the measured frame time, but some effects may still run faster or behave differently.",
+             kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str(), FrameRateOptions());
   }
 
   const MonitorInfo* SelectedMonitor() const {
@@ -899,6 +923,11 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
              "Draws the game at a multiple of its own picture, then scales it to the window. Higher is sharper and "
              "costs more GPU time. Window size is separate.",
              "resolution_scale", "1", RenderResolutionOptions());
+    ui.Combo("Internal render resolution",
+             "Renders the game internally at a lower resolution, then scales it to the selected render resolution. "
+             "Lower values improve GPU performance but reduce image sharpness.",
+             kInternalRenderScaleSetting, "100",
+             {{"100", "100% Native"}, {"75", "75% Performance"}, {"50", "50% Low-end"}});
     ui.Choice("Anti-aliasing", "Smooths jagged edges after the frame is drawn. Extreme is softer but cleaner.",
               "swap_post_effect", "none", {{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}});
     if (rex::cvar::GetFlagInfo("native_2x_msaa")) {

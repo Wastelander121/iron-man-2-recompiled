@@ -34,6 +34,7 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "game_manifest.h"
 #include "hang_watchdog.h"
 #include "input_summary.h"
+#include "internal_render_scale.h"
 #include "launcher.h"
 #include "log_filter.h"
 #include "log_path.h"
@@ -46,6 +47,7 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "settings.h"
 #include "sha256.h"
 #include "system_info.h"
+#include "ultrawide_diagnostics.h"
 #include "window_host.h"
 
 namespace iron_man_2 {
@@ -166,6 +168,7 @@ class LauncherHost final : public rex::ReXApp {
     }
 #endif
     ApplyGraphicsAdapter();
+    ApplyInternalRenderPath();
   }
 
   void OnPreSetup(rex::RuntimeConfig&) override {
@@ -287,7 +290,13 @@ class LauncherHost final : public rex::ReXApp {
     return true;
   }
 
-  void OnPreLaunchModule() override { EnterStartupPhase(StartupPhase::kGuestExecution); }
+  void OnPreLaunchModule() override {
+    REXLOG_INFO("{}", DescribeInternalRenderResolution(
+                          std::max(1, std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str())),
+                          std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str())));
+    LogUltrawideDiagnosticsState();
+    EnterStartupPhase(StartupPhase::kGuestExecution);
+  }
 
   void OnPostLaunchModule(rex::system::XThread*) override {
     EnterStartupPhase(StartupPhase::kRunning);

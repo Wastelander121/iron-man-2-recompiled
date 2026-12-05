@@ -10,6 +10,7 @@
 
 #include "trg/settings.h"
 
+#include "presentation_setting.h"
 #include "window_placement.h"
 
 REXCVAR_DECLARE(bool, iron_man_2_launcher);
@@ -37,6 +38,7 @@ inline constexpr char kTearingSetting[] = "d3d12_allow_variable_refresh_rate_and
 #else
 inline constexpr char kTearingSetting[] = "vulkan_allow_present_mode_immediate";
 #endif
+static_assert(kVsyncOffSettings.front() == kTearingSetting);
 
 // The player's settings file, loaded over the shipped iron_man_2.toml.
 inline std::filesystem::path PlayerSettingsPath(const std::filesystem::path& user_data_root) {
@@ -50,6 +52,10 @@ void ApplyLanguage();
 // Sets d3d12_adapter (Windows) or vulkan_device (Linux) from the launcher's Graphics card choice. Call once the player settings are loaded and
 // before the graphics device is created; Automatic leaves the SDK's own preference alone.
 void ApplyGraphicsAdapter();
+
+// Direct3D 12 draws a reduced Internal render resolution only on host render targets; picks them unless the player
+// set a path. Call with the player settings applied, before the graphics device is created.
+void ApplyInternalRenderPath();
 
 struct StartupWindowInfo {
   int selected_width = -1;

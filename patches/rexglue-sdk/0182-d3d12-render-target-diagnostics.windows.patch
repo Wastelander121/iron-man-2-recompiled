@@ -1,0 +1,16 @@
+Direct3D 12 resolves feed the render target diagnostics of 0181.
+
+diff --git a/src/graphics/d3d12/render_target_cache.cpp b/src/graphics/d3d12/render_target_cache.cpp
+index f6fc29d..921c9ff 100644
+--- a/src/graphics/d3d12/render_target_cache.cpp
++++ b/src/graphics/d3d12/render_target_cache.cpp
+@@ -1267,6 +1267,9 @@ bool D3D12RenderTargetCache::Resolve(const memory::Memory& memory, D3D12SharedMe
+                                  fixed_16_truncated_to_minus_1_to_1, resolve_info)) {
+     return false;
+   }
++  if (RenderTargetDiagnosticsEnabled()) {
++    LogResolveDiagnostics(resolve_info);
++  }
+ 
+   // Nothing to copy/clear.
+   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {

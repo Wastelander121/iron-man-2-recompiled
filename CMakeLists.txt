@@ -56,6 +56,15 @@ if(WIN32)
     target_link_libraries(iron_man_2_common_logging PRIVATE dbghelp)
 endif()
 
+# The frame-rate hook overrides a generated weak alias; the game and its fixture pull it from this archive alike.
+add_library(iron_man_2_frame_rate STATIC src/frame_rate.cpp)
+target_include_directories(iron_man_2_frame_rate PUBLIC src)
+target_link_libraries(iron_man_2_frame_rate PUBLIC rex::runtime)
+
+add_library(iron_man_2_ultrawide_diagnostics STATIC src/ultrawide_diagnostics.cpp)
+target_include_directories(iron_man_2_ultrawide_diagnostics PUBLIC src)
+target_link_libraries(iron_man_2_ultrawide_diagnostics PUBLIC rex::runtime)
+
 add_executable(iron_man_2_prepare_xex EXCLUDE_FROM_ALL tools/prepare-xex.cpp)
 target_link_libraries(iron_man_2_prepare_xex PRIVATE iron_man_2_installer)
 if(MINGW)
@@ -135,6 +144,55 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_gpu_performance_tests COMMAND iron_man_2_gpu_performance_tests)
     set_tests_properties(iron_man_2_gpu_performance_tests PROPERTIES LABELS "gpu-performance" TIMEOUT 180)
 
+    add_executable(iron_man_2_display_timing_tests tests/display_timing_tests.cpp)
+    target_include_directories(iron_man_2_display_timing_tests PRIVATE src tests "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include"
+        "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include")
+    target_compile_definitions(iron_man_2_display_timing_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_PATCH_DIR=\"${PROJECT_SOURCE_DIR}/patches/rexglue-sdk\""
+        "IM2_SDK_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src\""
+        "IM2_RUNTIME_FILE=\"$<TARGET_FILE_NAME:rex::runtime>\"")
+    target_link_libraries(iron_man_2_display_timing_tests PRIVATE rex::runtime Threads::Threads)
+    add_test(NAME iron_man_2_display_timing_tests COMMAND iron_man_2_display_timing_tests)
+    set_tests_properties(iron_man_2_display_timing_tests PROPERTIES LABELS "display-timing" TIMEOUT 120)
+
+    set(_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/guest-fixtures")
+    set(_fixture_sources)
+    foreach(_function sub_8241E0A0 sub_823B5318 sub_827D1380 __savegprlr_24 __restgprlr_24
+            sub_822A1ED0 sub_822FA3E0 sub_827CD9F0 sub_8229FD78)
+        set(_fixture "${_fixture_dir}/${_function}.inc")
+        add_custom_command(OUTPUT "${_fixture}"
+            COMMAND "${CMAKE_COMMAND}" "-DGENERATED_DIR=${PROJECT_SOURCE_DIR}/generated/default"
+                "-DFUNCTION=${_function}" "-DOUTPUT=${_fixture}" -P "${PROJECT_SOURCE_DIR}/tests/extract_guest_function.cmake"
+            DEPENDS "${PROJECT_SOURCE_DIR}/generated/codegen-inputs.stamp" "${PROJECT_SOURCE_DIR}/tests/extract_guest_function.cmake"
+            VERBATIM)
+        list(APPEND _fixture_sources "${_fixture}")
+    endforeach()
+    add_executable(iron_man_2_guest_timing_fixture_tests tests/guest_timing_fixture_tests.cpp ${_fixture_sources})
+    target_include_directories(iron_man_2_guest_timing_fixture_tests PRIVATE src tests "${_fixture_dir}"
+        "${PROJECT_SOURCE_DIR}/generated/default" "${IM2_SDK_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include")
+    target_compile_definitions(iron_man_2_guest_timing_fixture_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_IMAGE_FILE=\"${PROJECT_SOURCE_DIR}/game/analysis/default.image.bin\""
+        "IM2_FIXTURE_DIR=\"${_fixture_dir}\"")
+    target_link_libraries(iron_man_2_guest_timing_fixture_tests PRIVATE iron_man_2_frame_rate rex::runtime Threads::Threads)
+    rexglue_apply_target_settings(iron_man_2_guest_timing_fixture_tests)
+    add_test(NAME iron_man_2_guest_timing_fixture_tests COMMAND iron_man_2_guest_timing_fixture_tests)
+    set_tests_properties(iron_man_2_guest_timing_fixture_tests PROPERTIES LABELS "display-timing" TIMEOUT 120)
+
+    # The draw utilities live in the GPU plugin, which exports none of them: the test builds them from the patched SDK.
+    set(_sdk_source "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src")
+    set(_render_scale_sdk_sources "${_sdk_source}/src/graphics/util/draw.cpp" "${_sdk_source}/src/graphics/register_file.cpp"
+        "${_sdk_source}/src/graphics/registers.cpp")
+    set_source_files_properties(${_render_scale_sdk_sources} PROPERTIES COMPILE_OPTIONS "-w")
+    add_executable(iron_man_2_render_scale_tests tests/render_scale_tests.cpp ${_render_scale_sdk_sources})
+    target_include_directories(iron_man_2_render_scale_tests PRIVATE src "${_sdk_source}/include" "${IM2_SDK_DIR}/include")
+    target_link_libraries(iron_man_2_render_scale_tests PRIVATE rex::runtime Threads::Threads)
+    rexglue_apply_target_settings(iron_man_2_render_scale_tests)
+    add_test(NAME iron_man_2_render_scale_tests COMMAND iron_man_2_render_scale_tests)
+    set_tests_properties(iron_man_2_render_scale_tests PROPERTIES LABELS "display-timing" TIMEOUT 120)
+
     add_executable(iron_man_2_audio_xma_tests tests/audio_xma_tests.cpp)
     target_include_directories(iron_man_2_audio_xma_tests PRIVATE "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include")
     target_compile_options(iron_man_2_audio_xma_tests PRIVATE -mssse3)
@@ -184,7 +242,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -205,4 +263,6 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
     im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests)
     im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests)
+    im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
+        iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
 endif()

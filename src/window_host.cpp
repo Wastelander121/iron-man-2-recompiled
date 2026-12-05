@@ -33,6 +33,7 @@
 
 #include "aspect_ratio.h"
 #include "cursor_input.h"
+#include "frame_rate.h"
 #include "hang_watchdog.h"
 #include "input_activity.h"
 #include "settings.h"
@@ -313,6 +314,7 @@ namespace {
 void TrackGuestSwap(mapped_void buffer, mapped_void fetch, mapped_void writeback, mapped_void command,
                     mapped_void marker, mapped_u32 frontbuffer, mapped_u32 format, mapped_u32 colorspace,
                     mapped_u32 width, mapped_u32 height) {
+  iron_man_2::PaceGuestFrame();
   rex::kernel::xboxkrnl::VdSwap_entry(buffer, fetch, writeback, command, marker, frontbuffer, format, colorspace,
                                      width, height);
   iron_man_2::NoteGuestFrame();

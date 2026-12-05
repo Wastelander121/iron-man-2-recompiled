@@ -1,0 +1,16 @@
+Vulkan resolves feed the render target diagnostics of 0181.
+
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 1513428..8dc1fed 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -1154,6 +1154,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+                                  IsFixedRGBA16TruncatedToMinus1To1(), resolve_info)) {
+     return false;
+   }
++  if (RenderTargetDiagnosticsEnabled()) {
++    LogResolveDiagnostics(resolve_info);
++  }
+ 
+   // Nothing to copy/clear.
+   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {

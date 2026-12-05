@@ -128,3 +128,11 @@
 0173-vulkan-per-draw-vertex-buffer-residency.windows.patch windows      rexgpu-xenos             crackdown  pair:0175
 0174-d3d12-gpu-performance-helpers.windows.patch         windows        rexgpu-xenos             iron-man-2 pair:0172
 0175-vulkan-per-draw-vertex-buffer-residency.linux.patch linux          rexgpu-xenos             crackdown  pair:0173
+0176-d3d12-present-latency-wait.windows.patch         windows        rexruntime               crackdown  d3d12-specific
+0177-presenter-output-fit-helper.patch                 windows,linux  rexruntime               iron-man-2 shared
+0178-internal-render-scale.patch                       windows,linux  rexgpu-xenos             hard-corps pair:0179,0180
+0179-d3d12-internal-render-scale.windows.patch         windows        rexgpu-xenos             hard-corps pair:0178
+0180-vulkan-internal-render-scale.linux.patch          linux          rexgpu-xenos             hard-corps pair:0178
+0181-render-target-diagnostics.patch                   windows,linux  rexgpu-xenos             iron-man-2 pair:0182,0183
+0182-d3d12-render-target-diagnostics.windows.patch     windows        rexgpu-xenos             iron-man-2 pair:0181
+0183-vulkan-render-target-diagnostics.linux.patch      linux          rexgpu-xenos             iron-man-2 pair:0181

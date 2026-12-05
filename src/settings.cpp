@@ -21,15 +21,18 @@
 #include "aspect_ratio.h"
 #include "crash_report.h"
 #include "diagnostics.h"
+#include "frame_rate.h"
 #include "game_files.h"
 #include "game_manifest.h"
 #include "graphics_adapters.h"
 #include "input_summary.h"
+#include "internal_render_scale.h"
 #include "keybinds.h"
 #include "language.h"
 #include "localization/active_language.h"
 #include "legacy_settings.h"
 #include "system_info.h"
+#include "window_settings.h"
 #include "updater/sha256.h"
 
 #include "platform.h"
@@ -76,6 +79,7 @@ std::vector<std::string> GameSettingKeys() {
       kLanguageSetting,
       kUiLanguageSetting,
       "resolution_scale",
+      kInternalRenderScaleSetting,
       "swap_post_effect",
       "native_2x_msaa",
       "anisotropic_override",
@@ -85,6 +89,11 @@ std::vector<std::string> GameSettingKeys() {
       "detailed_logging",
       "mnk_mode",
   };
+  for (std::string_view key : kVsyncOffSettings.subspan(1)) {
+    keys.emplace_back(key);
+  }
+  keys.emplace_back(kLetterboxSetting);
+  keys.emplace_back(kFrameRateSetting);
   for (const KeyboardAction& action : kKeyboardActions) {
     keys.emplace_back(action.key);
   }
@@ -93,16 +102,10 @@ std::vector<std::string> GameSettingKeys() {
 
 const std::vector<std::string> kGameSettingKeys = GameSettingKeys();
 
-const std::vector<std::string> kWindowKeys = {
-    "window_width",
-    "window_height",
-    "monitor",
-    kTearingSetting,
-    "iron_man_2_graphics_adapter",
-};
+const std::vector<std::string> kWindowKeys = WindowSettingKeys();
 
 bool IsWindowKey(std::string_view key) {
-  return std::find(kWindowKeys.begin(), kWindowKeys.end(), key) != kWindowKeys.end();
+  return IsWindowSetting(kWindowKeys, key);
 }
 
 // Monitor 0 (Default) is the primary display, as monitor 1 is.
@@ -225,11 +228,18 @@ std::string GameStateName(GameFiles::State state) {
 
 void LoadPlayerSettings(const std::filesystem::path& path) {
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    return;
+  if (std::filesystem::exists(path, ec)) {
+    rex::cvar::LoadConfig(path);
+    REXLOG_INFO("Player settings: {}", Utf8(path.filename()));
   }
-  rex::cvar::LoadConfig(path);
-  REXLOG_INFO("Player settings: {}", Utf8(path.filename()));
+  MatchVsyncOffSettings(
+      kVsyncOffSettings, rex::cvar::GetFlagByName(kTearingSetting),
+      [](std::string_view key) { return rex::cvar::GetFlagSource(key) != rex::cvar::Source::kDefault; },
+      [](std::string_view key, std::string_view value) {
+        if (rex::cvar::GetFlagInfo(key)) {
+          rex::cvar::SetFlagByName(key, value);
+        }
+      });
 }
 
 WindowPlacement SavedLauncherPlacement() {
@@ -348,6 +358,7 @@ void GameSettings::Apply() const {
     }
     rex::cvar::SetFlagByName(key, value);
   }
+  ApplyInternalRenderPath();
   ApplyLanguage();
 }
 
@@ -356,6 +367,17 @@ void ApplyLanguage() {
   rex::cvar::SetFlagByName("user_language", std::to_string(language.xbox_language));
   localization::SetActiveLanguage(rex::cvar::GetFlagByName(kUiLanguageSetting));
   REXLOG_INFO("Language: {} (user_language {})", language.label, language.xbox_language);
+}
+
+void ApplyInternalRenderPath() {
+#if defined(_WIN32)
+  const std::optional<std::string_view> path =
+      RequiredRenderTargetPath(std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str()),
+                               rex::cvar::GetFlagByName("render_target_path_d3d12"));
+  if (path && rex::cvar::SetFlagByName("render_target_path_d3d12", *path)) {
+    REXLOG_INFO("Internal render resolution: using D3D12 host render targets");
+  }
+#endif
 }
 
 void ApplyGraphicsAdapter() {
@@ -414,6 +436,8 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
 
   diagnostics.launcher_graphics.graphics_card = selected_card;
   diagnostics.launcher_graphics.render_resolution = scale == 1 ? "Original" : std::to_string(scale) + "x";
+  diagnostics.launcher_graphics.internal_render_resolution =
+      InternalRenderLabel(std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str()));
   diagnostics.launcher_graphics.anti_aliasing =
       ChoiceLabel({{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}},
                   settings.Get("swap_post_effect", "none"), "Off");

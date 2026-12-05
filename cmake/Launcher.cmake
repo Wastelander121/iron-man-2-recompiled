@@ -124,8 +124,8 @@ add_library(iron_man_2_launcher STATIC
     src/window_host.cpp
     "${_icon_code}")
 target_include_directories(iron_man_2_launcher PUBLIC src)
-target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_common_logging iron_man_2_common_core
-    iron_man_2_installer rex::runtime trg::launcher)
+target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_common_logging iron_man_2_common_core iron_man_2_frame_rate
+    iron_man_2_ultrawide_diagnostics iron_man_2_installer rex::runtime trg::launcher)
 target_link_libraries(iron_man_2_launcher PRIVATE Threads::Threads)
 if(WIN32)
     set_source_files_properties(src/updater/third_party/miniz/miniz.c PROPERTIES

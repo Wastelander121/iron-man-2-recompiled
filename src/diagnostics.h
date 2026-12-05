@@ -73,6 +73,7 @@ struct LauncherGameplayIdentity {
 struct LauncherGraphicsIdentity {
   std::string graphics_card;
   std::string render_resolution;
+  std::string internal_render_resolution;
   std::string anti_aliasing;
   std::string multisampling;
   std::string texture_filtering;

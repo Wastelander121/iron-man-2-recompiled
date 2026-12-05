@@ -1,0 +1,178 @@
+The presenter's letterbox and pillarbox placement of the guest picture moves, unchanged, into
+presenter_output_fit.h, so the fit a 16:9 picture gets on 4:3, 16:10, 21:9 and 32:9 surfaces, with present_letterbox
+on or off, is tested headless against the code the presenter runs. The overflow checks use 64-bit products.
+
+diff --git a/include/rex/ui/presenter_output_fit.h b/include/rex/ui/presenter_output_fit.h
+new file mode 100644
+index 0000000..fb1845c
+--- /dev/null
++++ b/include/rex/ui/presenter_output_fit.h
+@@ -0,0 +1,64 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::ui {
++
++// Multiplication-division rounding to the nearest.
++constexpr uint32_t RescaleUnsigned(uint32_t value, uint32_t new_scale, uint32_t old_scale) {
++  return uint32_t((uint64_t(value) * new_scale + (old_scale >> 1)) / old_scale);
++}
++
++// The guest picture's rectangle on the surface, in surface pixels.
++struct GuestOutputFit {
++  uint32_t width = 0;
++  uint32_t height = 0;
++  int32_t x = 0;
++  int32_t y = 0;
++};
++
++// Fits an aspect_x:aspect_y picture to the surface: it fills the surface along the axis where the surface is
++// narrower, may be cropped by up to the safe area (percent, 100 for none) along the other axis, and beyond that is
++// letterboxed (centred with bars) or stretched. The surface and aspect must be non-zero.
++constexpr GuestOutputFit FitGuestOutput(uint32_t surface_width, uint32_t surface_height, uint32_t aspect_x,
++                                        uint32_t aspect_y, uint32_t safe_area_x, uint32_t safe_area_y,
++                                        bool letterbox_enabled) {
++  GuestOutputFit fit;
++  if (uint64_t(surface_width) * aspect_y > uint64_t(surface_height) * aspect_x) {
++    // The surface is wider than the picture: crop along Y, then letterbox or stretch along X.
++    fit.height = RescaleUnsigned(surface_width, aspect_y, aspect_x);
++    bool letterbox = false;
++    if (uint64_t(fit.height) * safe_area_y > uint64_t(surface_height) * 100) {
++      fit.height = RescaleUnsigned(surface_height, 100, safe_area_y);
++      letterbox = true;
++    }
++    if (letterbox && letterbox_enabled) {
++      // Already rounded up by RescaleUnsigned, so the offset division rounds down.
++      fit.width = RescaleUnsigned(surface_height * 100, aspect_x, aspect_y * safe_area_y);
++      fit.x = (int32_t(surface_width) - int32_t(fit.width)) / 2;
++    } else {
++      fit.width = surface_width;
++      fit.x = 0;
++    }
++    fit.y = (int32_t(surface_height) - int32_t(fit.height)) / 2;
++  } else {
++    // The surface is taller than the picture: crop along X, then letterbox or stretch along Y.
++    fit.width = RescaleUnsigned(surface_height, aspect_x, aspect_y);
++    bool letterbox = false;
++    if (uint64_t(fit.width) * safe_area_x > uint64_t(surface_width) * 100) {
++      fit.width = RescaleUnsigned(surface_width, 100, safe_area_x);
++      letterbox = true;
++    }
++    if (letterbox && letterbox_enabled) {
++      fit.height = RescaleUnsigned(surface_width * 100, aspect_y, aspect_x * safe_area_x);
++      fit.y = (int32_t(surface_height) - int32_t(fit.height)) / 2;
++    } else {
++      fit.height = surface_height;
++      fit.y = 0;
++    }
++    fit.x = (int32_t(surface_width) - int32_t(fit.width)) / 2;
++  }
++  return fit;
++}
++
++}  // namespace rex::ui
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 2c3ea7f..efe66ad 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/presenter.h>
++#include <rex/ui/presenter_output_fit.h>
+ #include <rex/ui/window.h>
+ 
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+@@ -925,80 +926,17 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+   // Final output location and dimensions.
+   // All host location calculations are DPI-independent, conceptually depending
+   // only on the aspect ratios, not the absolute values.
+-  uint32_t output_width, output_height;
+-  if (uint64_t(surface_width_in_paint_connection_) * properties.display_aspect_ratio_y >
+-      uint64_t(surface_height_in_paint_connection_) * properties.display_aspect_ratio_x) {
+-    // The window is wider that the source - crop along Y to preserve the aspect
+-    // ratio while stretching throughout the entire surface's width, then limit
+-    // the Y cropping via letterboxing or stretching along X.
+-    uint32_t present_safe_area;
+-    if (config.GetAllowOverscanCutoff() && REXCVAR_GET(present_safe_area_y) > 0 &&
+-        REXCVAR_GET(present_safe_area_y) < 100) {
+-      present_safe_area = uint32_t(REXCVAR_GET(present_safe_area_y));
+-    } else {
+-      present_safe_area = 100;
+-    }
+-    // Scale the desired width by the H:W aspect ratio (inverse of W:H) to get
+-    // the height.
+-    output_height =
+-        rescale_unsigned(surface_width_in_paint_connection_, properties.display_aspect_ratio_y,
+-                         properties.display_aspect_ratio_x);
+-    bool letterbox = false;
+-    if (output_height * present_safe_area > surface_height_in_paint_connection_ * 100) {
+-      // Don't crop out more than the safe area margin - letterbox or stretch.
+-      output_height = rescale_unsigned(surface_height_in_paint_connection_, 100, present_safe_area);
+-      letterbox = true;
+-    }
+-    if (letterbox && REXCVAR_GET(present_letterbox)) {
+-      output_width = rescale_unsigned(surface_height_in_paint_connection_ * 100,
+-                                      properties.display_aspect_ratio_x,
+-                                      properties.display_aspect_ratio_y * present_safe_area);
+-      // output_width might have been rounded up already by rescale_unsigned, so
+-      // rounding down in this division.
+-      flow.output_x = (int32_t(surface_width_in_paint_connection_) - int32_t(output_width)) / 2;
+-    } else {
+-      output_width = surface_width_in_paint_connection_;
+-      flow.output_x = 0;
+-    }
+-    // output_height might have been rounded up already by rescale_unsigned, so
+-    // rounding down in this division.
+-    flow.output_y = (int32_t(surface_height_in_paint_connection_) - int32_t(output_height)) / 2;
+-  } else {
+-    // The window is taller that the source - crop along X to preserve the
+-    // aspect ratio while stretching throughout the entire surface's height,
+-    // then limit the X cropping via letterboxing or stretching along Y.
+-    uint32_t present_safe_area;
+-    if (config.GetAllowOverscanCutoff() && REXCVAR_GET(present_safe_area_x) > 0 &&
+-        REXCVAR_GET(present_safe_area_x) < 100) {
+-      present_safe_area = uint32_t(REXCVAR_GET(present_safe_area_x));
+-    } else {
+-      present_safe_area = 100;
+-    }
+-    // Scale the desired height by the W:H aspect ratio to get the width.
+-    output_width =
+-        rescale_unsigned(surface_height_in_paint_connection_, properties.display_aspect_ratio_x,
+-                         properties.display_aspect_ratio_y);
+-    bool letterbox = false;
+-    if (output_width * present_safe_area > surface_width_in_paint_connection_ * 100) {
+-      // Don't crop out more than the safe area margin - letterbox or stretch.
+-      output_width = rescale_unsigned(surface_width_in_paint_connection_, 100, present_safe_area);
+-      letterbox = true;
+-    }
+-    if (letterbox && REXCVAR_GET(present_letterbox)) {
+-      output_height = rescale_unsigned(surface_width_in_paint_connection_ * 100,
+-                                       properties.display_aspect_ratio_y,
+-                                       properties.display_aspect_ratio_x * present_safe_area);
+-      // output_height might have been rounded up already by rescale_unsigned,
+-      // so rounding down in this division.
+-      flow.output_y = (int32_t(surface_height_in_paint_connection_) - int32_t(output_height)) / 2;
+-    } else {
+-      output_height = surface_height_in_paint_connection_;
+-      flow.output_y = 0;
+-    }
+-    // output_width might have been rounded up already by rescale_unsigned, so
+-    // rounding down in this division.
+-    flow.output_x = (int32_t(surface_width_in_paint_connection_) - int32_t(output_width)) / 2;
+-  }
++  auto safe_area = [&config](int32_t percent) -> uint32_t {
++    return config.GetAllowOverscanCutoff() && percent > 0 && percent < 100 ? uint32_t(percent) : 100;
++  };
++  const GuestOutputFit fit = FitGuestOutput(
++      surface_width_in_paint_connection_, surface_height_in_paint_connection_, properties.display_aspect_ratio_x,
++      properties.display_aspect_ratio_y, safe_area(REXCVAR_GET(present_safe_area_x)),
++      safe_area(REXCVAR_GET(present_safe_area_y)), REXCVAR_GET(present_letterbox));
++  uint32_t output_width = fit.width;
++  uint32_t output_height = fit.height;
++  flow.output_x = fit.x;
++  flow.output_y = fit.y;
+ 
+   // Convert the location from surface pixels (which have 1:1 aspect ratio
+   // relatively to the physical display) to render target pixels (the render
