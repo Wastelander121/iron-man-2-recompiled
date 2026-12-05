@@ -118,7 +118,7 @@ std::vector<std::string> WatchedKeys() {
                                    "swap_post_effect", "native_2x_msaa", "anisotropic_override", kUiLanguageSetting,
                                    kLanguageSetting, std::string(kSkipIntroSetting), "iron_man_2_show_fps",
                                    "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
-                                   std::string(kButtonPromptsSetting), "mnk_mode", "detailed_logging",
+                                   "iron_man_2_achievement_notifications", std::string(kButtonPromptsSetting), "mnk_mode", "detailed_logging",
                                    "iron_man_2_launcher"};
   for (std::string_view key : kVsyncOffSettings) {
     keys.emplace_back(key);
@@ -772,7 +772,8 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Gameplay");
     EXPECT(Changed(walk, {kUiLanguageSetting, kLanguageSetting, kSkipIntroSetting, "iron_man_2_show_fps",
-                          "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter"}));
+                          "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
+                          "iron_man_2_achievement_notifications"}));
     EXPECT(walk.hidden == 0);
   }
   {

@@ -721,7 +721,8 @@ void TestGraphicsFailure() {
          Has(setup, "ResetGraphicsCardChoice(file)"));
   EXPECT(Has(platform, "MB_ICONERROR | MB_YESNO | MB_DEFBUTTON2) == IDYES) {\n    info.reset_graphics_card();"));
   EXPECT(Has(platform, "SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, \"No\"}"));
-  const std::string_view reset = Between(Source("src/settings.cpp"), "bool ResetGraphicsCardChoice(", "\n}\n");
+  const std::string settings_source = Source("src/settings.cpp");
+  const std::string_view reset = Between(settings_source, "bool ResetGraphicsCardChoice(", "\n}\n");
   EXPECT(Has(reset, "file.Set(kGraphicsAdapterSetting, TomlString(\"\"));") && !Has(reset, "remove(") &&
          !Has(reset, "ResetToDefault"));
 #if defined(IM2_ROBUSTNESS_LAUNCHER)
@@ -1135,11 +1136,17 @@ void TestResourceLifetime() {
   const std::string vulkan = SdkSource("src/ui/vulkan/vulkan_immediate_drawer.cpp");
   EXPECT(Has(vulkan, "textures_deleted_.emplace_back("));
 
-  std::printf("the game's achievement overlays are not created by this port\n");
-  for (const char* file : {"src/launcher_host.cpp", "src/launcher.cpp", "src/window_host.cpp"}) {
+  std::printf("the in-game achievement overlays open only with a running game and close before the window goes\n");
+  for (const char* file : {"src/launcher.cpp", "src/window_host.cpp"}) {
     const std::string text = Source(file);
     EXPECT(!Has(text, "AchievementToast(") && !Has(text, "AchievementsOverlay("));
   }
+  const std::string_view open = Between(launcher_host, "void OpenAchievements() {", "\n  }\n");
+  EXPECT(Has(open, "ModalDialog::AnyOpen()") && Has(open, "!runtime()->kernel_state()") &&
+         Has(open, "[this] { achievements_ = nullptr; }"));
+  EXPECT(shutdown.find("CloseAchievements();") < shutdown.find("DetachWindowHost();"));
+  EXPECT(shutdown.find("ModalDialog::DetachEscapeKey();") < shutdown.find("DetachWindowHost();"));
+  EXPECT(!Has(launcher_host, "\"bind_achievements\"") && !Has(launcher_host, "OnPostLoadXexImage"));
 }
 
 }  // namespace

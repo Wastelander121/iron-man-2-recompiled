@@ -8,6 +8,8 @@
 #include <rex/ui/overlay/achievement_icon_cache.h>
 #include <rex/ui/overlay/achievement_notification.h>
 
+#include "achievement_notice.h"
+
 namespace rex {
 class Runtime;
 }  // namespace rex
@@ -40,6 +42,7 @@ class AchievementToast final : public rex::ui::AchievementNotificationDialog {
 
   std::mutex mutex_;
   std::deque<PendingToast> queue_;
+  AchievementNoticeFilter filter_;
   rex::ui::AchievementIconCache icon_cache_;
 };
 

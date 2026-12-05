@@ -322,6 +322,8 @@ void DrawAchievementSummary(trg::Ui& ui, const AchievementSummary& summary) {
   ImGui::Text(Tr("%d / %d unlocked"), summary.unlocked, summary.total);
   ImGui::SameLine();
   ImGui::TextColored(ui.theme().accent, "%dG / %dG", summary.earned_gamerscore, summary.total_gamerscore);
+  ImGui::SameLine();
+  ImGui::TextDisabled("%d%%", UnlockPercent(summary));
   ImGui::PopFont();
   const float fraction = summary.total > 0 ? float(summary.unlocked) / float(summary.total) : 0.0f;
   ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ui.theme().accent);
@@ -377,7 +379,9 @@ void DrawAchievementsPage(trg::Ui& ui, bool installed, const std::vector<Achieve
     trg::AchievementCard card;
     card.icon = icon(entry.info);
     card.title = entry.info.label;
-    card.description = EntryDescription(entry);
+    card.description = IsSecretLocked(entry) && entry.info.unachieved_description.empty()
+                           ? std::string(Tr(kSecretAchievementText))
+                           : EntryDescription(entry);
     card.points = static_cast<int>(entry.info.gamerscore);
     card.unlocked = entry.unlocked;
     cards.push_back(std::move(card));
@@ -484,6 +488,9 @@ void DrawGameplayPage(trg::Ui& ui) {
             "iron_man_2_show_render_resolution", false, "Off", "On");
   ui.Toggle("Frame counter", "Shows the game's frame rate in the corner. F2 toggles it while playing.",
             "iron_man_2_show_frame_counter", false, "Hidden", "Shown");
+  ui.Toggle("Achievement notifications",
+            "Shows a notice when an achievement unlocks. F7 opens the achievements list while playing.",
+            "iron_man_2_achievement_notifications", true, "Off", "On");
 }
 
 void DrawControlsPage(trg::Ui& ui) {

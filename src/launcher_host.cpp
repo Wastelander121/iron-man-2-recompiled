@@ -31,6 +31,8 @@
 extern const rex::PPCImageInfo PPCImageConfig;
 #endif
 
+#include "achievement_toast.h"
+#include "achievements_overlay.h"
 #include "active_log.h"
 #include "controller_db.h"
 #include "diagnostics.h"
@@ -51,11 +53,9 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "modal_dialog.h"
 #include "platform.h"
 #include "port_version.h"
-#include "profile_fix.h"
 #include "retained_resources.h"
 #include "session_lifecycle.h"
 #include "session_log.h"
-#include "xmsg_diagnostics.h"
 #include "settings.h"
 #include "sha256.h"
 #include "skip_intro.h"
@@ -202,11 +202,6 @@ class LauncherHost final : public rex::ReXApp {
     }
   }
 
-  void OnPostLoadXexImage() override {
-    iron_man_2::InstallProfileFix();
-    iron_man_2::InstallAchievementDiagnostics();
-  }
-
   bool SetupPresentation() override {
     EnterStartupPhase(StartupPhase::kGraphicsInit);
     if (ReXApp::SetupPresentation() && imgui_drawer()) {
@@ -259,9 +254,41 @@ class LauncherHost final : public rex::ReXApp {
   }
 
   void OnCreateDialogs(rex::ui::ImGuiDrawer*) override {
-    for (const char* bind : {"bind_debug_overlay", "bind_console", "bind_settings", "bind_achievements"}) {
+    for (const char* bind : {"bind_debug_overlay", "bind_console", "bind_settings"}) {
       rex::ui::UnregisterBind(bind);
     }
+  }
+
+  std::unique_ptr<rex::ui::AchievementNotificationDialog> CreateAchievementNotificationDialog() override {
+    if (!imgui_drawer() || !immediate_drawer() || !runtime()) {
+      return nullptr;
+    }
+    return std::make_unique<AchievementToast>(imgui_drawer(), immediate_drawer(), runtime());
+  }
+
+  // F7 (bind_achievements) toggles the list. The overlay deletes itself when it closes, so this class owns it
+  // rather than ReXApp.
+  std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override {
+    if (achievements_) {
+      achievements_->RequestClose();
+    } else {
+      OpenAchievements();
+    }
+    return nullptr;
+  }
+
+  void OpenAchievements() {
+    if (achievements_ || ModalDialog::AnyOpen() || !runtime() || !runtime()->kernel_state() || !imgui_drawer() ||
+        !immediate_drawer()) {
+      return;
+    }
+    achievements_ = new AchievementsOverlay(imgui_drawer(), immediate_drawer(), runtime(), &achievements(),
+                                            [this] { achievements_ = nullptr; });
+  }
+
+  void CloseAchievements() {
+    // Between frames, so also a closing overlay goes now: its icons must not outlive the immediate drawer.
+    delete achievements_;
   }
 
   std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& paths,
@@ -374,6 +401,7 @@ class LauncherHost final : public rex::ReXApp {
   void OnPostLaunchModule(rex::system::XThread*) override {
     EnterStartupPhase(StartupPhase::kRunning);
     CreateFrameCounter(imgui_drawer());
+    ModalDialog::AttachEscapeKey(window());
     StartHangWatchdog(window()->GetNativeWindowHandle(), RuntimeFingerprint());
   }
 
@@ -397,6 +425,8 @@ class LauncherHost final : public rex::ReXApp {
     // Joined and released here, on the UI thread between frames, rather than in static destruction.
     GraphicsAdapters().Shutdown();
     LauncherResources().ReleaseNow();
+    ModalDialog::DetachEscapeKey();
+    CloseAchievements();
     DetachWindowHost();
     EndSession();
     if (IsNormalExit(GlobalLifecycle().exit_classification())) {
@@ -408,6 +438,7 @@ class LauncherHost final : public rex::ReXApp {
   fs::path logs_dir_;
   UserDataSelection user_data_;
   GameSettings settings_;
+  AchievementsOverlay* achievements_ = nullptr;
   bool guest_ready_ = false;
   bool show_launcher_ = true;
 };

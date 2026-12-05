@@ -36,6 +36,11 @@ inline AchievementSummary Summarize(const std::vector<uint32_t>& gamerscores, co
   return summary;
 }
 
+// Whole percent earned, rounded down so 100 means every achievement.
+inline int UnlockPercent(const AchievementSummary& summary) {
+  return summary.total > 0 ? summary.unlocked * 100 / summary.total : 0;
+}
+
 // A button that is never reported released (a controller unplugged as the dialog closes) cannot block the game forever.
 constexpr double kReleaseTimeoutSeconds = 1.0;
 

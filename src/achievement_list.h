@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -39,10 +40,27 @@ inline AchievementSummary Summarize(const std::vector<AchievementEntry>& entries
   return Summarize(gamerscores, unlocked);
 }
 
-// The earned description once unlocked, the locked one before, falling back when the title has no locked text.
+inline constexpr uint32_t kAchievementTypeMask = 0x7;
+inline constexpr uint32_t kAchievementShowUnachieved = 0x8;
+inline constexpr char kSecretAchievementText[] = "Secret achievement";
+
+// XDBF keeps the text of an achievement with a type and no show-unachieved flag hidden until it is earned.
+inline bool IsSecretLocked(const AchievementEntry& entry) {
+  return !entry.unlocked && (entry.info.flags & kAchievementTypeMask) != 0 &&
+         (entry.info.flags & kAchievementShowUnachieved) == 0;
+}
+
+// The earned description once unlocked, the locked one before. Without locked text a secret achievement shows the
+// placeholder and any other falls back to the earned description.
 inline const std::string& EntryDescription(const AchievementEntry& entry) {
-  return entry.unlocked || entry.info.unachieved_description.empty() ? entry.info.description
-                                                                      : entry.info.unachieved_description;
+  static const std::string secret = kSecretAchievementText;
+  if (entry.unlocked) {
+    return entry.info.description;
+  }
+  if (!entry.info.unachieved_description.empty()) {
+    return entry.info.unachieved_description;
+  }
+  return IsSecretLocked(entry) ? secret : entry.info.description;
 }
 
 }  // namespace iron_man_2

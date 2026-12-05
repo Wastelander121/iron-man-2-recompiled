@@ -765,10 +765,13 @@ Skips the logo videos shown while the game starts. Story and gameplay videos sti
 Stretch	Esticar
 Supported disc	Disco compatível
 Title ID 53450836, Media ID 2DF670B9	Title ID 53450836, Media ID 2DF670B9
-Saves, achievements and settings are stored in the previous system folder, because moving them into the portable user_data folder failed. It is tried again at the next start	Saves, conquistas e configurações estão na pasta de sistema anterior, porque a mudança para a pasta portátil user_data falhou. Uma nova tentativa será feita na próxima inicialização
+Saves, achievements and settings are stored in the previous system folder, because copying them into the portable user_data folder failed. It is tried again at the next start	Saves, conquistas e configurações estão na pasta de sistema anterior, porque a cópia para a pasta portátil user_data falhou. Uma nova tentativa será feita na próxima inicialização
 Saves, achievements and settings are stored in the system user data folder, because the portable user_data folder is not writable	Saves, conquistas e configurações estão na pasta de dados do sistema, porque a pasta portátil user_data não permite gravação
 Saves, achievements and settings are stored in the folder given by --user_data_root	Saves, conquistas e configurações estão na pasta indicada por --user_data_root
 Saves, achievements and settings are stored in the portable user_data folder	Saves, conquistas e configurações estão na pasta portátil user_data
+Achievement notifications	Notificações de conquistas
+Shows a notice when an achievement unlocks. F7 opens the achievements list while playing.	Mostra um aviso quando uma conquista é desbloqueada. F7 abre a lista de conquistas durante o jogo.
+Secret achievement	Conquista secreta
 )PTBR";
 
 }  // namespace iron_man_2::localization

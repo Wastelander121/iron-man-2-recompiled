@@ -121,6 +121,24 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_offline_save_tests COMMAND iron_man_2_offline_save_tests)
     set_tests_properties(iron_man_2_offline_save_tests PROPERTIES LABELS "offline-save;profile;achievement" TIMEOUT 60)
 
+    # Saves, sign-in, profile settings and achievements on the patched runtime: its headers, not the stock ones.
+    add_executable(iron_man_2_saves_profiles_achievements_tests tests/saves_profiles_achievements_tests.cpp
+        tests/save_persistence_tests.cpp src/user_data.cpp)
+    target_include_directories(iron_man_2_saves_profiles_achievements_tests PRIVATE src tests
+        "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include" "${IM2_SDK_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
+    target_compile_definitions(iron_man_2_saves_profiles_achievements_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_IMAGE_FILE=\"${PROJECT_SOURCE_DIR}/game/analysis/default.image.bin\""
+        "IM2_XEX_FILE=\"${PROJECT_SOURCE_DIR}/game/xex/default.xex\"")
+    if(MSVC)
+        target_compile_options(iron_man_2_saves_profiles_achievements_tests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(iron_man_2_saves_profiles_achievements_tests PRIVATE rex::runtime Threads::Threads)
+    add_test(NAME iron_man_2_saves_profiles_achievements_tests COMMAND iron_man_2_saves_profiles_achievements_tests)
+    set_tests_properties(iron_man_2_saves_profiles_achievements_tests PROPERTIES
+        LABELS "saves-profiles-achievements;offline-save" TIMEOUT 240)
+
     add_executable(iron_man_2_physical_heap_stress tests/physical_heap_stress.cpp)
     target_include_directories(iron_man_2_physical_heap_stress PRIVATE "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64/include" "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/thirdparty/spdlog/include")
     if(MSVC)
@@ -364,7 +382,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -378,7 +396,9 @@ if(BUILD_TESTING)
     get_property(_diagnostics_tests DIRECTORY PROPERTY IM2_DIAGNOSTICS_TESTS)
     im2_add_test_group(iron_man_2_installer_group iron_man_2_installer_tests)
     im2_add_test_group(iron_man_2_icons_group iron_man_2_icon_tests iron_man_2_gate_tests)
-    im2_add_test_group(iron_man_2_offline_save_group iron_man_2_offline_save_tests)
+    im2_add_test_group(iron_man_2_offline_save_group iron_man_2_offline_save_tests
+        iron_man_2_saves_profiles_achievements_tests)
+    im2_add_test_group(iron_man_2_saves_profiles_achievements_group iron_man_2_saves_profiles_achievements_tests)
     im2_add_test_group(iron_man_2_runtime_memory_group iron_man_2_physical_heap_stress)
     im2_add_test_group(iron_man_2_gpu_stability_group iron_man_2_gpu_stability_tests)
     im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)

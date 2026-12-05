@@ -37,6 +37,8 @@ void DrawHeader(const rex::ui::AchievementsStyle& style, const AchievementSummar
   ImGui::PopStyleColor();
   ImGui::SameLine();
   ImGui::TextColored(style.badge_gamerscore, "%dG / %dG", summary.earned_gamerscore, summary.total_gamerscore);
+  ImGui::SameLine();
+  ImGui::TextDisabled("%d%%", UnlockPercent(summary));
 
   const float fraction =
       summary.total > 0 ? static_cast<float>(summary.unlocked) / static_cast<float>(summary.total) : 0.0f;

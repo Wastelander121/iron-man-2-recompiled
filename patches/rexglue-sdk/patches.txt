@@ -143,3 +143,4 @@
 0188-d3d12-ui-present-timing.windows.patch          windows        rexruntime               iron-man-2 pair:0187
 0189-vulkan-ui-present-timing.linux.patch            linux          rexruntime               iron-man-2 pair:0187
 0190-display-configuration-generation.patch       windows,linux  rexruntime               iron-man-2 shared
+0191-xam-content-replace-keeps-previous.patch   windows,linux  rexruntime               iron-man-2 shared

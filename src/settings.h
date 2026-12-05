@@ -21,6 +21,7 @@ REXCVAR_DECLARE(bool, iron_man_2_skip_launcher);
 REXCVAR_DECLARE(bool, iron_man_2_show_fps);
 REXCVAR_DECLARE(bool, iron_man_2_show_render_resolution);
 REXCVAR_DECLARE(bool, iron_man_2_show_frame_counter);
+REXCVAR_DECLARE(bool, iron_man_2_achievement_notifications);
 REXCVAR_DECLARE(bool, detailed_logging);
 REXCVAR_DECLARE(std::string, iron_man_2_graphics_adapter);
 REXCVAR_DECLARE(int32_t, iron_man_2_launcher_x);

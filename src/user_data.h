@@ -9,8 +9,7 @@ namespace iron_man_2 {
 
 enum class UserDataOutcome {
   kPortable,             // <port folder>/user_data
-  kMigrated,             // the system folder was moved into <port folder>/user_data
-  kMigratedLegacyKept,   // migrated, but the system folder could not be removed
+  kMigrated,             // the system folder was copied into <port folder>/user_data and is kept
   kBothExist,            // portable data selected; the system folder holds data too and is left alone
   kMigrationFailed,      // the system folder is used for this run and migration is retried at the next start
   kPortableUnavailable,  // <port folder>/user_data cannot be written: the system folder is used for this run
@@ -32,6 +31,9 @@ struct UserDataSelection {
   std::string detail;  // why a failed step failed
 };
 
+// Writes a file, or on Linux a folder, to the disk.
+bool FlushUserDataPath(const std::filesystem::path& path);
+
 // The file system calls a migration makes, replaceable to test failures.
 struct UserDataFileOps {
   std::function<void(const std::filesystem::path&, const std::filesystem::path&, std::error_code&)> rename =
@@ -44,10 +46,11 @@ struct UserDataFileOps {
       };
   std::function<void(const std::filesystem::path&, std::error_code&)> remove_all =
       [](const std::filesystem::path& path, std::error_code& ec) { std::filesystem::remove_all(path, ec); };
+  std::function<bool(const std::filesystem::path&)> flush = FlushUserDataPath;
 };
 
-// Picks the user data root. Data in the system folder moves into <port folder>/user_data before anything reads or
-// writes it; a failed move leaves the system folder untouched and in use.
+// Picks the user data root. Data in the system folder is copied into <port folder>/user_data before anything reads
+// or writes it, and the system folder is never changed; a failed copy leaves it in use.
 UserDataSelection SelectUserData(const UserDataRequest& request, const UserDataFileOps& ops = {});
 
 struct UserDataMessage {

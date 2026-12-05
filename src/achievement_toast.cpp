@@ -9,6 +9,7 @@
 #include <rex/ui/style.h>
 
 #include "localization/ui_text.h"
+#include "settings.h"
 
 namespace iron_man_2 {
 
@@ -20,6 +21,9 @@ AchievementToast::~AchievementToast() = default;
 
 void AchievementToast::Push(const rex::system::AchievementEvent& event) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!filter_.Accept(event.achievement.id, REXCVAR_GET(iron_man_2_achievement_notifications), queue_.size())) {
+    return;
+  }
   queue_.push_back({event, std::chrono::steady_clock::now()});
 }
 

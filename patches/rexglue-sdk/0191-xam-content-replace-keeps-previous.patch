@@ -1,0 +1,727 @@
+CREATE_ALWAYS and TRUNCATE_EXISTING deleted the existing content before the title wrote the new one, so a crash, a
+forced exit or a full disk during the write lost the save that was there. The existing package and its header are now
+set aside as <name>.rex-previous. The last close discards them only when no write, resize, creation or rename inside
+the content failed or came up short and the new content could be flushed to disk; otherwise the earlier content is
+restored and XamContentClose reports ERROR_FUNCTION_FAILED. A title closes its save after a failed write, so the close
+alone does not prove the new content complete. Content that is never closed is restored the next time it is looked
+up, opened or listed, and a restore that is itself cut short is finished by the next one. A reused root, a header that
+cannot be written, deletion and a second mount keep the same rule. File names ending in the reserved suffixes are
+refused. A write the title never issues cannot be detected. Shared.
+
+diff --git a/include/rex/filesystem/devices/host_path_device.h b/include/rex/filesystem/devices/host_path_device.h
+index 48100be..cc23f66 100644
+--- a/include/rex/filesystem/devices/host_path_device.h
++++ b/include/rex/filesystem/devices/host_path_device.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <string>
+ 
+ #include <rex/filesystem/device.h>
+@@ -35,6 +36,9 @@ class HostPathDevice : public Device {
+   // delete+recreate. Opt-in per device: content/save devices set it; game-data
+   // and read-only devices leave it off (see a5c3a963 ghost-file fix).
+   bool allow_share_delete() const { return allow_share_delete_; }
++  // Set once the host refuses or cuts short a write, resize, creation or rename.
++  void NoteWriteFailure() { write_failed_ = true; }
++  bool write_failed() const { return write_failed_; }
+   const std::filesystem::path& host_path() const { return host_path_; }
+ 
+   const std::string& name() const override { return name_; }
+@@ -54,6 +58,7 @@ class HostPathDevice : public Device {
+   std::unique_ptr<Entry> root_entry_;
+   bool read_only_;
+   bool allow_share_delete_;
++  std::atomic<bool> write_failed_{false};
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/system/xam/content_manager.h b/include/rex/system/xam/content_manager.h
+index 949d185..90a13f4 100644
+--- a/include/rex/system/xam/content_manager.h
++++ b/include/rex/system/xam/content_manager.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -23,6 +24,10 @@
+ #include <rex/system/xtypes.h>
+ #include <rex/thread/mutex.h>
+ 
++namespace rex::filesystem {
++class HostPathDevice;
++}
++
+ namespace rex {
+ namespace system {
+ class KernelState;
+@@ -130,11 +135,14 @@ class ContentPackage {
+ 
+   uint32_t GetPackageLicense() const { return license_; }
+ 
++  bool write_failed() const;
++
+  private:
+   KernelState* kernel_state_;
+   std::string root_name_;
+   std::string device_path_;
+   std::filesystem::path package_path_;
++  rex::filesystem::HostPathDevice* device_ = nullptr;
+   XCONTENT_AGGREGATE_DATA content_data_;
+   uint32_t license_ = 0;
+ };
+@@ -156,6 +164,16 @@ class ContentManager {
+                          const XCONTENT_AGGREGATE_DATA& data);
+   X_RESULT OpenContent(const std::string_view root_name, uint64_t xuid,
+                        const XCONTENT_AGGREGATE_DATA& data, uint32_t& content_license);
++  // CREATE_ALWAYS and TRUNCATE_EXISTING: the existing content is set aside rather than deleted. The
++  // last close discards it when every write succeeded and the new content reached the disk; otherwise
++  // it is restored, by that close or by the next lookup of content that was never closed.
++  X_RESULT ReplaceContent(const std::string_view root_name, uint64_t xuid,
++                          const XCONTENT_AGGREGATE_DATA& data);
++  // Releases a root that CREATE_ALWAYS or TRUNCATE_EXISTING reuses without XamContentClose.
++  void ReleaseRootForReplace(const std::string_view root_name, uint64_t xuid,
++                             const XCONTENT_AGGREGATE_DATA& data);
++  // Unmounts content whose creation did not complete and restores what it replaced.
++  void AbandonReplace(const std::string_view root_name);
+   X_RESULT CloseContent(const std::string_view root_name);
+   X_RESULT GetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                                std::vector<uint8_t>* buffer);
+@@ -196,6 +214,20 @@ class ContentManager {
+   ContentPackage* DetachPackage(std::unordered_map<string::string_key_case, ContentPackage*,
+                                                    string::string_key_case::Hash>::iterator it);
+ 
++  struct PendingReplace {
++    std::filesystem::path header;
++    bool failed = false;
++    bool finishing = false;
++  };
++  std::filesystem::path ResolveHeaderPathFor(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) const;
++  bool IsMounted(const std::filesystem::path& package) const;
++  // False while a set-aside copy still waits to be restored.
++  bool RecoverInterruptedReplace(const std::filesystem::path& package,
++                                 const std::filesystem::path& header);
++  bool RestoreSetAside(const std::filesystem::path& package, const std::filesystem::path& header);
++  bool CommitReplace(const std::filesystem::path& package, const std::filesystem::path& header);
++  X_RESULT ReleasePackage(ContentPackage* package);
++
+   KernelState* kernel_state_;
+   std::filesystem::path root_path_;
+ 
+@@ -203,6 +235,7 @@ class ContentManager {
+   rex::thread::global_critical_region global_critical_region_;
+   std::unordered_map<string::string_key_case, ContentPackage*, string::string_key_case::Hash>
+       open_packages_;
++  std::map<std::filesystem::path, PendingReplace> pending_replaces_;
+ };
+ 
+ }  // namespace xam
+diff --git a/src/filesystem/devices/host_path_entry.cpp b/src/filesystem/devices/host_path_entry.cpp
+index 6650400..8932445 100644
+--- a/src/filesystem/devices/host_path_entry.cpp
++++ b/src/filesystem/devices/host_path_entry.cpp
+@@ -59,6 +59,11 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
+   auto file_handle = rex::filesystem::FileHandle::OpenExisting(
+       host_path_, desired_access, static_cast<HostPathDevice*>(device_)->allow_share_delete());
+   if (!file_handle) {
++    if (!(attributes_ & kFileAttributeDirectory) &&
++        (desired_access & (FileAccess::kGenericWrite | FileAccess::kGenericAll |
++                           FileAccess::kFileWriteData | FileAccess::kFileAppendData))) {
++      static_cast<HostPathDevice*>(device_)->NoteWriteFailure();
++    }
+     // TODO(benvanik): pick correct response.
+     return X_STATUS_NO_SUCH_FILE;
+   }
+@@ -80,11 +85,13 @@ bool HostPathEntry::Truncate() {
+       static_cast<HostPathDevice*>(device_)->allow_share_delete());
+   if (file_handle) {
+     if (!file_handle->SetLength(0)) {
++      static_cast<HostPathDevice*>(device_)->NoteWriteFailure();
+       return false;
+     }
+   } else {
+     auto file = rex::filesystem::OpenFile(host_path_, "wb");
+     if (!file) {
++      static_cast<HostPathDevice*>(device_)->NoteWriteFailure();
+       return false;
+     }
+     fclose(file);
+@@ -98,12 +105,17 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
+                                                           uint32_t attributes) {
+   auto full_path = host_path_ / rex::to_path(name);
+   if (attributes & kFileAttributeDirectory) {
+-    if (!std::filesystem::create_directories(full_path)) {
++    std::error_code ec;
++    if (!std::filesystem::create_directories(full_path, ec)) {
++      if (ec) {
++        static_cast<HostPathDevice*>(device_)->NoteWriteFailure();
++      }
+       return nullptr;
+     }
+   } else {
+     auto file = rex::filesystem::OpenFile(full_path, "wb");
+     if (!file) {
++      static_cast<HostPathDevice*>(device_)->NoteWriteFailure();
+       return nullptr;
+     }
+     fclose(file);
+@@ -144,6 +156,7 @@ X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>&
+   if (ec) {
+     REXFS_ERROR("RenameEntryInternal: failed to rename '{}' to '{}': {}",
+                 rex::path_to_utf8(host_path_), rex::path_to_utf8(new_host_path), ec.message());
++    static_cast<HostPathDevice*>(device_)->NoteWriteFailure();
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
+diff --git a/src/filesystem/devices/host_path_file.cpp b/src/filesystem/devices/host_path_file.cpp
+index 4c57a18..5c3571b 100644
+--- a/src/filesystem/devices/host_path_file.cpp
++++ b/src/filesystem/devices/host_path_file.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/host_path_entry.h>
+ #include <rex/filesystem/devices/host_path_file.h>
+ 
+@@ -44,11 +45,12 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
+-  if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
+-    return X_STATUS_SUCCESS;
+-  } else {
+-    return X_STATUS_END_OF_FILE;
++  const bool written =
++      file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written);
++  if (!written || *out_bytes_written < buffer.size()) {
++    static_cast<HostPathDevice*>(entry_->device())->NoteWriteFailure();
+   }
++  return written ? X_STATUS_SUCCESS : X_STATUS_END_OF_FILE;
+ }
+ 
+ X_STATUS HostPathFile::SetLength(size_t length) {
+@@ -58,9 +60,9 @@ X_STATUS HostPathFile::SetLength(size_t length) {
+ 
+   if (file_handle_->SetLength(length)) {
+     return X_STATUS_SUCCESS;
+-  } else {
+-    return X_STATUS_END_OF_FILE;
+   }
++  static_cast<HostPathDevice*>(entry_->device())->NoteWriteFailure();
++  return X_STATUS_END_OF_FILE;
+ }
+ 
+ }  // namespace rex::filesystem
+diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
+index 86c4353..be99f16 100644
+--- a/src/kernel/xam/xam_content.cpp
++++ b/src/kernel/xam/xam_content.cpp
+@@ -146,6 +146,7 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+               license_mask_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+     X_RESULT result = X_ERROR_INVALID_PARAMETER;
+     kDispositionState disposition = kDispositionState::Unknown;
++    bool replace = false;
+     switch (flags & 0xF) {
+       case 1:  // CREATE_NEW
+                // Fail if exists.
+@@ -159,13 +160,9 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+                // Overwrite existing, if any.
+         // Close any existing mount under this root name first.
+         // Games may reuse the same root without explicitly closing.
+-        content_manager->CloseContent(root_name);
+-        if (content_manager->ContentExists(xuid, content_data) &&
+-            content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
+-          result = X_ERROR_ACCESS_DENIED;
+-          break;
+-        }
++        content_manager->ReleaseRootForReplace(root_name, xuid, content_data);
+         disposition = kDispositionState::Create;
++        replace = true;
+         break;
+       case 3:  // OPEN_EXISTING
+                // Open only if exists.
+@@ -188,12 +185,9 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+         if (!content_manager->ContentExists(xuid, content_data)) {
+           result = X_ERROR_PATH_NOT_FOUND;
+         } else {
+-          content_manager->CloseContent(root_name);
+-          if (content_manager->DeleteContent(xuid, content_data) != X_ERROR_SUCCESS) {
+-            result = X_ERROR_ACCESS_DENIED;
+-          } else {
+-            disposition = kDispositionState::Create;
+-          }
++          content_manager->ReleaseRootForReplace(root_name, xuid, content_data);
++          disposition = kDispositionState::Create;
++          replace = true;
+         }
+         break;
+       default:
+@@ -203,9 +197,12 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
+ 
+     uint32_t content_license = 0;
+     if (disposition == kDispositionState::Create) {
+-      result = content_manager->CreateContent(root_name, xuid, content_data);
+-      if (result == X_ERROR_SUCCESS) {
+-        content_manager->WriteContentHeaderFile(xuid, content_data);
++      result = replace ? content_manager->ReplaceContent(root_name, xuid, content_data)
++                       : content_manager->CreateContent(root_name, xuid, content_data);
++      if (result == X_ERROR_SUCCESS &&
++          content_manager->WriteContentHeaderFile(xuid, content_data) != X_ERROR_SUCCESS && replace) {
++        content_manager->AbandonReplace(root_name);
++        result = X_ERROR_ACCESS_DENIED;
+       }
+     } else if (disposition == kDispositionState::Open) {
+       result = content_manager->OpenContent(root_name, xuid, content_data, content_license);
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index 6f094fc..31a071b 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -19,6 +19,7 @@
+ #include <rex/filesystem.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/stfs_container_device.h>
++#include <rex/logging.h>
+ #include <rex/string.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/content_device.h>
+@@ -30,6 +31,11 @@
+ #include <windows.h>
+ #endif
+ 
++#if !defined(_WIN32)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ namespace rex {
+ namespace system {
+ namespace xam {
+@@ -42,8 +48,19 @@ static const char* kGameContentHeaderDirName = "Headers";
+ 
+ static int content_device_id_ = 0;
+ 
++// Set-aside content while a replacement is open, and set-aside content being discarded.
++static constexpr std::string_view kPreviousSuffix = ".rex-previous";
++static constexpr std::string_view kDiscardSuffix = ".rex-discard";
++
++static std::filesystem::path WithSuffix(const std::filesystem::path& path, std::string_view suffix) {
++  auto result = path;
++  result += std::string(suffix);
++  return result;
++}
++
+ static bool IsSafeContentFileName(std::string_view name) {
+-  if (name.empty() || name == "." || name == "..") {
++  if (name.empty() || name == "." || name == ".." || name.ends_with(kPreviousSuffix) ||
++      name.ends_with(kDiscardSuffix)) {
+     return false;
+   }
+   for (unsigned char c : name) {
+@@ -54,6 +71,63 @@ static bool IsSafeContentFileName(std::string_view name) {
+   return true;
+ }
+ 
++static bool FlushToDisk(const std::filesystem::path& path) {
++#if defined(_WIN32)
++  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE,
++                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (file == INVALID_HANDLE_VALUE) {
++    return false;
++  }
++  const bool flushed = FlushFileBuffers(file) != 0;
++  return CloseHandle(file) != 0 && flushed;
++#else
++  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (file < 0) {
++    return false;
++  }
++  const bool flushed = fsync(file) == 0;
++  return close(file) == 0 && flushed;
++#endif
++}
++
++// Whether everything a replacement wrote is on the disk, so that the set-aside copy may go.
++static bool FlushContent(const std::filesystem::path& package, const std::filesystem::path& header) {
++  std::error_code ec;
++  for (std::filesystem::recursive_directory_iterator it(package, ec), end; !ec && it != end;
++       it.increment(ec)) {
++    std::error_code type_ec;
++    const bool folder = it->is_directory(type_ec);
++    if (type_ec) {
++      return false;
++    }
++#if defined(_WIN32)
++    if (folder) {
++      continue;
++    }
++#else
++    static_cast<void>(folder);
++#endif
++    if (!FlushToDisk(it->path())) {
++      return false;
++    }
++  }
++  if (ec) {
++    return false;
++  }
++  const bool has_header = std::filesystem::exists(header, ec);
++  if (ec || (has_header && !FlushToDisk(header))) {
++    return false;
++  }
++#if !defined(_WIN32)
++  if (!FlushToDisk(package) || !FlushToDisk(package.parent_path()) ||
++      (has_header && !FlushToDisk(header.parent_path()))) {
++    return false;
++  }
++#endif
++  return true;
++}
++
+ static bool ReplaceFileAtomically(const std::filesystem::path& temp_path,
+                                   const std::filesystem::path& dest_path) {
+ #if defined(_WIN32)
+@@ -80,6 +154,7 @@ ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view
+   auto device = std::make_unique<rex::filesystem::HostPathDevice>(device_path_, package_path, false,
+                                                                   /*allow_share_delete=*/true);
+   device->Initialize();
++  device_ = device.get();
+   fs->RegisterDevice(std::move(device));
+   fs->RegisterSymbolicLink(root_name_ + ":", device_path_);
+ }
+@@ -90,6 +165,10 @@ ContentPackage::~ContentPackage() {
+   fs->UnregisterDevice(device_path_);
+ }
+ 
++bool ContentPackage::write_failed() const {
++  return device_->write_failed();
++}
++
+ void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path header_path) {
+   if (!std::filesystem::exists(header_path)) {
+     return;
+@@ -179,10 +258,24 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
+   // Search path:
+   // content_root/xuid/title_id/type_name/*
+   auto package_root = ResolvePackageRoot(xuid, content_type, title_id);
++  for (const auto& file_info : rex::filesystem::ListFiles(package_root)) {
++    const std::string name = rex::path_to_utf8(file_info.name);
++    std::error_code ec;
++    if (name.ends_with(kDiscardSuffix)) {
++      std::filesystem::remove_all(package_root / file_info.name, ec);
++    } else if (name.ends_with(kPreviousSuffix)) {
++      const std::string base = name.substr(0, name.size() - kPreviousSuffix.size());
++      if (IsSafeContentFileName(base)) {
++        RecoverInterruptedReplace(package_root / rex::to_path(base),
++                                  ResolvePackageHeaderPath(base, xuid, title_id, content_type));
++      }
++    }
++  }
+   auto file_infos = rex::filesystem::ListFiles(package_root);
+   for (const auto& file_info : file_infos) {
+-    if (file_info.type != rex::filesystem::FileInfo::Type::kDirectory) {
+-      // Directories only.
++    if (file_info.type != rex::filesystem::FileInfo::Type::kDirectory ||
++        !IsSafeContentFileName(rex::path_to_utf8(file_info.name))) {
++      // Directories only, and never set-aside content.
+       continue;
+     }
+ 
+@@ -222,10 +315,205 @@ bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA&
+     return false;
+   }
+   auto path = ResolvePackagePath(xuid, data);
++  // Content that still waits to be restored exists, so that nothing is created over it.
++  if (!RecoverInterruptedReplace(path, ResolveHeaderPathFor(xuid, data))) {
++    return true;
++  }
+   std::error_code ec;
+   return std::filesystem::exists(path, ec) && !ec;
+ }
+ 
++std::filesystem::path ContentManager::ResolveHeaderPathFor(uint64_t xuid,
++                                                           const XCONTENT_AGGREGATE_DATA& data) const {
++  uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
++  return ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
++}
++
++bool ContentManager::IsMounted(const std::filesystem::path& package) const {
++  return std::any_of(open_packages_.cbegin(), open_packages_.cend(), [&package](const auto& content) {
++    return content.second->package_path() == package;
++  });
++}
++
++bool ContentManager::RecoverInterruptedReplace(const std::filesystem::path& package,
++                                               const std::filesystem::path& header) {
++  auto global_lock = global_critical_region_.Acquire();
++  return pending_replaces_.count(package) != 0 || RestoreSetAside(package, header);
++}
++
++// Only the set-aside copy is known to be complete. Wherever this stops, a later call finishes it.
++bool ContentManager::RestoreSetAside(const std::filesystem::path& package,
++                                     const std::filesystem::path& header) {
++  const auto previous = WithSuffix(package, kPreviousSuffix);
++  std::error_code ec;
++  if (!std::filesystem::is_directory(previous, ec)) {
++    return true;
++  }
++  const auto discard = WithSuffix(package, kDiscardSuffix);
++  std::filesystem::remove_all(discard, ec);
++  if (std::filesystem::exists(package, ec)) {
++    std::filesystem::rename(package, discard, ec);
++    if (ec) {
++      REXSYS_WARN("ContentManager: cannot set aside the unfinished {}: {}", rex::path_to_utf8(package),
++                  ec.message());
++      return false;
++    }
++  }
++  // The header goes back first: the set-aside folder marks the recovery as unfinished until the end.
++  const auto previous_header = WithSuffix(header, kPreviousSuffix);
++  if (std::filesystem::exists(previous_header, ec) && !ReplaceFileAtomically(previous_header, header)) {
++    REXSYS_WARN("ContentManager: cannot restore the header of {}", rex::path_to_utf8(package));
++    return false;
++  }
++  std::filesystem::rename(previous, package, ec);
++  if (ec) {
++    REXSYS_WARN("ContentManager: cannot restore {}: {}", rex::path_to_utf8(package), ec.message());
++    return false;
++  }
++  std::filesystem::remove_all(discard, ec);
++  REXSYS_WARN("ContentManager: the earlier content of {} was restored", rex::path_to_utf8(package));
++  return true;
++}
++
++// The rename is the commit: a set-aside copy that is only half deleted is never restored.
++bool ContentManager::CommitReplace(const std::filesystem::path& package,
++                                   const std::filesystem::path& header) {
++  const auto previous = WithSuffix(package, kPreviousSuffix);
++  const auto discard = WithSuffix(package, kDiscardSuffix);
++  std::error_code ec;
++  if (std::filesystem::exists(previous, ec)) {
++    std::filesystem::remove_all(discard, ec);
++    std::filesystem::rename(previous, discard, ec);
++    if (ec) {
++      REXSYS_WARN("ContentManager: cannot discard the earlier {}: {}", rex::path_to_utf8(package),
++                  ec.message());
++      return false;
++    }
++#if !defined(_WIN32)
++    if (!FlushToDisk(package.parent_path())) {
++      REXSYS_WARN("ContentManager: cannot flush the folder of {}", rex::path_to_utf8(package));
++    }
++#endif
++  }
++  std::filesystem::remove_all(discard, ec);
++  std::filesystem::remove(WithSuffix(header, kPreviousSuffix), ec);
++  return true;
++}
++
++X_RESULT ContentManager::ReleasePackage(ContentPackage* package) {
++  const std::filesystem::path path = package->package_path();
++  const bool write_failed = package->write_failed();
++  delete package;
++  std::filesystem::path header;
++  bool complete = false;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    auto it = pending_replaces_.find(path);
++    if (it == pending_replaces_.end()) {
++      return X_ERROR_SUCCESS;
++    }
++    it->second.failed |= write_failed;
++    if (it->second.finishing || IsMounted(path)) {
++      return X_ERROR_SUCCESS;
++    }
++    it->second.finishing = true;
++    header = it->second.header;
++    complete = !it->second.failed;
++  }
++  // The flush runs without the global lock; the pending entry keeps others away from the content.
++  complete = complete && FlushContent(path, header);
++  auto global_lock = global_critical_region_.Acquire();
++  pending_replaces_.erase(path);
++  if (complete && CommitReplace(path, header)) {
++    return X_ERROR_SUCCESS;
++  }
++  REXSYS_WARN("ContentManager: {} was not saved completely", rex::path_to_utf8(path));
++  RestoreSetAside(path, header);
++  return X_ERROR_FUNCTION_FAILED;
++}
++
++X_RESULT ContentManager::ReplaceContent(const std::string_view root_name, uint64_t xuid,
++                                        const XCONTENT_AGGREGATE_DATA& data) {
++  if (!IsSafeContentFileName(data.file_name())) {
++    return X_ERROR_INVALID_PARAMETER;
++  }
++  const auto package = ResolvePackagePath(xuid, data);
++  const auto header = ResolveHeaderPathFor(xuid, data);
++  auto global_lock = global_critical_region_.Acquire();
++  if (IsContentOpen(data) || pending_replaces_.count(package)) {
++    return X_ERROR_ACCESS_DENIED;
++  }
++  if (open_packages_.count(string::string_key_case(root_name))) {
++    return X_ERROR_ALREADY_EXISTS;
++  }
++  if (!RestoreSetAside(package, header)) {
++    return X_ERROR_ACCESS_DENIED;
++  }
++  std::error_code ec;
++  if (!std::filesystem::exists(package, ec)) {
++    return ec ? X_ERROR_ACCESS_DENIED : CreateContent(root_name, xuid, data);
++  }
++  const auto previous = WithSuffix(package, kPreviousSuffix);
++  const auto previous_header = WithSuffix(header, kPreviousSuffix);
++  std::filesystem::remove_all(WithSuffix(package, kDiscardSuffix), ec);
++  // A header left over from an earlier replacement must not pass for the one set aside now.
++  std::filesystem::remove(previous_header, ec);
++  std::filesystem::rename(package, previous, ec);
++  if (ec) {
++    REXSYS_WARN("ContentManager: cannot set aside {}: {}", rex::path_to_utf8(package), ec.message());
++    return X_ERROR_ACCESS_DENIED;
++  }
++  if (std::filesystem::exists(header, ec)) {
++    std::filesystem::rename(header, previous_header, ec);
++    if (ec) {
++      RestoreSetAside(package, header);
++      return X_ERROR_ACCESS_DENIED;
++    }
++  }
++  const X_RESULT result = CreateContent(root_name, xuid, data);
++  if (result != X_ERROR_SUCCESS) {
++    RestoreSetAside(package, header);
++    return result;
++  }
++  pending_replaces_[package] = {header};
++  return X_ERROR_SUCCESS;
++}
++
++void ContentManager::ReleaseRootForReplace(const std::string_view root_name, uint64_t xuid,
++                                           const XCONTENT_AGGREGATE_DATA& data) {
++  const auto package = ResolvePackagePath(xuid, data);
++  bool unclosed = false;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    auto it = open_packages_.find(string::string_key_case(root_name));
++    unclosed = it != open_packages_.end() && it->second->package_path() == package &&
++               pending_replaces_.count(package);
++  }
++  // Replacing content that was never closed keeps the copy set aside before it.
++  if (unclosed) {
++    AbandonReplace(root_name);
++  } else {
++    CloseContent(root_name);
++  }
++}
++
++void ContentManager::AbandonReplace(const std::string_view root_name) {
++  ContentPackage* package = nullptr;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    auto it = open_packages_.find(string::string_key_case(root_name));
++    if (it == open_packages_.end()) {
++      return;
++    }
++    auto pending = pending_replaces_.find(it->second->package_path());
++    if (pending != pending_replaces_.end()) {
++      pending->second.failed = true;
++    }
++    package = DetachPackage(it);
++  }
++  ReleasePackage(package);
++}
++
+ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGATE_DATA data,
+                                                 uint32_t license_mask) {
+   if (!IsSafeContentFileName(data.file_name())) {
+@@ -358,6 +646,16 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t
+   }
+ 
+   auto package_path = ResolvePackagePath(xuid, data);
++  if (!RecoverInterruptedReplace(package_path, ResolveHeaderPathFor(xuid, data))) {
++    return X_ERROR_ACCESS_DENIED;
++  }
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    auto pending = pending_replaces_.find(package_path);
++    if (pending != pending_replaces_.end() && pending->second.finishing) {
++      return X_ERROR_ACCESS_DENIED;
++    }
++  }
+   std::error_code ec;
+   if (!std::filesystem::exists(package_path, ec) || ec) {
+     return X_ERROR_FILE_NOT_FOUND;
+@@ -366,8 +664,7 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t
+   if (!package) {
+     return X_ERROR_FILE_NOT_FOUND;
+   }
+-  package->LoadPackageLicenseMask(ResolvePackageHeaderPath(
+-      data.file_name(), xuid, kernel_state_->title_id(), data.content_type));
++  package->LoadPackageLicenseMask(ResolveHeaderPathFor(xuid, data));
+   content_license = package->GetPackageLicense();
+ 
+   {
+@@ -391,8 +688,7 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
+     }
+     package = DetachPackage(it);
+   }
+-  delete package;
+-  return X_ERROR_SUCCESS;
++  return ReleasePackage(package);
+ }
+ 
+ X_RESULT ContentManager::GetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+@@ -482,8 +778,13 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
+       ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
+   std::error_code ec2;
+   bool header_removed = std::filesystem::remove(header_path, ec2);
++  // Last: a deletion cut short leaves the set-aside copy to be restored, not unfinished content.
++  const bool set_aside = std::filesystem::exists(WithSuffix(package_path, kPreviousSuffix), ec2);
++  if (!CommitReplace(package_path, header_path)) {
++    return X_ERROR_ACCESS_DENIED;
++  }
+ 
+-  if (dir_removed > 0 || header_removed) {
++  if (dir_removed > 0 || header_removed || set_aside) {
+     return X_ERROR_SUCCESS;
+   }
+   return X_ERROR_FILE_NOT_FOUND;
+@@ -499,8 +800,7 @@ X_RESULT ContentManager::UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_
+     }
+     package = DetachPackage(it);
+   }
+-  delete package;
+-  return X_ERROR_SUCCESS;
++  return ReleasePackage(package);
+ }
+ 
+ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
+@@ -514,6 +814,7 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
+     auto global_lock = global_critical_region_.Acquire();
+     auto it = FindOpenPackageByData(data);
+     if (it != open_packages_.end()) {
++      pending_replaces_.erase(it->second->package_path());
+       package = DetachPackage(it);
+     }
+   }
+@@ -535,8 +836,12 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
+ 
+   std::error_code ec2;
+   bool header_removed = std::filesystem::remove(header_path, ec2);
++  const bool set_aside = std::filesystem::exists(WithSuffix(package_path, kPreviousSuffix), ec2);
++  if (!CommitReplace(package_path, header_path)) {
++    return X_ERROR_ACCESS_DENIED;
++  }
+ 
+-  if (dir_removed > 0 || header_removed) {
++  if (dir_removed > 0 || header_removed || set_aside) {
+     return X_ERROR_SUCCESS;
+   }
+   return X_ERROR_FILE_NOT_FOUND;

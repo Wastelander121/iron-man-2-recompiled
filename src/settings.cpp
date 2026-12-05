@@ -49,6 +49,8 @@ REXCVAR_DEFINE_BOOL(iron_man_2_show_render_resolution, false, "Iron Man 2",
                     "Show the render resolution in the window title");
 REXCVAR_DEFINE_BOOL(iron_man_2_show_frame_counter, false, "Iron Man 2",
                     "Show the frame counter in the corner (F2 toggles it)");
+REXCVAR_DEFINE_BOOL(iron_man_2_achievement_notifications, true, "Iron Man 2",
+                    "Show a notice when an achievement unlocks (F7 lists the achievements while playing)");
 REXCVAR_DEFINE_STRING(iron_man_2_aspect_ratio, "16:9", "Iron Man 2",
                       "Aspect ratio: only 16:9 is available, any other value is read as 16:9");
 REXCVAR_DEFINE_STRING(iron_man_2_language, "en", "Iron Man 2", "Game language, applied at startup");
@@ -91,6 +93,7 @@ std::vector<std::string> GameSettingKeys() {
       "iron_man_2_show_fps",
       "iron_man_2_show_render_resolution",
       "iron_man_2_show_frame_counter",
+      "iron_man_2_achievement_notifications",
       "detailed_logging",
       "mnk_mode",
       std::string(kButtonPromptsSetting),

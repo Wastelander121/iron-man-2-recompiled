@@ -167,6 +167,78 @@ inline bool StartSelf(const std::vector<std::filesystem::path>& args) {
 #endif
 }
 
+// A child started here and ended only here, through the handle its start returned.
+class OwnedChild {
+ public:
+  explicit OwnedChild(const std::vector<std::filesystem::path>& args) {
+#if defined(_WIN32)
+    started_ = detail::Start(args, true, process_);
+    pid_ = started_ ? process_.dwProcessId : 0;
+#else
+    const pid_t pid = detail::Start(args);
+    started_ = pid > 0;
+    pid_ = started_ ? static_cast<unsigned long>(pid) : 0;
+#endif
+  }
+  OwnedChild(const OwnedChild&) = delete;
+  OwnedChild& operator=(const OwnedChild&) = delete;
+  ~OwnedChild() { Kill(); }
+
+  unsigned long pid() const { return pid_; }
+
+  bool Running() {
+    if (!started_) {
+      return false;
+    }
+#if defined(_WIN32)
+    return WaitForSingleObject(process_.hProcess, 0) == WAIT_TIMEOUT;
+#else
+    int status = 0;
+    if (waitpid(static_cast<pid_t>(pid_), &status, WNOHANG) == 0) {
+      return true;
+    }
+    Forget();
+    return false;
+#endif
+  }
+
+  // Ends the child at once, with no chance to clean up. True when it was still running and is gone.
+  bool Kill() {
+    if (!Running()) {
+      Forget();
+      return false;
+    }
+#if defined(_WIN32)
+    const bool ended = TerminateProcess(process_.hProcess, 1) != FALSE &&
+                       WaitForSingleObject(process_.hProcess, 5000) == WAIT_OBJECT_0;
+#else
+    int status = 0;
+    const pid_t pid = static_cast<pid_t>(pid_);
+    const bool ended = kill(pid, SIGKILL) == 0 && waitpid(pid, &status, 0) == pid;
+#endif
+    Forget();
+    return ended;
+  }
+
+ private:
+  void Forget() {
+    if (!started_) {
+      return;
+    }
+    started_ = false;
+#if defined(_WIN32)
+    CloseHandle(process_.hThread);
+    CloseHandle(process_.hProcess);
+#endif
+  }
+
+  bool started_ = false;
+  unsigned long pid_ = 0;
+#if defined(_WIN32)
+  PROCESS_INFORMATION process_{};
+#endif
+};
+
 // For a process this one did not wait on: true once `pid` has ended.
 inline bool WaitForProcessEnd(unsigned long pid, std::chrono::milliseconds timeout) {
 #if defined(_WIN32)
