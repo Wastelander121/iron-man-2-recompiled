@@ -61,6 +61,7 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "skip_intro.h"
 #include "system_info.h"
 #include "ultrawide_diagnostics.h"
+#include "vulkan_layer_policy.h"
 #include "window_host.h"
 
 namespace iron_man_2 {
@@ -112,11 +113,14 @@ bool HasVerifiedGuest([[maybe_unused]] std::string_view fingerprint) {
 class LauncherHost final : public rex::ReXApp {
  public:
   static std::unique_ptr<rex::ui::WindowedApp> Create(rex::ui::WindowedAppContext& ctx) {
+    layer_policy_changes_ = ApplyVulkanLayerPolicy();
     SetApplicationId();
     return std::unique_ptr<LauncherHost>(new LauncherHost(ctx));
   }
 
  private:
+  static inline std::string layer_policy_changes_;
+
   explicit LauncherHost(rex::ui::WindowedAppContext& ctx) : ReXApp(ctx, "iron_man_2", GuestImage()) {}
 
   void OnConfigurePaths(rex::PathConfig& paths) override {
@@ -170,6 +174,9 @@ class LauncherHost final : public rex::ReXApp {
     };
     REXLOG_INFO("{}", FormatApplicationVersion(identity));
     REXLOG_INFO("{}", FormatBuildIdentity(identity));
+    if (!layer_policy_changes_.empty()) {
+      REXLOG_INFO("Vulkan layers kept out of this process: {}", layer_policy_changes_);
+    }
     REXLOG_INFO("Supported XEX: {} ({} bytes), Title ID {:08X}, Media ID {:08X}, SHA-256 {}",
                 manifest::kXexName, manifest::kXexSize, manifest::kTitleId, manifest::kMediaId,
                 ToHex(manifest::kXexSha256));

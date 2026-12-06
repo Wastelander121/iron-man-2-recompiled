@@ -1,0 +1,27 @@
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 8dc1fed..c6b161e 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -41,6 +41,12 @@ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
+                       "Vulkan render target implementation path")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ 
++REXCVAR_DEFINE_BOOL(vulkan_2_10_10_10_exact, true, "GPU/Vulkan",
++                    "Host render targets: store 2_10_10_10 color as 10:10:10:2, like the Direct3D 12 "
++                    "backend, instead of 8 bits per channel, which loses the guest's 10-bit color "
++                    "and 2-bit alpha")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++
+ // DEFINE_string(
+ //     render_target_path_vulkan, "",
+ //     "Render target emulation path to use on Vulkan.\n"
+@@ -1752,7 +1758,8 @@ VkFormat VulkanRenderTargetCache::GetColorVulkanFormat(
+                                              : VK_FORMAT_R8G8B8A8_UNORM;
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
+-      return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
++      return REXCVAR_GET(vulkan_2_10_10_10_exact) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
++                                                  : VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+       return VK_FORMAT_R16G16B16A16_SFLOAT;

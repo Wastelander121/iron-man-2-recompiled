@@ -44,7 +44,8 @@ add_library(iron_man_2_common_core STATIC
     src/online/random.cpp
     src/system_info.cpp
     src/updater/sha256.cpp
-    src/updater/update_paths.cpp)
+    src/updater/update_paths.cpp
+    src/vulkan_layer_policy.cpp)
 target_include_directories(iron_man_2_common_core PUBLIC src)
 target_link_libraries(iron_man_2_common_core PUBLIC rex::runtime PRIVATE Threads::Threads)
 target_compile_definitions(iron_man_2_common_core PRIVATE "IM2_BUILD_CONFIG=\"$<CONFIG>\"")
@@ -189,6 +190,26 @@ if(BUILD_TESTING)
     target_link_libraries(iron_man_2_gpu_performance_tests PRIVATE rex::runtime Threads::Threads)
     add_test(NAME iron_man_2_gpu_performance_tests COMMAND iron_man_2_gpu_performance_tests)
     set_tests_properties(iron_man_2_gpu_performance_tests PROPERTIES LABELS "gpu-performance" TIMEOUT 180)
+
+    # The Linux pipeline cache helper is compiled from the patch that ships it, as the Linux GPU plugin builds it.
+    set(_vkpc_dir "${CMAKE_CURRENT_BINARY_DIR}/linux-vulkan-parity/include")
+    set(_vkpc_header "${_vkpc_dir}/rex/graphics/vulkan/pipeline_cache_blob.h")
+    set(_vkpc_patch "${PROJECT_SOURCE_DIR}/patches/rexglue-sdk/0196-vulkan-pipeline-cache-validated-persistence.linux.patch")
+    add_custom_command(OUTPUT "${_vkpc_header}"
+        COMMAND "${CMAKE_COMMAND}" "-DPATCH=${_vkpc_patch}" "-DFILE=include/rex/graphics/vulkan/pipeline_cache_blob.h"
+            "-DOUTPUT=${_vkpc_header}" -P "${PROJECT_SOURCE_DIR}/tests/extract_patch_file.cmake"
+        DEPENDS "${_vkpc_patch}" "${PROJECT_SOURCE_DIR}/tests/extract_patch_file.cmake"
+        VERBATIM)
+    add_executable(iron_man_2_linux_vulkan_parity_tests tests/linux_vulkan_parity_tests.cpp src/vulkan_layer_policy.cpp
+        "${_vkpc_header}")
+    target_include_directories(iron_man_2_linux_vulkan_parity_tests PRIVATE src tests "${_vkpc_dir}"
+        "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include" "${IM2_SDK_DIR}/include")
+    target_compile_definitions(iron_man_2_linux_vulkan_parity_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_PATCH_DIR=\"${PROJECT_SOURCE_DIR}/patches/rexglue-sdk\"")
+    target_link_libraries(iron_man_2_linux_vulkan_parity_tests PRIVATE rex::runtime Threads::Threads)
+    add_test(NAME iron_man_2_linux_vulkan_parity_tests COMMAND iron_man_2_linux_vulkan_parity_tests)
+    set_tests_properties(iron_man_2_linux_vulkan_parity_tests PROPERTIES LABELS "linux-vulkan-parity" TIMEOUT 180)
 
     add_executable(iron_man_2_display_timing_tests tests/display_timing_tests.cpp)
     target_include_directories(iron_man_2_display_timing_tests PRIVATE src tests "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include"
@@ -489,7 +510,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;linux-vulkan-parity;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -513,6 +534,7 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
     im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests)
     im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests)
+    im2_add_test_group(iron_man_2_linux_vulkan_parity_group iron_man_2_linux_vulkan_parity_tests)
     im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
         iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
     im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests ${_input_sdl_device_tests})

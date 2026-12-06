@@ -41,11 +41,25 @@ self_test() {
   return "$failed"
 }
 
-is_elf() { [ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ]; }
+is_elf() {
+  local magic
+  magic="$(od -An -N4 -v -tx1 "$1" 2>/dev/null)"
+  [ "${magic// /}" = 7f454c46 ]
+}
 
-# The highest version of one symbol-version family (GLIBC, GLIBCXX or CXXABI) a file names, or nothing.
-highest_version() {  # file family
-  readelf -V -W "$1" 2>/dev/null | grep -oE "Name: $2_[0-9]+(\.[0-9]+)*" | sed "s/^Name: $2_//" | sort -V | tail -1
+# Sets GLIBC_MAX, GLIBCXX_MAX and CXXABI_MAX to the highest version of each symbol-version family a file names.
+collect_versions() {  # file
+  local name family version
+  GLIBC_MAX="" GLIBCXX_MAX="" CXXABI_MAX=""
+  while IFS= read -r name; do
+    family="${name%%_*}"
+    version="${name#*_}"
+    case "$family" in
+      GLIBC) [ -z "$GLIBC_MAX" ] || version_gt "$version" "$GLIBC_MAX" && GLIBC_MAX="$version" ;;
+      GLIBCXX) [ -z "$GLIBCXX_MAX" ] || version_gt "$version" "$GLIBCXX_MAX" && GLIBCXX_MAX="$version" ;;
+      CXXABI) [ -z "$CXXABI_MAX" ] || version_gt "$version" "$CXXABI_MAX" && CXXABI_MAX="$version" ;;
+    esac
+  done < <(readelf -V -W "$1" 2>/dev/null | grep -oE 'Name: (GLIBC|GLIBCXX|CXXABI)_[0-9]+(\.[0-9]+)*' | cut -c7-)
 }
 
 case "${1:-}" in
@@ -65,21 +79,25 @@ have_abi=""
 bundled_cxx=0
 while IFS= read -r -d '' file; do
   [ -L "$file" ] && continue
-  base="$(basename "$file")"
+  base="${file##*/}"
   if [[ "$base" =~ $GLIBC_RUNTIME ]]; then
     echo "  glibc runtime is bundled: $file" >&2
     problems=$((problems + 1))
   fi
   is_elf "$file" || continue
-  soname="$(readelf -d -W "$file" 2>/dev/null | sed -nE 's/.*\(SONAME\).*\[(.*)\].*/\1/p')"
+  soname=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ \(SONAME\).*\[(.*)\] ]]; then soname="${BASH_REMATCH[1]}"; fi
+  done < <(readelf -d -W "$file" 2>/dev/null)
   if [[ -n "$soname" && "$soname" =~ $GLIBC_RUNTIME ]]; then
     echo "  glibc runtime is bundled (SONAME $soname): $file" >&2
     problems=$((problems + 1))
   fi
   checked=$((checked + 1))
-  glibc="$(highest_version "$file" GLIBC)"
-  cxx="$(highest_version "$file" GLIBCXX)"
-  abi="$(highest_version "$file" CXXABI)"
+  collect_versions "$file"
+  glibc="$GLIBC_MAX"
+  cxx="$GLIBCXX_MAX"
+  abi="$CXXABI_MAX"
   printf '  %-14s %-16s %-14s %s\n' "${glibc:+GLIBC_}${glibc:-no glibc}" "${cxx:+GLIBCXX_}${cxx:-}" "${abi:+CXXABI_}${abi:-}" "$file"
   if [ -n "$glibc" ] && version_gt "$glibc" "$MAX_GLIBC"; then
     echo "  $file needs GLIBC_$glibc, above the glibc $MAX_GLIBC baseline" >&2

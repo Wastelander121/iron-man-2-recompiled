@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -19,14 +19,283 @@ function Invoke-Check([string]$Name, [scriptblock]$Body) {
     try {
         & $Body
     } catch {
-        Write-Host $_.Exception.Message -ForegroundColor Red
-        $status = 'FAIL'
+        $message = $_.Exception.Message
+        if ($message -cmatch '^(BLOCKED_BY_ENVIRONMENT|NOT RUN):') {
+            Write-Host $message -ForegroundColor Yellow
+            $status = $Matches[1]
+        } else {
+            Write-Host $message -ForegroundColor Red
+            $status = 'FAIL'
+        }
     }
     $clock.Stop()
     $Results.Add([pscustomobject]@{ Check = $Name; Status = $status; Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 2) })
 }
 
 $WorkerDir = Join-Path $Root 'server/iron-man-2-bug-reports'
+
+# Like Invoke-Bounded, with the output captured; the exit code and the text are returned. Only this process tree is stopped.
+function Invoke-Captured([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds) {
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-captured-" + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $scratch)
+    try {
+        $stdout = Join-Path $scratch 'out.txt'
+        $stderr = Join-Path $scratch 'err.txt'
+        $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } })
+        $process = Start-Process -FilePath $File -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -PassThru -NoNewWindow `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $null = $process.Handle
+        if (-not $process.WaitForExit($Seconds * 1000)) {
+            try { $process.Kill($true) } catch { }
+            [void]$process.WaitForExit(5000)
+            throw "$([IO.Path]::GetFileName($File)) did not finish within $Seconds s and was stopped"
+        }
+        $process.WaitForExit()
+        $text = ''
+        foreach ($file in $stdout, $stderr) {
+            if (Test-Path -LiteralPath $file) { $text += [string](Get-Content -LiteralPath $file -Raw -Encoding UTF8) + "`n" }
+        }
+        return @{ ExitCode = $process.ExitCode; Output = $text }
+    } finally {
+        Remove-OwnScratch $scratch 'im2-captured-'
+    }
+}
+
+# Git's own bash, never the WSL launcher in the Windows folder.
+function Get-ProjectBash {
+    if ($env:OS -ne 'Windows_NT') {
+        $found = Get-Command bash -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) { return $found.Source }
+        return $null
+    }
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $git) { return $null }
+    $gitRoot = Split-Path (Split-Path $git.Source -Parent) -Parent
+    foreach ($candidate in (Join-Path $gitRoot 'bin\bash.exe'), (Join-Path $gitRoot 'usr\bin\bash.exe')) {
+        if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and $candidate -notmatch '\\(Windows|WindowsApps)\\') { return $candidate }
+    }
+    return $null
+}
+
+function ConvertTo-PosixArgument([string]$Path) {
+    return ([IO.Path]::GetFullPath($Path)) -replace '\\', '/'
+}
+
+$script:LinuxScratch = $null
+$script:LinuxPreparedDir = $null
+
+# The Linux and the Windows patch series applied, in order, on a clean copy of the pinned baseline, in a folder of this run.
+function Initialize-PreparedSdkTrees {
+    $baseline = Read-RuntimeBaseline
+    $source = Join-Path $Root 'out/rexglue-sdk-src'
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $tar = Get-Command tar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $git -or -not $tar) { throw 'BLOCKED_BY_ENVIRONMENT: git and tar are required to prepare the baseline trees.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $source '.git'))) {
+        throw 'BLOCKED_BY_ENVIRONMENT: out/rexglue-sdk-src (the pinned ReXGlue clone) is absent; nothing is downloaded.'
+    }
+    $safe = ConvertTo-PosixArgument $source
+    $kind = Invoke-Captured $git.Source @('-c', "safe.directory=$safe", '-C', $source, 'cat-file', '-t', $baseline.SDK_COMMIT) $Root 60
+    if ($kind.ExitCode -or $kind.Output.Trim() -ne 'commit') { throw "BLOCKED_BY_ENVIRONMENT: the pinned baseline commit $($baseline.SDK_COMMIT) is not in out/rexglue-sdk-src." }
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-linux-prepared-" + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $scratch)
+    $script:LinuxScratch = $scratch
+    foreach ($platform in 'linux', 'windows') {
+        $tree = Join-Path $scratch $platform
+        [void](New-Item -ItemType Directory -Path $tree)
+        $archive = Join-Path $scratch "$platform.tar"
+        $code = Invoke-Bounded $git.Source @('-c', "safe.directory=$safe", '-C', $source, 'archive', '--format=tar', '-o', $archive,
+            $baseline.SDK_COMMIT, 'src', 'include', 'cmake', 'CMakeLists.txt', 'resources', 'tests') $Root 180
+        if ($code) { throw "git archive of the baseline exited with $code" }
+        $code = Invoke-Bounded $tar.Source @('-xf', $archive, '-C', $tree) $Root 180
+        if ($code) { throw "tar exited with $code" }
+        Remove-Item -LiteralPath $archive -Force
+        $applied = 0
+        foreach ($patch in Get-RuntimePatchFiles $platform) {
+            $result = Invoke-Captured $git.Source @('-C', $tree, 'apply', '--whitespace=nowarn', $patch.FullName) $tree 60
+            if ($result.ExitCode) { throw "$($patch.Name) does not apply to the $platform series on the baseline:`n$($result.Output)" }
+            ++$applied
+        }
+        Write-Host "$platform series: $applied patches applied in order on the baseline $($baseline.SDK_COMMIT.Substring(0, 8))"
+    }
+    $script:LinuxPreparedDir = Join-Path $scratch 'linux'
+}
+
+# The release policy and the glibc gate of the AppDir, run against synthetic AppDirs and ELF files in a folder of this run.
+function Test-LinuxAppDirGates {
+    $bash = Get-ProjectBash
+    if (-not $bash) { throw 'BLOCKED_BY_ENVIRONMENT: no POSIX shell (Git for Windows bash) was found; the WSL launcher is never used.' }
+    $tools = Get-Command readelf -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $tools) { throw 'BLOCKED_BY_ENVIRONMENT: readelf (binutils) is not on PATH.' }
+    $fixtureTool = Join-Path $BuildDir $(if ($env:OS -eq 'Windows_NT') { 'iron_man_2_linux_vulkan_parity_tests.exe' } else { 'iron_man_2_linux_vulkan_parity_tests' })
+    if (-not (Test-Path -LiteralPath $fixtureTool -PathType Leaf)) { throw 'The fixture writer was not built.' }
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-appdir-gates-" + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $scratch)
+    try {
+        $made = Invoke-Captured $fixtureTool @('--write-fixtures', $scratch) $Root 60
+        if ($made.ExitCode) { throw "The fixture writer exited with $($made.ExitCode):`n$($made.Output)" }
+        $glibcGate = ConvertTo-PosixArgument (Join-Path $PSScriptRoot 'check-glibc-baseline.sh')
+        $appDirGate = ConvertTo-PosixArgument (Join-Path $PSScriptRoot 'check-appdir.sh')
+        $self = Invoke-Captured $bash @($glibcGate, '--self-test') $Root 60
+        if ($self.ExitCode) { throw "check-glibc-baseline.sh --self-test exited with $($self.ExitCode):`n$($self.Output)" }
+
+        $expectations = @{
+            'missing-program' = 'missing: usr/bin/iron_man_2'
+            'missing-gpu-plugin' = 'missing: usr/bin/librexgpu-xenos.so'
+            'missing-licenses' = 'missing: usr/share/doc/iron_man_2/THIRD-PARTY-LICENSES-LINUX.txt'
+            'missing-icon' = 'is not in the AppDir root'
+            'missing-hicolor-icon' = 'missing: usr/share/icons/hicolor/256x256/apps/iron_man_2.png'
+            'icon-not-png' = 'iron_man_2.png is not a PNG file'
+            'icon-wrong-size' = 'usr/share/icons/hicolor/256x256/apps/iron_man_2.png is 128x128, not 256x256'
+            'icon-not-square' = '.DirIcon is 256x192, not 256x256'
+            'icon-sixteen-bit' = 'iron_man_2.png is not an 8-bit RGB or RGBA PNG'
+            'icon-palette' = 'iron_man_2.png is not an 8-bit RGB or RGBA PNG'
+            'wrong-wm-class' = 'StartupWMClass'
+            'game-executable' = 'forbidden name: usr/bin/default.xex'
+            'game-folder' = 'forbidden name: usr/bin/game'
+            'iso-image' = 'forbidden file type: usr/share/disc.iso'
+            'title-update' = 'forbidden file type: usr/share/update.xexp'
+            'user-data' = 'forbidden name: usr/bin/user_data'
+            'profiles-and-achievements' = 'forbidden name: usr/bin/profiles'
+            'logs-and-dumps' = 'forbidden file type: usr/bin/crash.dmp'
+            'caches' = 'forbidden name: usr/bin/cache'
+            'settings-file' = 'forbidden name: usr/bin/settings.toml'
+            'renderdoc-library' = 'RenderDoc or Vulkan layer file: usr/lib/librenderdoc.so'
+            'validation-layer' = 'RenderDoc or Vulkan layer file: usr/lib/libVkLayer_khronos_validation.so'
+            'layer-manifest' = 'RenderDoc or Vulkan layer file: usr/share/vulkan/implicit_layer.d'
+            'links-renderdoc' = 'links RenderDoc'
+            'windows-binary' = 'Windows binary: usr/bin/tool.bin'
+            'xbox-package' = 'Xbox 360 package: usr/share/pack.bin'
+            'temporary-diagnostics' = 'DEBUG_SAULO'
+            'developer-path' = 'local path in file: usr/share/build-info.txt'
+            'unexpected-root-entry' = 'unexpected root entry: extras'
+            'absolute-runpath' = 'not relative to $ORIGIN'
+            'mixed-runpath' = "RUNPATH entry '/opt/local/lib'"
+            'program-without-runpath' = 'usr/bin/iron_man_2 has no RUNPATH'
+            'glibc-too-new' = 'needs GLIBC_2.35, above the glibc 2.31 baseline'
+            'glibc-runtime-bundled' = 'glibc runtime is bundled'
+            'bundled-cxx-too-old' = 'the bundled libstdc++ provides GLIBCXX_3.4.28'
+        }
+        $rows = @(Get-Content -LiteralPath (Join-Path $scratch 'manifest.tsv') -Encoding UTF8 | Where-Object { $_ })
+        $good = 0
+        $refused = 0
+        $logs = Join-Path $scratch 'logs'
+        [void](New-Item -ItemType Directory -Path $logs)
+        $running = @()
+        $finished = @{}
+        $collect = {
+            param($entry)
+            $entry.Process.WaitForExit()
+            $text = ''
+            foreach ($file in $entry.Out, $entry.Err) {
+                if (Test-Path -LiteralPath $file) { $text += [string](Get-Content -LiteralPath $file -Raw -Encoding UTF8) + "`n" }
+            }
+            $finished[$entry.Name] = @{ ExitCode = $entry.Process.ExitCode; Output = $text }
+        }
+        $deadlineSeconds = 120
+        $workers = 4
+        try {
+            foreach ($row in $rows) {
+                $fields = $row -split "`t"
+                while (@($running | Where-Object { -not $_.Process.HasExited }).Count -ge $workers) { Start-Sleep -Milliseconds 100 }
+                foreach ($done in @($running | Where-Object { $_.Process.HasExited })) { & $collect $done; $running = @($running | Where-Object { $_ -ne $done }) }
+                $entry = @{ Name = $fields[0]; Out = Join-Path $logs "$($fields[0]).out"; Err = Join-Path $logs "$($fields[0]).err"; Started = Get-Date }
+                $quoted = @($appDirGate, '--forbid-path', '/home/builder', (ConvertTo-PosixArgument $fields[2])) | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }
+                $entry.Process = Start-Process -FilePath $bash -ArgumentList $quoted -WorkingDirectory $Root -PassThru -NoNewWindow `
+                    -RedirectStandardOutput $entry.Out -RedirectStandardError $entry.Err
+                $null = $entry.Process.Handle
+                $running += $entry
+                foreach ($late in $running) {
+                    if (-not $late.Process.HasExited -and ((Get-Date) - $late.Started).TotalSeconds -gt $deadlineSeconds) {
+                        throw "The AppDir fixture '$($late.Name)' did not finish within $deadlineSeconds s."
+                    }
+                }
+            }
+            while ($running.Count) {
+                foreach ($late in $running) {
+                    if (-not $late.Process.HasExited -and ((Get-Date) - $late.Started).TotalSeconds -gt $deadlineSeconds) {
+                        throw "The AppDir fixture '$($late.Name)' did not finish within $deadlineSeconds s."
+                    }
+                }
+                foreach ($done in @($running | Where-Object { $_.Process.HasExited })) { & $collect $done; $running = @($running | Where-Object { $_ -ne $done }) }
+                if ($running.Count) { Start-Sleep -Milliseconds 100 }
+            }
+        } finally {
+            foreach ($left in $running) {
+                if (-not $left.Process.HasExited) { try { $left.Process.Kill($true) } catch { } }
+            }
+        }
+        foreach ($row in $rows) {
+            $fields = $row -split "`t"
+            $name = $fields[0]
+            $result = $finished[$name]
+            if (-not $result) { throw "The AppDir fixture '$name' produced no result." }
+            if ([int]$fields[1] -eq 0) {
+                if ($result.ExitCode) { throw "The AppDir fixture '$name' must pass the policy but exited with $($result.ExitCode):`n$($result.Output)" }
+                ++$good
+            } else {
+                if ($result.ExitCode -ne 1) { throw "The AppDir fixture '$name' must be refused (exit 1) but exited with $($result.ExitCode):`n$($result.Output)" }
+                if (-not $expectations.ContainsKey($name)) { throw "The AppDir fixture '$name' has no expected message." }
+                if (-not $result.Output.Contains($expectations[$name])) { throw "The AppDir fixture '$name' was refused for another reason than '$($expectations[$name])':`n$($result.Output)" }
+                ++$refused
+            }
+        }
+        if ($good -lt 2 -or $refused -ne $expectations.Count) { throw "Unexpected fixture set: $good accepted, $refused refused, $($expectations.Count) expected." }
+        Write-Host "AppDir policy: $good layouts accepted, $refused refused for the expected reason."
+    } finally {
+        Remove-OwnScratch $scratch 'im2-appdir-gates-'
+    }
+}
+
+# AppRun picks the bundled C++ runtime only when the system's lacks GLIBCXX_3.4.32; checked with Git's bash, a stand-in for
+# ldconfig and a stand-in for the program, all in a folder of this run.
+function Test-LinuxAppRunSelection {
+    $bash = Get-ProjectBash
+    if (-not $bash) { throw 'BLOCKED_BY_ENVIRONMENT: no POSIX shell (Git for Windows bash) was found; the WSL launcher is never used.' }
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-apprun-" + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $scratch)
+    $savedPath = $env:PATH
+    $savedLibraryPath = $env:LD_LIBRARY_PATH
+    try {
+        $app = Join-Path $scratch 'app'
+        $fakeBin = Join-Path $scratch 'bin'
+        $system = Join-Path $scratch 'system'
+        foreach ($folder in "$app\usr\bin", "$app\usr\lib", $fakeBin, $system) { [void](New-Item -ItemType Directory -Path $folder) }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        Copy-Item -LiteralPath (Join-Path $Root 'packaging\linux\AppRun') -Destination (Join-Path $app 'AppRun')
+        [IO.File]::WriteAllText((Join-Path $app 'usr\bin\iron_man_2'), "#!/bin/sh`necho `"LD=`${LD_LIBRARY_PATH-unset}`"`necho `"ARGS=`$#:`$1|`$2`"`n", $utf8)
+        [IO.File]::WriteAllText((Join-Path $app 'usr\lib\libstdc++.so.6'), "bundled GLIBCXX_3.4.32`n", $utf8)
+        $systemLibrary = ConvertTo-PosixArgument (Join-Path $system 'libstdc++.so.6')
+        [IO.File]::WriteAllText((Join-Path $fakeBin 'ldconfig'), "#!/bin/sh`nif [ -f `"$systemLibrary`" ]; then echo `"`tlibstdc++.so.6 (libc6,x86-64) => $systemLibrary`"; fi`n", $utf8)
+        $appRun = ConvertTo-PosixArgument (Join-Path $app 'AppRun')
+        $bundled = ConvertTo-PosixArgument (Join-Path $app 'usr\lib')
+        $env:PATH = "$fakeBin;$savedPath"
+        $cases = @(
+            @{ Name = 'a system libstdc++ with GLIBCXX_3.4.32 wins'; Library = "system GLIBCXX_3.4.32`n"; Inherited = $null; Expected = 'LD=unset' }
+            @{ Name = 'a system libstdc++ with GLIBCXX_3.4.32 keeps the inherited path'; Library = "system GLIBCXX_3.4.32`n"; Inherited = '/opt/x'; Expected = 'LD=/opt/x' }
+            @{ Name = 'an older system libstdc++ gets the bundled copy first'; Library = "system GLIBCXX_3.4.28`n"; Inherited = $null; Expected = "LD=$bundled" }
+            @{ Name = 'the bundled copy goes before an inherited path'; Library = "system GLIBCXX_3.4.28`n"; Inherited = '/opt/x'; Expected = "LD=${bundled}:/opt/x" }
+        )
+        foreach ($case in $cases) {
+            [IO.File]::WriteAllText((Join-Path $system 'libstdc++.so.6'), $case.Library, $utf8)
+            if ($null -eq $case.Inherited) { Remove-Item Env:\LD_LIBRARY_PATH -ErrorAction SilentlyContinue } else { $env:LD_LIBRARY_PATH = $case.Inherited }
+            $result = Invoke-Captured $bash @($appRun, 'first argument', 'second') $Root 60
+            if ($result.ExitCode) { throw "AppRun ($($case.Name)) exited with $($result.ExitCode):`n$($result.Output)" }
+            $drive = if ($case.Expected -match '^LD=([A-Za-z]):(/.*)$') { "LD=/$($Matches[1].ToLowerInvariant())$($Matches[2])" } else { $case.Expected }
+            if (-not ($result.Output -split "`r?`n" | Where-Object { $_ -ceq $case.Expected -or $_ -ceq $drive })) {
+                throw "AppRun ($($case.Name)): expected '$($case.Expected)' in:`n$($result.Output)"
+            }
+            if (-not ($result.Output -split "`r?`n" | Where-Object { $_ -ceq 'ARGS=2:first argument|second' })) {
+                throw "AppRun ($($case.Name)) did not pass its arguments through:`n$($result.Output)"
+            }
+        }
+        Write-Host "AppRun library selection: $($cases.Count) cases as expected."
+    } finally {
+        $env:PATH = $savedPath
+        if ($null -eq $savedLibraryPath) { Remove-Item Env:\LD_LIBRARY_PATH -ErrorAction SilentlyContinue } else { $env:LD_LIBRARY_PATH = $savedLibraryPath }
+        Remove-OwnScratch $scratch 'im2-apprun-'
+    }
+}
 
 # Runs a program with a real-time limit, output on the console; the exit code is returned. Only this process tree is stopped.
 function Invoke-Bounded([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds) {
@@ -183,6 +452,7 @@ $CompiledGroups = @(
     @{ Groups = @('SavesProfilesAchievements'); Check = 'Saves, sign-in, profile settings, achievements, user_data migration and offline services'; Target = 'iron_man_2_saves_profiles_achievements_group'; Label = '^saves-profiles-achievements$'; Runtime = $true }
     @{ Groups = @('UpdaterHardening'); Check = 'Updater releases, checksums, downloads, ZIP safety, install transaction, recovery and helper'; Target = 'iron_man_2_updater_hardening_group'; Label = '^updater-hardening$'; Runtime = $true }
     @{ Groups = @('BugReportFeedback'); Check = 'Bug Report client, receipts, messages, player feedback and crash dumps against the Worker protocol on loopback'; Target = 'iron_man_2_bug_report_feedback_group'; Label = '^bug-report-feedback$'; Runtime = $true; Service = $true }
+    @{ Groups = @('LinuxVulkanParity'); Check = 'Vulkan pipeline cache helper, Linux patch contents, prepared Linux tree, RenderDoc policy and AppDir fixtures'; Target = 'iron_man_2_linux_vulkan_parity_group'; Label = '^linux-vulkan-parity$'; Runtime = $true; LinuxTree = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
 $ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
@@ -200,11 +470,19 @@ if ($Selected.Count -or $ReadMedia) {
     }
 }
 
+if ($Group -in 'All', 'LinuxVulkanParity') {
+    Invoke-Check 'Linux and Windows patch series apply in order on the pinned baseline' { Initialize-PreparedSdkTrees }
+}
+
 foreach ($entry in $Selected) {
     Invoke-Check $entry.Check {
         if (-not $CTest) { throw 'Not run: the test build did not succeed.' }
         $service = $null
         try {
+            if ($entry.LinuxTree) {
+                if (-not $script:LinuxPreparedDir) { throw 'NOT RUN: the prepared Linux tree is unavailable, so its source checks cannot run.' }
+                $env:IM2_LINUX_PREPARED_DIR = $script:LinuxPreparedDir
+            }
             if ($entry.Service) {
                 $service = Start-ReportService 420
                 $env:IM2_TEST_REPORT_SERVICE = $service.Url
@@ -214,6 +492,7 @@ foreach ($entry in $Selected) {
             if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
         } finally {
             Remove-Item Env:\IM2_TEST_REPORT_SERVICE -ErrorAction SilentlyContinue
+            Remove-Item Env:\IM2_LINUX_PREPARED_DIR -ErrorAction SilentlyContinue
             Stop-ReportService $service
         }
     }
@@ -229,7 +508,12 @@ if ($ReadMedia) {
     }
 }
 
-if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {
+if ($Group -in 'All', 'LinuxVulkanParity') {
+    Invoke-Check 'Linux AppDir release policy and glibc gate on synthetic AppDirs and ELF files' { Test-LinuxAppDirGates }
+    Invoke-Check 'Linux AppRun selection of the bundled C++ runtime with a stand-in ldconfig and program' { Test-LinuxAppRunSelection }
+}
+
+if ($Group -in 'All', 'Runtime', 'LinuxVulkanParity', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline
@@ -397,6 +681,24 @@ if ($Group -eq 'Launcher') {
     . (Join-Path $PSScriptRoot 'build-common.ps1')
     . (Join-Path $PSScriptRoot 'test-bringup.ps1')
     Invoke-Check 'TRG Launcher patch series' { Test-LauncherSeries $TrgDir }
+}
+
+if ($script:LinuxScratch) { Remove-OwnScratch $script:LinuxScratch 'im2-linux-prepared-' }
+
+if ($Group -eq 'LinuxVulkanParity') {
+    $linuxBuild = Join-Path $Root 'out/build/linux-amd64-release'
+    $bash = Get-ProjectBash
+    if ($env:OS -ne 'Windows_NT' -and $bash -and (Test-Path -LiteralPath (Join-Path $linuxBuild 'iron_man_2') -PathType Leaf)) {
+        Invoke-Check 'Linux ELF symbols (GLIBC, GLIBCXX, CXXABI) and RUNPATH of the real release build' {
+            $files = 'iron_man_2', 'librexruntime.so', 'librexgpu-xenos.so' | ForEach-Object { Join-Path $linuxBuild $_ }
+            $code = Invoke-Bounded $bash (@((Join-Path $PSScriptRoot 'check-glibc-baseline.sh'), '--max', '2.31') + $files) $Root 120
+            if ($code) { throw "check-glibc-baseline.sh exited with $code" }
+        }
+    } else {
+        $Results.Add([pscustomobject]@{ Check = 'Linux ELF symbols (GLIBC, GLIBCXX, CXXABI) and RUNPATH of the real release build'; Status = 'NOT RUN'; Seconds = 0 })
+    }
+    $Results.Add([pscustomobject]@{ Check = 'Linux compilation, linking and runtime (POSIX waits, shared memory, Vulkan, VSync, no-display, AppImage)'; Status = 'NOT RUN'; Seconds = 0 })
+    Write-Host 'LinuxVulkanParity: the checks above that PASS were run on this host. Linux platform approval is NOT granted: the rows marked NOT RUN or BLOCKED_BY_ENVIRONMENT need a Linux build and run.' -ForegroundColor Yellow
 }
 
 $Results | Format-Table -AutoSize

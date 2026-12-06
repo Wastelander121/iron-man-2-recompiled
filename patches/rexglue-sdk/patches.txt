@@ -144,3 +144,9 @@
 0189-vulkan-ui-present-timing.linux.patch            linux          rexruntime               iron-man-2 pair:0187
 0190-display-configuration-generation.patch       windows,linux  rexruntime               iron-man-2 shared
 0191-xam-content-replace-keeps-previous.patch   windows,linux  rexruntime               iron-man-2 shared
+0192-vulkan-occlusion-query-end-pairing.linux.patch        linux          rexgpu-xenos             marvel     vulkan-specific
+0193-vulkan-unchanged-constant-writes.linux.patch          linux          rexgpu-xenos             marvel     pair:0053
+0194-vulkan-float-constant-runs.linux.patch                linux          rexgpu-xenos             marvel     pair:0055
+0195-vulkan-index-buffer-binding-memo.linux.patch          linux          rexgpu-xenos             marvel     vulkan-specific
+0196-vulkan-pipeline-cache-validated-persistence.linux.patch linux          rexgpu-xenos             simpsons   vulkan-specific
+0197-vulkan-2-10-10-10-exact-render-target-format.linux.patch linux      rexgpu-xenos             simpsons   vulkan-specific
