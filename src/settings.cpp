@@ -547,6 +547,7 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
 
   diagnostics.system.os = OsDescription();
   diagnostics.system.cpu = CpuDescription();
+  diagnostics.system.cpu_features = CpuFeatureDescription();
   diagnostics.system.logical_processors = LogicalProcessorCount();
 
   diagnostics.gpu.selected = selected_card;

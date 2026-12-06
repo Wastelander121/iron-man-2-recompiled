@@ -85,6 +85,9 @@ std::vector<std::string> FormatStartupDiagnostics(const StartupDiagnostics& diag
   lines.push_back("Runtime OS: " + diagnostics.system.os);
   lines.push_back("Runtime CPU: " + diagnostics.system.cpu +
                   " | logical processors=" + std::to_string(diagnostics.system.logical_processors));
+  if (!diagnostics.system.cpu_features.empty()) {
+    lines.push_back("Runtime CPU features: " + diagnostics.system.cpu_features);
+  }
 
   std::string gpu = "Runtime GPU: selected=" + diagnostics.gpu.selected + " | resolved=";
   if (diagnostics.gpu.resolved_known && !diagnostics.gpu.resolved.empty()) {

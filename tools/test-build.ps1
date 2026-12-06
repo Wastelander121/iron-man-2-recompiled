@@ -1,7 +1,13 @@
 # Configuration, runtime staging and incremental build shared by the compiled test groups of test.ps1.
-# Requires rexruntime-patch.ps1 and build-common.ps1.
+# Requires rexruntime-patch.ps1, build-common.ps1 and, from test.ps1, Invoke-Tool and the job plan.
 
-$MaxTestBuildJobs = 4
+
+# A CMake command under a real-time limit; its output is shown and counted by Invoke-Tool.
+function Invoke-TestCMake([string]$CMake, [string[]]$Arguments, [string]$What, [int]$Seconds) {
+    $run = Invoke-Tool $CMake $Arguments (Get-Location).Path $Seconds
+    if ($run.TimedOut) { throw "$What did not finish within $Seconds s and was stopped" }
+    if ($run.ExitCode) { throw "$What failed ($($run.ExitCode))" }
+}
 
 function Get-TestPlatform {
     if ($env:OS -eq 'Windows_NT') { return 'win-amd64' }
@@ -52,11 +58,11 @@ function Initialize-TestConfiguration([string]$Root, [string]$BuildDir, $Toolcha
         } else {
             $arguments += '-DCMAKE_C_COMPILER=clang-20', '-DCMAKE_CXX_COMPILER=clang++-20'
         }
-        Invoke-Native 'Test configure' { & $CMake @arguments | Out-Host }
+        Invoke-TestCMake $CMake $arguments 'Test configure' 600
     }
     $cache = Test-TestConfiguration $Root $BuildDir $Toolchain
     if ($cache['BUILD_TESTING'] -ne 'ON') {
-        Invoke-Native 'Test configure' { & $CMake -S $Root -B $BuildDir -DBUILD_TESTING=ON | Out-Host }
+        Invoke-TestCMake $CMake @('-S', $Root, '-B', $BuildDir, '-DBUILD_TESTING=ON') 'Test configure' 600
         $cache = Test-TestConfiguration $Root $BuildDir $Toolchain
     }
     return $cache
@@ -79,7 +85,9 @@ function Sync-TestRuntime([string]$SdkDir, [string]$BuildDir, [string]$Config) {
     return $names
 }
 
-function Assert-TestRuntime([string]$SdkDir, [string]$BuildDir, [string[]]$Names) {
+function Assert-TestRuntime([string]$SdkDir, [string]$BuildDir, [string[]]$Names, [string]$Config = 'RelWithDebInfo') {
+    $mixed = @(Get-MixedRuntimeProblems $BuildDir $Config)
+    if ($mixed.Count) { throw ($mixed -join "`n") }
     foreach ($name in $Names) {
         $expected = Get-FileSha256 (Join-Path $SdkDir "bin/$name")
         $actual = Get-FileSha256 (Join-Path $BuildDir $name)
@@ -110,11 +118,10 @@ function Invoke-TestBuild([string]$Root, [string]$BuildDir, [string[]]$Targets, 
         if ($toolchain) { Write-Host "Compiler: $($toolchain.ClangXX)" }
         $staged = @()
         if ($StageRuntime -and $toolchain) { $staged = @(Sync-TestRuntime $sdk $BuildDir $cache['CMAKE_BUILD_TYPE']) }
-        $plan = Get-BuildJobLimit -AvailableMemoryMB (Get-AvailableMemoryMB) -EnvOverride "$($env:IM2_BUILD_JOBS)"
-        $jobs = [Math]::Min($MaxTestBuildJobs, $plan.Jobs)
+        $jobs = $script:JobPlan.Jobs
         Write-Host "Incremental build of $($Targets -join ', ') with $jobs job(s)"
-        Invoke-Native 'Test build' { & $cmake --build $BuildDir --target @Targets --parallel $jobs | Out-Host }
-        if ($staged.Count) { Assert-TestRuntime $sdk $BuildDir $staged }
+        Invoke-TestCMake $cmake (@('--build', $BuildDir, '--target') + $Targets + @('--parallel', "$jobs")) 'Test build' 1800
+        if ($staged.Count) { Assert-TestRuntime $sdk $BuildDir $staged $cache['CMAKE_BUILD_TYPE'] }
         return $ctest
     } finally {
         Restore-BuildEnvironment $saved

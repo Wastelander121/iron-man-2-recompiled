@@ -1,65 +1,159 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity')]
+    [ArgumentCompleter({
+        param($command, $parameter, $word)
+        'All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening' |
+            Where-Object { $_ -like "$word*" }
+    })]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
     [string]$SdkDir,
-    [string]$TrgDir
+    [string]$TrgDir,
+    [ValidateRange(0, 64)][int]$Jobs = 0,
+    [switch]$Sequential,
+    [switch]$ListGroups,
+    [switch]$Plan
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot -Parent
 $Results = [System.Collections.Generic.List[object]]::new()
+$ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening')
+
+if ($ListGroups) {
+    Write-Host 'Test groups (tools\test.ps1 -Group <name>):'
+    foreach ($name in $ValidGroups) { Write-Host "  $name" }
+    exit 0
+}
+$matched = @($ValidGroups | Where-Object { $_ -ieq $Group })
+if (-not $matched.Count) {
+    Write-Host "Unknown test group '$Group'. Valid groups: $($ValidGroups -join ', ')" -ForegroundColor Red
+    exit 2
+}
+$Group = $matched[0]
+
+. (Join-Path $PSScriptRoot 'build-common.ps1')
+. (Join-Path $PSScriptRoot '_progress.ps1')
+. (Join-Path $PSScriptRoot '_test_history.ps1')
+. (Join-Path $PSScriptRoot '_test_runner.ps1')
+
+$script:Clock = [Diagnostics.Stopwatch]::StartNew()
+$script:StartClock = [datetime]::Now
+$script:Platform = if ($env:OS -eq 'Windows_NT') { 'windows' } else { 'linux' }
+$script:Progress = $null
+$script:History = $null
+$script:PlannedNames = @()
+$script:StepChecks = $null
+$script:Totals = @{ Tests = 0; Checks = 0; Warnings = 0; Compiled = 0; BuildActions = 0 }
+$script:JobPlan = Get-JobPlan -RequestedJobs $Jobs -EnvOverride "$($env:IM2_BUILD_JOBS)" -AvailableMemoryMB (Get-AvailableMemoryMB) -Sequential:$Sequential
+$script:JobEnvironment = Get-JobEnvironment $script:JobPlan
+
+# The steps this group will run, from a plan-only pass of this script in its own process; empty when that pass fails.
+function Get-PlannedStepNames {
+    $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Group', $Group, '-Plan')
+    foreach ($pair in @(@('-BuildDir', $BuildDir), @('-Iso', $Iso), @('-SdkDir', $SdkDir), @('-TrgDir', $TrgDir))) {
+        if ($pair[1]) { $arguments += $pair }
+    }
+    $run = Invoke-Streamed (Get-Process -Id $PID).Path $arguments $Root 90
+    if ($run.TimedOut -or $run.ExitCode) { return @() }
+    return @($run.Lines | Where-Object { $_ -cmatch '^PLAN\|' } | ForEach-Object { $_.Substring(5) } | Select-Object -Unique)
+}
+
+function Write-StepLine([string]$Text, $Color = $null) {
+    if ($script:Progress) { Clear-ProgressLine $script:Progress }
+    if ($Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
+}
+
+function Start-Step([string]$Name) {
+    $step = Get-ProgressGroup $script:Progress $Name
+    if (-not $step) {
+        $step = New-ProgressGroup $Name $script:Platform
+        Add-ProgressGroup $script:Progress $step
+    }
+    $script:StepChecks = $null
+    Start-ProgressGroup $script:Progress $Name $script:Clock.Elapsed.TotalSeconds
+    $step.Detail = "group $Group"
+}
+
+function Complete-Step([string]$Name, [string]$Status) {
+    Clear-ProgressLine $script:Progress
+    Complete-ProgressGroup $script:Progress $Status $script:Clock.Elapsed.TotalSeconds $script:StepChecks $Name
+    $finished = Get-ProgressGroup $script:Progress $Name
+    $null = Add-TimingSample $script:History (Get-TimingKey $script:Platform $Group $Name) $Status $finished.Seconds $script:StepChecks
+    if ($finished.Seconds -ge 30) { $null = Save-TestHistory $script:History }
+    if ($null -ne $script:StepChecks) { $script:Totals.Checks += $script:StepChecks }
+    $Results.Add([pscustomobject]@{ Check = $Name; Status = $Status; Seconds = [Math]::Round($finished.Seconds, 2); Checks = $script:StepChecks })
+}
 
 function Invoke-Check([string]$Name, [scriptblock]$Body) {
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    Write-Host "== $Name"
+    if ($Plan) { $script:PlannedNames += $Name; return }
+    Start-Step $Name
+    Write-StepLine "== $Name"
     $status = 'PASS'
     try {
         & $Body
     } catch {
         $message = $_.Exception.Message
-        if ($message -cmatch '^(BLOCKED_BY_ENVIRONMENT|NOT RUN):') {
-            Write-Host $message -ForegroundColor Yellow
+        if ($message -cmatch '^(BLOCKED_BY_ENVIRONMENT|NOT RUN|SKIP):') {
+            Write-StepLine $message Yellow
             $status = $Matches[1]
         } else {
-            Write-Host $message -ForegroundColor Red
+            Write-StepLine $message Red
             $status = 'FAIL'
         }
     }
-    $clock.Stop()
-    $Results.Add([pscustomobject]@{ Check = $Name; Status = $status; Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 2) })
+    Complete-Step $Name $status
+}
+
+# A step that cannot run on this host or in this configuration: listed with its own state and never counted as PASS.
+function Add-NotRun([string]$Name, [string]$Reason = '') {
+    if ($Plan) { $script:PlannedNames += $Name; return }
+    if ($Reason) { Write-StepLine "NOT RUN: $Name ($Reason)" Yellow }
+    Start-Step $Name
+    Complete-Step $Name 'NOT RUN'
+}
+
+# Runs a program under a real-time limit. Its lines are shown as they arrive and feed the progress line, the test and
+# check counts and the warning count; the progress line is refreshed while it runs. Only this process tree is stopped.
+function Invoke-Tool([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds, [switch]$Quiet) {
+    $onLine = {
+        param($line)
+        $child = ConvertFrom-ChildProgress $line
+        if ($child) {
+            $null = Set-ProgressChecks $script:Progress $script:Clock.Elapsed.TotalSeconds $child.Checks $child.Expected $child.Estimate $child.Detail
+            return
+        }
+        if ($line -match '\bwarning:') { $script:Totals.Warnings++ }
+        if ($line -match '^\[\d+/\d+\] (Building|Linking|Generating|Copying|Running|Creating)') {
+            $script:Totals.BuildActions++
+            if ($Matches[1] -eq 'Building') { $script:Totals.Compiled++ }
+        }
+        if ($line -match 'tests? passed, \d+ tests? failed out of (\d+)') { $script:Totals.Tests += [int]$Matches[1] }
+        if (-not $Quiet) { Write-StepLine $line }
+    }
+    $onTick = { $null = Update-Progress $script:Progress $script:Clock.Elapsed.TotalSeconds }
+    $run = Invoke-Streamed $File $Arguments $WorkingDirectory $Seconds $onLine $onTick $script:JobEnvironment
+    $count = Get-FinalCheckCount $run.Lines
+    if ($null -ne $count) { $script:StepChecks = $count }
+    return $run
+}
+
+# Like Invoke-Tool with the output shown; the exit code is returned and a timeout is an error.
+function Invoke-Bounded([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds) {
+    $run = Invoke-Tool $File $Arguments $WorkingDirectory $Seconds
+    if ($run.TimedOut) { throw "$([IO.Path]::GetFileName($File)) did not finish within $Seconds s and was stopped" }
+    return $run.ExitCode
+}
+
+# Like Invoke-Bounded, with the output captured; the exit code and the text are returned.
+function Invoke-Captured([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds) {
+    $run = Invoke-Tool $File $Arguments $WorkingDirectory $Seconds -Quiet
+    if ($run.TimedOut) { throw "$([IO.Path]::GetFileName($File)) did not finish within $Seconds s and was stopped" }
+    return @{ ExitCode = $run.ExitCode; Output = ($run.Output + "`n") }
 }
 
 $WorkerDir = Join-Path $Root 'server/iron-man-2-bug-reports'
-
-# Like Invoke-Bounded, with the output captured; the exit code and the text are returned. Only this process tree is stopped.
-function Invoke-Captured([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds) {
-    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-captured-" + [Guid]::NewGuid().ToString('N'))
-    [void](New-Item -ItemType Directory -Path $scratch)
-    try {
-        $stdout = Join-Path $scratch 'out.txt'
-        $stderr = Join-Path $scratch 'err.txt'
-        $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } })
-        $process = Start-Process -FilePath $File -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -PassThru -NoNewWindow `
-            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-        $null = $process.Handle
-        if (-not $process.WaitForExit($Seconds * 1000)) {
-            try { $process.Kill($true) } catch { }
-            [void]$process.WaitForExit(5000)
-            throw "$([IO.Path]::GetFileName($File)) did not finish within $Seconds s and was stopped"
-        }
-        $process.WaitForExit()
-        $text = ''
-        foreach ($file in $stdout, $stderr) {
-            if (Test-Path -LiteralPath $file) { $text += [string](Get-Content -LiteralPath $file -Raw -Encoding UTF8) + "`n" }
-        }
-        return @{ ExitCode = $process.ExitCode; Output = $text }
-    } finally {
-        Remove-OwnScratch $scratch 'im2-captured-'
-    }
-}
 
 # Git's own bash, never the WSL launcher in the Windows folder.
 function Get-ProjectBash {
@@ -89,7 +183,8 @@ function Initialize-PreparedSdkTrees {
     $baseline = Read-RuntimeBaseline
     $source = Join-Path $Root 'out/rexglue-sdk-src'
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $tar = Get-Command tar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $systemTar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    $tar = if (Test-Path -LiteralPath $systemTar -PathType Leaf) { [pscustomobject]@{ Source = $systemTar } } else { Get-Command tar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
     if (-not $git -or -not $tar) { throw 'BLOCKED_BY_ENVIRONMENT: git and tar are required to prepare the baseline trees.' }
     if (-not (Test-Path -LiteralPath (Join-Path $source '.git'))) {
         throw 'BLOCKED_BY_ENVIRONMENT: out/rexglue-sdk-src (the pinned ReXGlue clone) is absent; nothing is downloaded.'
@@ -297,20 +392,6 @@ function Test-LinuxAppRunSelection {
     }
 }
 
-# Runs a program with a real-time limit, output on the console; the exit code is returned. Only this process tree is stopped.
-function Invoke-Bounded([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds) {
-    $arguments = @($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
-    $process = Start-Process -FilePath $File -ArgumentList $arguments -WorkingDirectory $WorkingDirectory -PassThru -NoNewWindow
-    $null = $process.Handle
-    if (-not $process.WaitForExit($Seconds * 1000)) {
-        try { $process.Kill($true) } catch { }
-        [void]$process.WaitForExit(5000)
-        throw "$([IO.Path]::GetFileName($File)) did not finish within $Seconds s and was stopped"
-    }
-    $process.WaitForExit()
-    return $process.ExitCode
-}
-
 function Remove-OwnScratch([string]$Path, [string]$Prefix) {
     if ($Path -and (Split-Path -Leaf $Path) -like "$Prefix*" -and
         [IO.Path]::GetFullPath((Split-Path -Parent $Path)).TrimEnd('\', '/') -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') -and
@@ -433,6 +514,41 @@ function Test-WorkerRealDryRun {
     if ($code) { throw "worker.ps1 -Mode DryRun exited with $code against the installed wrangler" }
 }
 
+# The other PowerShell edition on this machine (5.1 beside 7 and the reverse); null when it is not installed.
+function Get-OtherPowerShell {
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $path = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if ($env:OS -eq 'Windows_NT' -and (Test-Path -LiteralPath $path -PathType Leaf)) { return $path }
+        return $null
+    }
+    $found = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.Source }
+    return $null
+}
+
+# A PowerShell test script in its own process, under the current edition and, when asked, the other one. A script reports
+# "<name>: passed (N checks)" and exits 0; its failures are printed as FAIL lines.
+function Invoke-ScriptTest([string]$Relative, [int]$Seconds, [bool]$BothEditions) {
+    $script = Join-Path $Root $Relative
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "The test script $Relative is missing." }
+    $hosts = @([pscustomobject]@{ Path = (Get-Process -Id $PID).Path; Name = "PowerShell $($PSVersionTable.PSVersion)" })
+    if ($BothEditions) {
+        $other = Get-OtherPowerShell
+        if ($other) { $hosts += [pscustomobject]@{ Path = $other; Name = 'the other PowerShell edition' } }
+        else { Write-Host "${Relative}: the other PowerShell edition is not installed; it was not run there." -ForegroundColor Yellow }
+    }
+    $checks = 0
+    foreach ($candidate in $hosts) {
+        Write-Host "-- $Relative under $($candidate.Name)"
+        $run = Invoke-Tool $candidate.Path @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $script) $Root $Seconds
+        if ($run.TimedOut) { throw "$Relative did not finish within $Seconds s and was stopped" }
+        if ($run.ExitCode) { throw "$Relative exited with $($run.ExitCode) under $($candidate.Name)" }
+        if ($run.Output -notmatch 'passed \((\d+) checks\)') { throw "$Relative did not report its checks under $($candidate.Name)" }
+        $checks += [int]$Matches[1]
+    }
+    $script:StepChecks = $checks
+}
+
 $InstallerLabel = if ($Group -eq 'XDVDFS') { '^xdvdfs$' } else { '^installer$' }
 $CompiledGroups = @(
     @{ Groups = 'Installer', 'XDVDFS'; Check = 'Installer and XDVDFS'; Target = 'iron_man_2_installer_group'; Label = $InstallerLabel; Runtime = $false }
@@ -452,11 +568,30 @@ $CompiledGroups = @(
     @{ Groups = @('SavesProfilesAchievements'); Check = 'Saves, sign-in, profile settings, achievements, user_data migration and offline services'; Target = 'iron_man_2_saves_profiles_achievements_group'; Label = '^saves-profiles-achievements$'; Runtime = $true }
     @{ Groups = @('UpdaterHardening'); Check = 'Updater releases, checksums, downloads, ZIP safety, install transaction, recovery and helper'; Target = 'iron_man_2_updater_hardening_group'; Label = '^updater-hardening$'; Runtime = $true }
     @{ Groups = @('BugReportFeedback'); Check = 'Bug Report client, receipts, messages, player feedback and crash dumps against the Worker protocol on loopback'; Target = 'iron_man_2_bug_report_feedback_group'; Label = '^bug-report-feedback$'; Runtime = $true; Service = $true }
+    @{ Groups = @('BuildTestReleaseHardening'); Check = 'Host CPU requirements, release naming and version tests (compiled)'; Target = 'iron_man_2_build_test_release_hardening_group'; Label = '^build-test-release-hardening$'; Runtime = $true }
     @{ Groups = @('LinuxVulkanParity'); Check = 'Vulkan pipeline cache helper, Linux patch contents, prepared Linux tree, RenderDoc policy and AppDir fixtures'; Target = 'iron_man_2_linux_vulkan_parity_group'; Label = '^linux-vulkan-parity$'; Runtime = $true; LinuxTree = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
 $ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
 $CTest = $null
+
+if (-not $Plan) {
+    $script:PlannedNames = @(Get-PlannedStepNames)
+    $script:History = New-TestHistory (Join-Path $Root 'out/test-history/timings.json')
+    $interactive = Test-InteractiveConsole
+    $planned = @($script:PlannedNames | ForEach-Object {
+        $estimate = Get-DurationEstimate $script:History $script:Platform $Group $_
+        New-ProgressGroup $_ $script:Platform $estimate.Seconds $estimate.Known $estimate.Previous
+    })
+    $script:Progress = New-ProgressReporter $planned $script:Clock.Elapsed.TotalSeconds $interactive {
+        param([string]$Text, [bool]$NoNewline)
+        if ($NoNewline) { Write-Host $Text -NoNewline } else { Write-Host $Text }
+    } 0 $script:StartClock
+    $memory = if ($null -ne $script:JobPlan.AvailableMemoryMB) { "$($script:JobPlan.AvailableMemoryMB) MiB free" } else { 'memory unknown' }
+    Write-Host "Group ${Group}: $($planned.Count) step(s) planned. Jobs: $($script:JobPlan.Jobs) ($($script:JobPlan.Source); $memory, $($script:JobPlan.CpuCount) logical CPUs); tests run one at a time."
+    Write-Host $(if ($interactive) { 'Progress: animated line (IM2_TEST_ANIMATE=0 for plain lines)' } else { 'Progress: plain RUNNING lines every 30 s (IM2_TEST_ANIMATE=1 forces the animated line)' }) -ForegroundColor DarkGray
+    if ($script:History.Problem) { Write-Host "Timing history: the file was $($script:History.Problem), so this run starts without it." -ForegroundColor Yellow }
+}
 
 if ($Selected.Count -or $ReadMedia) {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
@@ -488,13 +623,27 @@ foreach ($entry in $Selected) {
                 $env:IM2_TEST_REPORT_SERVICE = $service.Url
                 Write-Host "Loopback report service on $($service.Url)"
             }
-            & $CTest --test-dir $BuildDir -L $entry.Label --output-on-failure --parallel 1 --no-tests=error --timeout 240
-            if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
+            $run = Invoke-Tool $CTest @('--test-dir', $BuildDir, '-L', $entry.Label, '--output-on-failure', '--parallel', '1', '--no-tests=error', '--timeout', '240') $Root 1500
+            if ($run.TimedOut) { throw 'CTest did not finish within 1500 s and was stopped' }
+            if ($run.ExitCode) { throw "CTest exited with $($run.ExitCode)" }
         } finally {
             Remove-Item Env:\IM2_TEST_REPORT_SERVICE -ErrorAction SilentlyContinue
             Remove-Item Env:\IM2_LINUX_PREPARED_DIR -ErrorAction SilentlyContinue
             Stop-ReportService $service
         }
+    }
+}
+
+if ($Group -in 'All', 'BuildTestReleaseHardening') {
+    $hardeningTests = @(
+        @{ Check = 'Runtime workflow: baseline, fingerprint, stamp, stock and stale files, staging and platform independence'; Script = 'tests/runtime_workflow_tests.ps1'; Seconds = 150; Both = $true }
+        @{ Check = 'Incremental build: timestamps, stable partitions, precompiled headers and write-if-changed on isolated fixtures'; Script = 'tests/incremental_build_tests.ps1'; Seconds = 400; Both = $false }
+        @{ Check = 'Codegen and CPU gates: declared, compiled and linked symbols, instruction baseline'; Script = 'tests/codegen_cpu_gate_tests.ps1'; Seconds = 300; Both = $false }
+        @{ Check = 'Test runner: progress, ETA, history, job plan, timeouts and exit codes'; Script = 'tests/test_runner_tests.ps1'; Seconds = 240; Both = $true }
+        @{ Check = 'Release hardening: version, names, SHA-256, content scanner and packaging safety'; Script = 'tests/release_hardening_tests.ps1'; Seconds = 300; Both = $true }
+    )
+    foreach ($entry in $hardeningTests) {
+        Invoke-Check $entry.Check { Invoke-ScriptTest $entry.Script $entry.Seconds $entry.Both }
     }
 }
 
@@ -545,8 +694,7 @@ if ($Group -in 'All', 'Runtime', 'LinuxVulkanParity', 'CpuRuntime', 'GpuPerforma
             if ($LASTEXITCODE) { throw "Runtime verification exited with $LASTEXITCODE" }
         }
     } else {
-        Write-Host 'The project SDK is absent. Installed artifacts could not be checked.'
-        $Results.Add([pscustomobject]@{ Check = 'Installed runtime, GPU plugin and fingerprint'; Status = 'NOT RUN'; Seconds = 0 })
+        Add-NotRun 'Installed runtime, GPU plugin and fingerprint' 'the project SDK is absent'
     }
 }
 
@@ -645,7 +793,7 @@ if ($Group -in 'All', 'Codegen') {
             if ($LASTEXITCODE) { throw "Scanner self-check exited with $LASTEXITCODE" }
         }
     } else {
-        $Results.Add([pscustomobject]@{ Check = 'Discovered functions in the generated sources'; Status = 'NOT RUN'; Seconds = 0 })
+        Add-NotRun 'Discovered functions in the generated sources' 'generated sources are absent'
     }
 }
 
@@ -695,13 +843,33 @@ if ($Group -eq 'LinuxVulkanParity') {
             if ($code) { throw "check-glibc-baseline.sh exited with $code" }
         }
     } else {
-        $Results.Add([pscustomobject]@{ Check = 'Linux ELF symbols (GLIBC, GLIBCXX, CXXABI) and RUNPATH of the real release build'; Status = 'NOT RUN'; Seconds = 0 })
+        Add-NotRun 'Linux ELF symbols (GLIBC, GLIBCXX, CXXABI) and RUNPATH of the real release build' 'no Linux release build on this host'
     }
-    $Results.Add([pscustomobject]@{ Check = 'Linux compilation, linking and runtime (POSIX waits, shared memory, Vulkan, VSync, no-display, AppImage)'; Status = 'NOT RUN'; Seconds = 0 })
-    Write-Host 'LinuxVulkanParity: the checks above that PASS were run on this host. Linux platform approval is NOT granted: the rows marked NOT RUN or BLOCKED_BY_ENVIRONMENT need a Linux build and run.' -ForegroundColor Yellow
+    Add-NotRun 'Linux compilation, linking and runtime (POSIX waits, shared memory, Vulkan, VSync, no-display, AppImage)' 'needs a Linux build and run'
+    if (-not $Plan) { Write-Host 'LinuxVulkanParity: the checks above that PASS were run on this host. Linux platform approval is NOT granted: the rows marked NOT RUN or BLOCKED_BY_ENVIRONMENT need a Linux build and run.' -ForegroundColor Yellow }
 }
 
-$Results | Format-Table -AutoSize
-if (@($Results | Where-Object Status -eq 'FAIL').Count) { exit 1 }
+if ($Plan) {
+    foreach ($name in $script:PlannedNames) { Write-Output "PLAN|$name" }
+    exit 0
+}
+
+$now = $script:Clock.Elapsed.TotalSeconds
+$failed = @($Results | Where-Object Status -eq 'FAIL')
+Clear-ProgressLine $script:Progress
+Write-Host ''
+$previousRun = Get-PreviousRun $script:History $Group
+foreach ($line in (Format-TimingReport $script:Progress $now $previousRun)) {
+    if ($line -like 'WARNING:*') { Write-Host $line -ForegroundColor Yellow } else { Write-Host $line }
+}
+$null = Add-RunSample $script:History $Group (-not $failed.Count) $now $script:Progress.Groups.Count
+$null = Save-TestHistory $script:History
+if ($script:History.SaveProblem) { Write-Host "Timing history: not saved ($($script:History.SaveProblem))" -ForegroundColor Yellow }
+
+Write-Host ''
+$Results | Format-Table Check, Status, Seconds, Checks -AutoSize
+$counts = foreach ($state in 'PASS', 'FAIL', 'SKIP', 'NOT RUN', 'BLOCKED_BY_ENVIRONMENT') { '{0} {1}' -f @($Results | Where-Object Status -eq $state).Count, $state }
+Write-Host ("Result: {0} | Tests {1} | Checks {2} | Compiled units {3} | Compiler warnings {4}" -f ($counts -join ', '), $script:Totals.Tests, (Format-Count $script:Totals.Checks), $script:Totals.Compiled, $script:Totals.Warnings)
+if ($failed.Count) { exit 1 }
 if (-not @($Results | Where-Object Status -eq 'PASS').Count) { exit 2 }
 exit 0

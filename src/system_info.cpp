@@ -1,5 +1,7 @@
 #include "system_info.h"
 
+#include "cpu_requirements.h"
+
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -173,6 +175,8 @@ std::string CpuDescription() {
   return brand.empty() ? "unknown" : brand;
 #endif
 }
+
+std::string CpuFeatureDescription() { return DescribeCpuFeatures(QueryHostCpuFeatures()); }
 
 int LogicalProcessorCount() {
 #if defined(_WIN32)

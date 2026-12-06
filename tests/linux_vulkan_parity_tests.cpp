@@ -358,9 +358,9 @@ void TestPatchSeries() {
     }
   }
   EXPECT(on_disk == rows.size());
-  // This batch adds Linux patches only: the approved Windows series is unchanged.
-  EXPECT(windows == 128);
-  EXPECT(linux == 115);
+  // Patch 0198 is shared and 0199 and 0200 are one per renderer, so each series gains two.
+  EXPECT(windows == 130);
+  EXPECT(linux == 117);
 
   const std::string occlusion = ReadText(patches / "0192-vulkan-occlusion-query-end-pairing.linux.patch");
   const std::string constants = ReadText(patches / "0193-vulkan-unchanged-constant-writes.linux.patch");

@@ -141,13 +141,28 @@ bash "$ROOT/tools/build-appimage-runtime.sh" "$RUNTIME" "$WORK/appimage-runtime"
 chmod +x "$TOOL"
 mkdir -p "$OUT_DIR"
 OUT="$OUT_DIR/$NAME.AppImage"
-rm -f "$OUT"
-ARCH=x86_64 "$TOOL" --appimage-extract-and-run --no-appstream --runtime-file "$RUNTIME" "$APPDIR" "$OUT" >/dev/null
-chmod 755 "$OUT"
-bash "$ROOT/tools/build-appimage-runtime.sh" --check-image "$OUT"
-(cd "$OUT_DIR" && sha256sum "$NAME.AppImage" > "$NAME.sha256")
+SHA_OUT="$OUT.sha256"
+TMP_OUT="$OUT_DIR/.$NAME.AppImage.$$.tmp"
+TMP_SHA="$OUT_DIR/.$NAME.AppImage.sha256.$$.tmp"
+BAK_OUT="$OUT_DIR/.$NAME.AppImage.$$.bak"
+BAK_SHA="$OUT_DIR/.$NAME.AppImage.sha256.$$.bak"
+trap 'rm -f "$TMP_OUT" "$TMP_SHA" "$BAK_OUT" "$BAK_SHA"' EXIT
+ARCH=x86_64 "$TOOL" --appimage-extract-and-run --no-appstream --runtime-file "$RUNTIME" "$APPDIR" "$TMP_OUT" >/dev/null
+chmod 755 "$TMP_OUT"
+bash "$ROOT/tools/build-appimage-runtime.sh" --check-image "$TMP_OUT"
+printf '%s  %s
+' "$(sha256sum "$TMP_OUT" | cut -d' ' -f1)" "$NAME.AppImage" > "$TMP_SHA"
+
+# The AppImage and its .sha256 are replaced together: the previous pair comes back if either step fails.
+[ ! -f "$OUT" ] || cp -p "$OUT" "$BAK_OUT"
+[ ! -f "$SHA_OUT" ] || cp -p "$SHA_OUT" "$BAK_SHA"
+if ! { mv -f "$TMP_OUT" "$OUT" && mv -f "$TMP_SHA" "$SHA_OUT"; }; then
+  if [ -f "$BAK_OUT" ]; then mv -f "$BAK_OUT" "$OUT"; else rm -f "$OUT"; fi
+  if [ -f "$BAK_SHA" ]; then mv -f "$BAK_SHA" "$SHA_OUT"; else rm -f "$SHA_OUT"; fi
+  fail "could not publish $NAME.AppImage and its .sha256 together"
+fi
 
 echo
 echo "APPIMAGE READY (nothing was published)"
 echo "  AppImage: $OUT ($(du -h "$OUT" | cut -f1))"
-echo "  SHA-256:  $(cut -d' ' -f1 "$OUT_DIR/$NAME.sha256")"
+echo "  SHA-256:  $(cut -d' ' -f1 "$SHA_OUT")"

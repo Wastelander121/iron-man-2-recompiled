@@ -1,0 +1,236 @@
+<#
+.SYNOPSIS
+  Release naming, content scanner, ZIP and SHA-256 checks and the transactional publish of release files.
+  Dot-source it for the functions; run it with -Path to check a staged folder or a release ZIP. Local only.
+.EXAMPLE
+  .\tools\release-check.ps1 -ReleasePath dist\IronMan2Recompiled-v0.0.1-windows-x64.zip
+#>
+param([string]$ReleasePath)
+$ErrorActionPreference = 'Stop'
+
+if (-not (Get-Command New-BuildScratch -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'build-common.ps1') }
+if (-not (Get-Command Get-FileSha256 -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1') }
+
+$script:ReleaseRoot = Split-Path -Parent $PSScriptRoot
+$script:ReleaseProduct = 'IronMan2Recompiled'
+$script:ReleaseRootFiles = @('iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexgpu-xenos.dll', 'README.txt')
+$script:ReleaseOptionalRootFiles = @('LICENSE')
+$script:ReleaseLicenseFiles = @('ReXGlue-LICENSE.txt', 'THIRD-PARTY-LICENSES.txt')
+$script:ReleaseAssetExtensions = @('.png', '.svg', '.ttf', '.otf', '.toml', '.json', '.txt', '.dds')
+$script:ReleasePeFiles = @('iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexgpu-xenos.dll')
+$script:ReleaseForbiddenNames = @('save-versions', 'default.xex', 'Default.xexp', 'game', 'game-install-temp', 'game-install-backup', 'user_data',
+    'title_update', 'cache', 'logs', 'settings.toml', '$SystemUpdate', 'vulkan-1.dll', 'test-history', 'timings.json', '.env', '.git', '.claude',
+    'rexruntimed.dll', 'rexruntimerd.dll', 'rexgpu-xenosd.dll', 'rexgpu-xenosrd.dll', 'TracyClientd.dll', 'TracyClientrd.dll', 'rexglue.exe')
+$script:ReleaseForbiddenPatterns = @('*.xex', '*.xexp', '*.str', '*.header', '*.iso', '*.dvd', '*.xwb', '*.xzp', '*.bik', '*.log', '*.dmp', '*.pdb',
+    '*.debug', '*.dSYM', '*.xsh', '*.xpso', '*.vkpc', '*.vkcache', '*.dxilcache', '*.foz', '*.bak', '*.tmp', '*.sav', '*.invalid', 'settings.toml.*',
+    'trg-update-*', 'VkLayer_*', 'renderdoc*', 'bug_reports*', '*receipt*', '*debug_saulo*', '*pipeline_cache*', '*shader_cache*', '.env.*',
+    '*.profraw', '*.profdata', '*.obj', '*.ilk', '*.exp')
+$script:ReleaseForbiddenMagic = @('LIVE', 'PIRS', 'CON ', 'XEX2')
+$script:ReleaseMaxZipEntries = 4000
+$script:ReleaseMaxZipBytes = 2GB
+$Latin1 = [Text.Encoding]::GetEncoding(28591)
+
+function Get-ReleaseVersion([string]$Root = $script:ReleaseRoot) {
+    $cmake = [IO.File]::ReadAllText((Join-Path $Root 'CMakeLists.txt'))
+    if ($cmake -notmatch '(?m)^\s*project\(\s*iron_man_2\s+VERSION\s+(\d+\.\d+\.\d+)') { throw 'Project VERSION not found in CMakeLists.txt' }
+    return $Matches[1]
+}
+
+# The names the self-updater looks for (src/update_config.cpp).
+function Get-ReleaseNames([string]$Version, [string]$Platform) {
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Not a release version: $Version" }
+    $stem = "$($script:ReleaseProduct)-v$Version"
+    switch ($Platform) {
+        'windows' { $asset = "$stem-windows-x64.zip"; $folder = "$stem-windows-x64" }
+        'linux' { $asset = "$stem-x86_64.AppImage"; $folder = $null }
+        default { throw "Unsupported release platform: $Platform" }
+    }
+    return [pscustomobject]@{ Asset = $asset; Sidecar = "$asset.sha256"; Folder = $folder; Platform = $Platform; Version = $Version }
+}
+
+function Test-ReleaseAssetName([string]$Name) {
+    return $Name -cmatch "^$($script:ReleaseProduct)-v\d+\.\d+\.\d+-(windows-x64\.zip|x86_64\.AppImage)(\.sha256)?$"
+}
+
+function Get-LeakPaths([string[]]$Extra = @()) {
+    $paths = @($script:ReleaseRoot, $env:USERPROFILE, 'S:\VisualStudio\repos\', 'E:\ClaudeTemp\', 'C:\Logs\', '/mnt/s/VisualStudio/repos/') + $Extra
+    foreach ($path in ($paths | Where-Object { $_ -and $_.Length -ge 4 } | Select-Object -Unique)) {
+        foreach ($style in @($path, $path.Replace('\', '/')) | Select-Object -Unique) {
+            $style
+            $Latin1.GetString([Text.Encoding]::Unicode.GetBytes($style))
+        }
+    }
+}
+
+function Get-ReleaseFolderProblems([string]$Dir, [string[]]$LeakPaths = @(Get-LeakPaths), [string[]]$RequiredRootFiles = $script:ReleaseRootFiles) {
+    $problems = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { throw "Not a folder: $Dir" }
+    $base = (Resolve-Path -LiteralPath $Dir).ProviderPath.TrimEnd('\')
+    $allowedRoot = $RequiredRootFiles + $script:ReleaseOptionalRootFiles
+    foreach ($item in Get-ChildItem -LiteralPath $base -Recurse -Force) {
+        $relative = $item.FullName.Substring($base.Length + 1)
+        $parts = $relative -split '\\'
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $problems.Add("link: $relative"); continue }
+        if ($script:ReleaseForbiddenNames -contains $item.Name) { $problems.Add("forbidden name: $relative") }
+        foreach ($pattern in $script:ReleaseForbiddenPatterns) {
+            if ($item.Name -like $pattern) { $problems.Add("forbidden file type: $relative"); break }
+        }
+        if (-not $item.PSIsContainer) {
+            $bytes = [IO.File]::ReadAllBytes($item.FullName)
+            $text = $Latin1.GetString($bytes)
+            foreach ($leak in $LeakPaths) {
+                if ($text.IndexOf($leak, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $problems.Add("local path in file: $relative"); break }
+            }
+            if ($text.IndexOf('DEBUG_SAULO', [StringComparison]::Ordinal) -ge 0) { $problems.Add("DEBUG_SAULO marker in file: $relative") }
+            if ($bytes.Length -ge 4 -and ($script:ReleaseForbiddenMagic -contains $text.Substring(0, 4))) { $problems.Add("Xbox 360 package or executable: $relative") }
+            if ($parts.Count -eq 1 -and $script:ReleasePeFiles -contains $item.Name -and ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A)) {
+                $problems.Add("not a Windows executable: $relative")
+            }
+        }
+        if ($parts.Count -eq 1) {
+            if ($item.PSIsContainer) { if (@('licenses', 'assets') -notcontains $item.Name) { $problems.Add("unexpected folder: $relative") } }
+            elseif ($allowedRoot -notcontains $item.Name) { $problems.Add("unexpected file: $relative") }
+        } elseif ($parts[0] -eq 'licenses') {
+            if ($parts.Count -ne 2 -or $item.PSIsContainer -or $script:ReleaseLicenseFiles -notcontains $item.Name) { $problems.Add("unexpected item: $relative") }
+        } elseif ($parts[0] -eq 'assets') {
+            if (-not $item.PSIsContainer -and $script:ReleaseAssetExtensions -notcontains $item.Extension.ToLowerInvariant()) { $problems.Add("unexpected asset type: $relative") }
+        } else {
+            $problems.Add("unexpected item: $relative")
+        }
+    }
+    foreach ($leaf in $RequiredRootFiles) {
+        $file = Join-Path $base $leaf
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $problems.Add("missing: $leaf") }
+        elseif ((Get-Item -LiteralPath $file).Length -eq 0) { $problems.Add("empty: $leaf") }
+    }
+    foreach ($leaf in $script:ReleaseLicenseFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $base "licenses\$leaf") -PathType Leaf)) { $problems.Add("missing: licenses\$leaf") }
+    }
+    return $problems
+}
+
+# Extracts into a new scratch folder (the caller removes it with Remove-BuildScratch) after checking every entry name.
+function Expand-ReleaseZip([string]$Zip, [string]$ExpectedFolder = '') {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $target = New-BuildScratch
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
+        if ($archive.Entries.Count -gt $script:ReleaseMaxZipEntries) { throw "The ZIP holds more than $($script:ReleaseMaxZipEntries) entries" }
+        $total = [long]0
+        $seen = @{}
+        foreach ($entry in $archive.Entries) {
+            $name = $entry.FullName
+            if ($name -match '^[\\/]|(^|/)\.\.?(/|$)|:|\\|[\x00-\x1f]') { throw "The ZIP holds an unsafe entry name: $name" }
+            if (-not $entry.Name) { throw "The ZIP holds a folder entry: $name" }
+            if ($ExpectedFolder -and -not $name.StartsWith("$ExpectedFolder/", [StringComparison]::Ordinal)) { throw "The ZIP entry is outside $ExpectedFolder/: $name" }
+            if ($seen.ContainsKey($name.ToLowerInvariant())) { throw "The ZIP holds a duplicate entry: $name" }
+            $seen[$name.ToLowerInvariant()] = $true
+            $total += $entry.Length
+            if ($total -gt $script:ReleaseMaxZipBytes) { throw 'The ZIP expands to more than the release size limit' }
+            $path = Confirm-LocalPath $target (Join-Path $target ($name -replace '/', '\'))
+            [IO.Directory]::CreateDirectory((Split-Path -Parent $path)) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $path)
+        }
+    } catch {
+        if ($archive) { $archive.Dispose(); $archive = $null }
+        Remove-BuildScratch $target
+        throw
+    }
+    if ($archive) { $archive.Dispose() }
+    return $target
+}
+
+function Get-ZipContentRoot([string]$Folder) {
+    $items = @(Get-ChildItem -LiteralPath $Folder -Force)
+    if ($items.Count -eq 1 -and $items[0].PSIsContainer) { return $items[0].FullName }
+    return $Folder
+}
+
+function Get-ReleaseZipProblems([string]$Zip, [string]$ExpectedFolder = '', [string[]]$LeakPaths = @(Get-LeakPaths), [string[]]$RequiredRootFiles = $script:ReleaseRootFiles) {
+    $folder = Expand-ReleaseZip $Zip $ExpectedFolder
+    try { return @(Get-ReleaseFolderProblems (Get-ZipContentRoot $folder) $LeakPaths $RequiredRootFiles) }
+    finally { Remove-BuildScratch $folder }
+}
+
+function Write-Sha256Sidecar([string]$File, [string]$SidecarPath) {
+    $hash = Get-FileSha256 $File
+    [IO.File]::WriteAllText($SidecarPath, "$hash  $(Split-Path -Leaf $File)`n", (New-Object System.Text.UTF8Encoding $false))
+    return $hash
+}
+
+# Problems with a SHA-256 sidecar of $File; an empty list means the file matches the sidecar and its name.
+function Get-Sha256SidecarProblems([string]$File, [string]$SidecarPath) {
+    if (-not (Test-Path -LiteralPath $SidecarPath -PathType Leaf)) { return @("missing: $SidecarPath") }
+    $lines = @([IO.File]::ReadAllLines($SidecarPath) | Where-Object { $_.Trim() })
+    if ($lines.Count -ne 1) { return @("$(Split-Path -Leaf $SidecarPath) must hold exactly one line") }
+    if ($lines[0] -cnotmatch '^([0-9a-f]{64})  ([^\\/]+)$') { return @("$(Split-Path -Leaf $SidecarPath) is not '<sha256>  <file name>'") }
+    $problems = @()
+    if ($Matches[2] -cne (Split-Path -Leaf $File)) { $problems += "$(Split-Path -Leaf $SidecarPath) names $($Matches[2]) instead of $(Split-Path -Leaf $File)" }
+    if ($Matches[1] -cne (Get-FileSha256 $File)) { $problems += "$(Split-Path -Leaf $SidecarPath) does not match $(Split-Path -Leaf $File)" }
+    return $problems
+}
+
+# Replaces release files together: each pair is { Temp; Final } in one folder. When any step fails, the files already
+# replaced are restored from their backups and the new ones removed. $OnStep runs after each replacement (tests inject failures).
+function Publish-ReleaseFiles($Pairs, [scriptblock]$OnStep = $null) {
+    $done = New-Object System.Collections.Generic.List[object]
+    $tag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    try {
+        foreach ($pair in $Pairs) {
+            if ((Split-Path -Parent $pair.Temp) -ne (Split-Path -Parent $pair.Final)) { throw "The temporary and final file are in different folders: $($pair.Final)" }
+            if (-not (Test-ReleaseAssetName (Split-Path -Leaf $pair.Final))) { throw "Not a release asset name: $($pair.Final)" }
+            $backup = "$($pair.Final).$tag.bak"
+            $had = Test-Path -LiteralPath $pair.Final -PathType Leaf
+            if ($had) { [IO.File]::Replace($pair.Temp, $pair.Final, $backup) } else { [IO.File]::Move($pair.Temp, $pair.Final) }
+            $done.Add(@{ Final = $pair.Final; Backup = $backup; Had = $had })
+            if ($OnStep) { & $OnStep $pair.Final }
+        }
+    } catch {
+        $failure = $_
+        for ($i = $done.Count - 1; $i -ge 0; $i--) {
+            $item = $done[$i]
+            try {
+                if ($item.Had) { [IO.File]::Replace($item.Backup, $item.Final, [NullString]::Value) }
+                elseif (Test-Path -LiteralPath $item.Final) { [IO.File]::Delete($item.Final) }
+            } catch { $null = $_ }
+        }
+        throw $failure
+    } finally {
+        foreach ($pair in $Pairs) {
+            foreach ($leftover in $pair.Temp, "$($pair.Final).$tag.bak") {
+                if (Test-Path -LiteralPath $leftover -PathType Leaf) { [IO.File]::Delete($leftover) }
+            }
+        }
+    }
+}
+
+# True only for a folder this tooling may delete: below $AllowedParent, a release name and a plain folder.
+function Assert-RemovableReleaseFolder([string]$Folder, [string]$AllowedParent) {
+    if (-not $Folder -or -not $AllowedParent) { throw 'Refusing to delete an empty path.' }
+    $full = Confirm-LocalPath $AllowedParent $Folder
+    $parent = Get-NormalizedPath $AllowedParent
+    $repo = Get-NormalizedPath $script:ReleaseRoot
+    if ($full -eq $parent -or $full -eq $repo -or (Test-PathUnder $repo $full)) { throw "Refusing to delete $full." }
+    if ((Split-Path -Leaf $full) -notmatch "^$($script:ReleaseProduct)-v\d+\.\d+\.\d+-windows-x64(-symbols)?$") { throw "Not a release staging folder name: $full" }
+    return $full
+}
+
+if ($ReleasePath) {
+    $target = (Resolve-Path -LiteralPath $ReleasePath).ProviderPath
+    if (Test-Path -LiteralPath $target -PathType Leaf) {
+        $folder = Split-Path -Leaf $target
+        $expected = if ($folder -match '^(.+)\.zip$') { $Matches[1] } else { '' }
+        $problems = @(Get-ReleaseZipProblems $target $expected)
+        $sidecar = "$target.sha256"
+        if (Test-Path -LiteralPath $sidecar) { $problems += @(Get-Sha256SidecarProblems $target $sidecar) }
+    } else {
+        $problems = @(Get-ReleaseFolderProblems $target)
+    }
+    if ($problems.Count) {
+        Write-Host 'RELEASE CHECK FAILED' -ForegroundColor Red
+        foreach ($problem in $problems) { Write-Host "  $problem" -ForegroundColor Red }
+        exit 1
+    }
+    Write-Host "Release content is clean: $ReleasePath"
+}

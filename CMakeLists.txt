@@ -33,6 +33,7 @@ target_link_libraries(iron_man_2_installer PRIVATE Threads::Threads)
 # Session, crash and diagnostics code shared by the launcher and its headless tests.
 add_library(iron_man_2_common_core STATIC
     src/crash_report.cpp
+    src/cpu_requirements.cpp
     src/crash_dump.cpp
     src/diagnostics.cpp
     src/hang_report.cpp
@@ -498,6 +499,40 @@ if(BUILD_TESTING)
     im2_add_diagnostics_test(iron_man_2_log_retention_tests tests/log_retention_tests.cpp)
     im2_add_diagnostics_test(iron_man_2_test_isolation_tests tests/test_isolation_tests.cpp)
     im2_add_diagnostics_test(iron_man_2_minidump_tests tests/minidump_tests.cpp)
+
+    add_executable(iron_man_2_build_release_hardening_tests tests/build_release_hardening_tests.cpp)
+    target_include_directories(iron_man_2_build_release_hardening_tests PRIVATE src tests)
+    if(MSVC)
+        target_compile_options(iron_man_2_build_release_hardening_tests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(iron_man_2_build_release_hardening_tests PRIVATE iron_man_2_common_core Threads::Threads)
+    add_test(NAME iron_man_2_build_release_hardening_tests COMMAND iron_man_2_build_release_hardening_tests)
+    set_tests_properties(iron_man_2_build_release_hardening_tests PROPERTIES LABELS "build-test-release-hardening" TIMEOUT 60)
+
+    # The shader storage helper is compiled from the patch that ships it, as both GPU plugins build it.
+    set(_ssv_dir "${CMAKE_CURRENT_BINARY_DIR}/shader-storage/include")
+    set(_ssv_header "${_ssv_dir}/rex/graphics/shader_storage_validation.h")
+    set(_ssv_patch "${PROJECT_SOURCE_DIR}/patches/rexglue-sdk/0198-shader-storage-validation.patch")
+    add_custom_command(OUTPUT "${_ssv_header}"
+        COMMAND "${CMAKE_COMMAND}" "-DPATCH=${_ssv_patch}" "-DFILE=include/rex/graphics/shader_storage_validation.h"
+            "-DOUTPUT=${_ssv_header}" -P "${PROJECT_SOURCE_DIR}/tests/extract_patch_file.cmake"
+        DEPENDS "${_ssv_patch}" "${PROJECT_SOURCE_DIR}/tests/extract_patch_file.cmake"
+        VERBATIM)
+    add_executable(iron_man_2_shader_storage_tests tests/shader_storage_tests.cpp "${_ssv_header}")
+    target_include_directories(iron_man_2_shader_storage_tests PRIVATE tests "${_ssv_dir}")
+    target_compile_definitions(iron_man_2_shader_storage_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_PATCH_DIR=\"${PROJECT_SOURCE_DIR}/patches/rexglue-sdk\""
+        "IM2_SDK_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src\""
+        "IM2_SHADER_STORAGE_HEADER=\"${_ssv_header}\"")
+    if(MSVC)
+        target_compile_options(iron_man_2_shader_storage_tests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(iron_man_2_shader_storage_tests PRIVATE Threads::Threads)
+    add_test(NAME iron_man_2_shader_storage_tests COMMAND iron_man_2_shader_storage_tests)
+    set_tests_properties(iron_man_2_shader_storage_tests PROPERTIES
+        LABELS "build-test-release-hardening;gpu-stability;linux-vulkan-parity" TIMEOUT 60)
+
     if(WIN32)
         im2_add_diagnostics_test(iron_man_2_minidump_real_tests tests/minidump_real_tests.cpp)
         target_link_libraries(iron_man_2_minidump_real_tests PRIVATE dbghelp)
@@ -510,7 +545,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;linux-vulkan-parity;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;linux-vulkan-parity;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback;build-test-release-hardening" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -529,12 +564,13 @@ if(BUILD_TESTING)
         iron_man_2_saves_profiles_achievements_tests)
     im2_add_test_group(iron_man_2_saves_profiles_achievements_group iron_man_2_saves_profiles_achievements_tests)
     im2_add_test_group(iron_man_2_runtime_memory_group iron_man_2_physical_heap_stress)
-    im2_add_test_group(iron_man_2_gpu_stability_group iron_man_2_gpu_stability_tests)
+    im2_add_test_group(iron_man_2_gpu_stability_group iron_man_2_gpu_stability_tests iron_man_2_shader_storage_tests)
     im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
     im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests)
     im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests)
-    im2_add_test_group(iron_man_2_linux_vulkan_parity_group iron_man_2_linux_vulkan_parity_tests)
+    im2_add_test_group(iron_man_2_linux_vulkan_parity_group iron_man_2_linux_vulkan_parity_tests
+        iron_man_2_shader_storage_tests)
     im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
         iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
     im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests ${_input_sdl_device_tests})
@@ -543,4 +579,6 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_launcher_robustness_group iron_man_2_launcher_robustness_tests)
     im2_add_test_group(iron_man_2_updater_hardening_group ${_updater_hardening_tests})
     im2_add_test_group(iron_man_2_bug_report_feedback_group ${_bug_report_feedback_tests})
+    im2_add_test_group(iron_man_2_build_test_release_hardening_group iron_man_2_build_release_hardening_tests
+        iron_man_2_shader_storage_tests)
 endif()

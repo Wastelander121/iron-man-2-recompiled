@@ -19,6 +19,7 @@ struct ApplicationIdentity {
 struct SystemIdentity {
   std::string os;
   std::string cpu;
+  std::string cpu_features;
   int logical_processors = 0;
 };
 

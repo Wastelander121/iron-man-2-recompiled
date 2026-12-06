@@ -55,8 +55,15 @@ function Read-RuntimeBaseline {
     return $values
 }
 
+# Hashes through .NET directly: the Get-FileHash cmdlet costs several milliseconds a call, and this runs for every patch and staged file.
 function Get-FileSha256([string]$Path) {
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $full = [IO.Path]::GetFullPath($Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($full)
+        try { return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
 }
 
 function Get-TextSha256([string]$Text) {
@@ -300,6 +307,22 @@ function Get-RuntimeDllNames([string]$Config) {
     return @("rexruntime$suffix.dll", "rexgpu-xenos$suffix.dll")
 }
 
+# Runtime and GPU plugin DLLs of a configuration other than $Config next to the executable: a Release package or test
+# folder must never carry the development DLLs, nor the reverse.
+function Get-MixedRuntimeProblems([string]$BuildDir, [string]$Config) {
+    $own = @(Get-RuntimeDllNames $Config)
+    foreach ($other in 'Debug', 'RelWithDebInfo', 'Release') {
+        $suffix = @{ Debug = 'd'; RelWithDebInfo = 'rd'; Release = '' }[$other]
+        foreach ($base in 'rexruntime', 'rexgpu-xenos') {
+            $name = "$base$suffix.dll"
+            if ($own -contains $name) { continue }
+            if (Test-Path -LiteralPath (Join-Path $BuildDir $name) -PathType Leaf) {
+                "$name ($other) is next to the $Config build: mixed configuration"
+            }
+        }
+    }
+}
+
 # Returns the problems found; an empty list means $BuildDir holds the executable and exactly the SDK's DLLs.
 function Test-StagedRuntime([string]$SdkDir, [string]$BuildDir, [string]$Config) {
     $problems = New-Object System.Collections.Generic.List[string]
@@ -323,6 +346,7 @@ function Test-StagedRuntime([string]$SdkDir, [string]$BuildDir, [string]$Config)
             $problems.Add("$name next to the executable is not the installed one`n    expected: $expected ($($expectedHash.Substring(0, 12)))`n    actual:   $actual ($($actualHash.Substring(0, 12)))")
         }
     }
+    foreach ($mixed in @(Get-MixedRuntimeProblems $BuildDir $Config)) { $problems.Add($mixed) }
     return $problems
 }
 

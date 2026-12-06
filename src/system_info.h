@@ -11,6 +11,9 @@ std::string OsDescription();
 std::string CpuDescription();
 int LogicalProcessorCount();
 
+// Required baseline and optional extensions the OS lets this process use.
+std::string CpuFeatureDescription();
+
 const char* BuildConfigurationName();
 
 // Starts the uptime clock. Call once early in the process.
