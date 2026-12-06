@@ -78,6 +78,8 @@ struct LauncherGraphicsIdentity {
   std::string internal_render_resolution;
   std::string anti_aliasing;
   std::string multisampling;
+  std::string upscaling;
+  std::string sharpness;
   std::string texture_filtering;
 };
 
@@ -94,6 +96,16 @@ struct GraphicsIdentity {
   std::string anti_aliasing;
   std::string texture_filtering;
   std::string render_target_path;
+  int internal_width = 0;
+  int internal_height = 0;
+  int upscaler_output_width = 0;
+  int upscaler_output_height = 0;
+  std::string upscaler_requested;
+  std::string upscaler_effective;
+  std::string upscaler_fallback;
+  std::string sharpness;
+  std::string hdr;
+  std::string color_space;
 };
 
 struct InputIdentity {

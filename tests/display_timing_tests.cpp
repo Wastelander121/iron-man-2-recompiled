@@ -306,7 +306,7 @@ void TestSettingIndependence() {
   EXPECT(render != std::string::npos && internal != std::string::npos && anti_aliasing != std::string::npos);
   EXPECT(render < internal && internal < anti_aliasing);
   EXPECT(Count(launcher, "kInternalRenderScaleSetting") == 1);
-  EXPECT(Has(settings, "RequiredRenderTargetPath(std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting)"));
+  EXPECT(Has(settings, "RequiredRenderTargetPath(percent, rex::cvar::GetFlagByName(\"render_target_path_d3d12\"))"));
 }
 
 // Only 16:9 reaches the game: True Ultrawide is not implemented, so other shapes are never stretched into it.

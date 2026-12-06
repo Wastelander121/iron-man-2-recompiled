@@ -49,6 +49,31 @@ std::string GraphicsText(const GraphicsIdentity& graphics) {
   if (!graphics.render_target_path.empty()) {
     text += " | target=" + graphics.render_target_path;
   }
+  if (graphics.internal_width > 0 && graphics.internal_height > 0) {
+    text += " | internal=" + std::to_string(graphics.internal_width) + "x" + std::to_string(graphics.internal_height);
+  }
+  if (!graphics.upscaler_effective.empty()) {
+    text += " | upscaler=" + graphics.upscaler_effective;
+    if (graphics.upscaler_requested != graphics.upscaler_effective) {
+      text += " (requested " + graphics.upscaler_requested + ")";
+    }
+    if (graphics.upscaler_output_width > 0 && graphics.upscaler_output_height > 0) {
+      text += " -> " + std::to_string(graphics.upscaler_output_width) + "x" +
+              std::to_string(graphics.upscaler_output_height);
+    }
+  }
+  if (!graphics.upscaler_fallback.empty()) {
+    text += " | upscaler fallback=" + graphics.upscaler_fallback;
+  }
+  if (!graphics.sharpness.empty()) {
+    text += " | sharpness=" + graphics.sharpness;
+  }
+  if (!graphics.hdr.empty()) {
+    text += " | hdr=" + graphics.hdr;
+  }
+  if (!graphics.color_space.empty()) {
+    text += " | color space=" + graphics.color_space;
+  }
   return text;
 }
 
@@ -81,6 +106,8 @@ std::vector<std::string> FormatStartupDiagnostics(const StartupDiagnostics& diag
                   " | Internal render resolution=" + diagnostics.launcher_graphics.internal_render_resolution +
                   " | Anti-aliasing=" + diagnostics.launcher_graphics.anti_aliasing +
                   " | Multisampling=" + diagnostics.launcher_graphics.multisampling +
+                  " | Upscaling=" + diagnostics.launcher_graphics.upscaling +
+                  " | Sharpness=" + diagnostics.launcher_graphics.sharpness +
                   " | Texture filtering=" + diagnostics.launcher_graphics.texture_filtering);
   lines.push_back("Runtime OS: " + diagnostics.system.os);
   lines.push_back("Runtime CPU: " + diagnostics.system.cpu +

@@ -1,0 +1,414 @@
+Spatial upscalers in the presenter without the FidelityFX SDK, ported from Marvel Ultimate Alliance (its 0127, shared
+half): present_effect accepts bilinear, cas and fsr, so AMD FSR 1 (EASU and RCAS) and CAS run from the SDK's own
+prebuilt shaders; only the temporal FSR 2/3 selection still needs the SDK. The presenter's effect chain sizes follow
+the fitted guest output rectangle, so letterboxing is kept. The presenter also logs its input, output and swap chain
+sizes and the effect chain whenever they change (from Marvel's 0128). The renderers' halves are 0202 (Direct3D 12)
+and 0203 (Vulkan).
+
+diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
+index 8bacece..4c9162a 100644
+--- a/include/rex/ui/presenter.h
++++ b/include/rex/ui/presenter.h
+@@ -213,11 +213,11 @@ class Presenter {
+    public:
+     enum class Effect {
+       kBilinear,
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+       kCas,
+       // AMD FidelityFX Super Resolution upsampling, Contrast Adaptive
+       // Sharpening otherwise.
+       kFsr,
++#if defined(REX_HAS_FIDELITYFX_SDK)
+       // FidelityFX FSR2 selection. Uses the runtime temporal upscaler path
+       // where available; currently still experimental due to limited temporal
+       // inputs in the presenter path.
+@@ -239,6 +239,7 @@ class Presenter {
+       kPerformance,
+       kUltraPerformance,
+     };
++#endif  // defined(REX_HAS_FIDELITYFX_SDK)
+ 
+     // This value is used as a lerp factor.
+     static constexpr float kCasAdditionalSharpnessMin = 0.0f;
+@@ -261,7 +262,6 @@ class Presenter {
+     static constexpr float kFsrSharpnessReductionDefault = 0.2f;
+     static_assert(kFsrSharpnessReductionDefault >= kFsrSharpnessReductionMin &&
+                   kFsrSharpnessReductionDefault <= kFsrSharpnessReductionMax);
+-#endif  // defined(REX_HAS_FIDELITYFX_SDK)
+ 
+     // In the sharpness setters, min / max with a constant as the first argument
+     // also drops NaNs.
+@@ -274,7 +274,6 @@ class Presenter {
+     Effect GetEffect() const { return effect_; }
+     void SetEffect(Effect new_effect) { effect_ = new_effect; }
+ 
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+     float GetCasAdditionalSharpness() const { return cas_additional_sharpness_; }
+     void SetCasAdditionalSharpness(float new_cas_additional_sharpness) {
+       cas_additional_sharpness_ =
+@@ -296,6 +295,7 @@ class Presenter {
+                    std::max(kFsrSharpnessReductionMin, new_fsr_sharpness_reduction));
+     }
+ 
++#if defined(REX_HAS_FIDELITYFX_SDK)
+     FsrQualityMode GetFsrQualityMode() const { return fsr_quality_mode_; }
+     void SetFsrQualityMode(FsrQualityMode new_fsr_quality_mode) {
+       fsr_quality_mode_ = new_fsr_quality_mode;
+@@ -315,10 +315,10 @@ class Presenter {
+     // original front buffer as possible.
+     bool allow_overscan_cutoff_ = false;
+     Effect effect_ = Effect::kBilinear;
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+     float cas_additional_sharpness_ = kCasAdditionalSharpnessDefault;
+     uint32_t fsr_max_upsampling_passes_ = kFsrMaxUpscalingPassesMax;
+     float fsr_sharpness_reduction_ = kFsrSharpnessReductionDefault;
++#if defined(REX_HAS_FIDELITYFX_SDK)
+     FsrQualityMode fsr_quality_mode_ = FsrQualityMode::kAuto;
+ #endif
+     bool dither_ = false;
+@@ -428,7 +428,6 @@ class Presenter {
+   enum class GuestOutputPaintEffect {
+     kBilinear,
+     kBilinearDither,
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+     kCasSharpen,
+     kCasSharpenDither,
+     kCasResample,
+@@ -436,7 +435,6 @@ class Presenter {
+     kFsrEasu,
+     kFsrRcas,
+     kFsrRcasDither,
+-#endif
+ 
+     kCount,
+   };
+@@ -447,11 +445,9 @@ class Presenter {
+       // Dithering is never performed in intermediate passes because it may be
+       // interpreted as features by the subsequent passes.
+       case GuestOutputPaintEffect::kBilinearDither:
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kCasSharpenDither:
+       case GuestOutputPaintEffect::kCasResampleDither:
+       case GuestOutputPaintEffect::kFsrRcasDither:
+-#endif
+         return false;
+       default:
+         // The result of any other effect can be stretched with bilinear
+@@ -462,16 +458,13 @@ class Presenter {
+ 
+   static constexpr bool CanGuestOutputPaintEffectBeFinal(GuestOutputPaintEffect effect) {
+     switch (effect) {
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kFsrEasu:
+         return false;
+-#endif
+       default:
+         return true;
+     };
+   }
+ 
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+   // The longest path is kFsrMaxUpscalingPassesMax + optionally RCAS +
+   // optionally bilinear, when upscaling by more than
+   // 2^kFsrMaxUpscalingPassesMax along any direction.
+@@ -479,10 +472,6 @@ class Presenter {
+   // more than 2 along any direction) CAS followed by bilinear.
+   static constexpr size_t kMaxGuestOutputPaintEffects =
+       GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax + 2;
+-#else
+-  // Bilinear-only path: at most 1 effect.
+-  static constexpr size_t kMaxGuestOutputPaintEffects = 1;
+-#endif
+ 
+   struct GuestOutputPaintFlow {
+     // Letterbox on up to 4 sides.
+@@ -549,7 +538,6 @@ class Presenter {
+     }
+   };
+ 
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+   static constexpr float CalculateCasPostSetupSharpness(float sharpness) {
+     // CasSetup const1.x.
+     return -1.0f / (8.0f - 3.0f * sharpness);
+@@ -616,7 +604,6 @@ class Presenter {
+       sharpness_post_setup = CalculatePostSetupSharpness(config.GetFsrSharpnessReduction());
+     }
+   };
+-#endif  // defined(REX_HAS_FIDELITYFX_SDK)
+ 
+   explicit Presenter(HostGpuLossCallback host_gpu_loss_callback)
+       : host_gpu_loss_callback_(host_gpu_loss_callback) {}
+@@ -680,6 +667,10 @@ class Presenter {
+                                                uint32_t host_rt_width, uint32_t host_rt_height,
+                                                uint32_t max_rt_width, uint32_t max_rt_height,
+                                                const GuestOutputPaintConfig& config) const;
++  // Logs the guest output size, the effects scaling it and the size they write into the swap chain when they
++  // change. Painting the main target is serialized, so it needs no lock.
++  static void LogGuestOutputPaintFlow(const GuestOutputPaintFlow& flow, uint32_t swap_chain_width,
++                                      uint32_t swap_chain_height);
+   // is_8bpc_out_ref is where to write whether the source actually has no more
+   // than 8 bits of precision per channel (though the image provided by the
+   // refresher may still have a higher storage precision) - if not written, it
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index be49d39..9ea45eb 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -14,6 +14,7 @@
+ #include <cctype>
+ #include <chrono>
+ #include <ctime>
++#include <string>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+@@ -52,6 +53,12 @@ REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
+                       "Guest output effect: bilinear, cas, fsr, fsr2, fsr3")
+     .allowed({"bilinear", "cas", "fsr", "fsr2", "fsr3"})
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++#else
++REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
++                      "Guest output effect: bilinear, cas, fsr")
++    .allowed({"bilinear", "cas", "fsr"})
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++#endif
+ 
+ REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
+                       rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessDefault,
+@@ -73,15 +80,12 @@ REXCVAR_DEFINE_DOUBLE(present_fsr_sharpness_reduction,
+            rex::ui::Presenter::GuestOutputPaintConfig::kFsrSharpnessReductionMax)
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++#if defined(REX_HAS_FIDELITYFX_SDK)
+ REXCVAR_DEFINE_STRING(
+     present_fsr_quality_mode, "auto", "UI/Presenter",
+     "Temporal FSR quality mode: auto, nativeaa, quality, balanced, performance, ultra_performance")
+     .allowed({"auto", "nativeaa", "quality", "balanced", "performance", "ultra_performance"})
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+-#else
+-REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter", "Guest output effect: bilinear")
+-    .allowed({"bilinear"})
+-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ #endif
+ 
+ REXCVAR_DEFINE_BOOL(present_dither, false, "UI/Presenter",
+@@ -99,13 +103,13 @@ GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& effect_name
+   std::string lowered = effect_name;
+   std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                  [](unsigned char c) { return char(std::tolower(c)); });
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+   if (lowered == "cas") {
+     return GuestOutputPaintConfig::Effect::kCas;
+   }
+   if (lowered == "fsr") {
+     return GuestOutputPaintConfig::Effect::kFsr;
+   }
++#if defined(REX_HAS_FIDELITYFX_SDK)
+   if (lowered == "fsr2") {
+     return GuestOutputPaintConfig::Effect::kFsr2;
+   }
+@@ -258,6 +262,15 @@ void LogTemporalFsrQualityModeInputLimitOnce() {
+ }
+ #endif  // defined(REX_HAS_FIDELITYFX_SDK)
+ 
++bool IsFsrEffect(GuestOutputPaintConfig::Effect effect) {
++#if defined(REX_HAS_FIDELITYFX_SDK)
++  if (IsTemporalFsrCompatibilityEffect(effect)) {
++    return true;
++  }
++#endif
++  return effect == GuestOutputPaintConfig::Effect::kFsr;
++}
++
+ uint64_t SteadyNowNs() {
+   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+@@ -304,11 +317,11 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
+ #endif
+   config.SetAllowOverscanCutoff(REXCVAR_GET(present_allow_overscan_cutoff));
+   config.SetEffect(parsed_effect);
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+   config.SetCasAdditionalSharpness(float(REXCVAR_GET(present_cas_additional_sharpness)));
+   config.SetFsrMaxUpsamplingPasses(
+       uint32_t(std::max(int32_t(1), REXCVAR_GET(present_fsr_max_upsampling_passes))));
+   config.SetFsrSharpnessReduction(float(REXCVAR_GET(present_fsr_sharpness_reduction)));
++#if defined(REX_HAS_FIDELITYFX_SDK)
+   config.SetFsrQualityMode(ParsePresentFsrQualityMode(REXCVAR_GET(present_fsr_quality_mode)));
+ #endif
+   config.SetDither(REXCVAR_GET(present_dither));
+@@ -763,13 +776,10 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConf
+     modified = true;
+     request_repaint = true;
+   }
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+   if (guest_output_paint_config_.GetFsrSharpnessReduction() !=
+       new_config.GetFsrSharpnessReduction()) {
+     modified = true;
+-    if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
+-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
+-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
++    if (IsFsrEffect(new_config.GetEffect())) {
+       request_repaint = true;
+     }
+   }
+@@ -777,13 +787,10 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConf
+       new_config.GetCasAdditionalSharpness()) {
+     modified = true;
+     if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
+-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
+-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
+-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
++        IsFsrEffect(new_config.GetEffect())) {
+       request_repaint = true;
+     }
+   }
+-#endif
+   if (guest_output_paint_config_.GetDither() != new_config.GetDither()) {
+     modified = true;
+     request_repaint = true;
+@@ -955,6 +962,60 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
+   return std::move(consumer_lock);
+ }
+ 
++void Presenter::LogGuestOutputPaintFlow(const GuestOutputPaintFlow& flow, uint32_t swap_chain_width,
++                                        uint32_t swap_chain_height) {
++  struct Shape {
++    uint32_t input_width, input_height, output_width, output_height, swap_chain_width, swap_chain_height;
++    size_t effect_count;
++    GuestOutputPaintEffect last_effect;
++    bool operator==(const Shape&) const = default;
++  };
++  static Shape logged{};
++  if (!flow.effect_count) {
++    return;
++  }
++  const std::pair<uint32_t, uint32_t>& output = flow.effect_output_sizes[flow.effect_count - 1];
++  const Shape shape{flow.properties.frontbuffer_width, flow.properties.frontbuffer_height, output.first,
++                    output.second, swap_chain_width, swap_chain_height, flow.effect_count,
++                    flow.effects[flow.effect_count - 1]};
++  if (shape == logged) {
++    return;
++  }
++  logged = shape;
++  std::string effects;
++  for (size_t i = 0; i < flow.effect_count; ++i) {
++    const char* name = "other";
++    switch (flow.effects[i]) {
++      case GuestOutputPaintEffect::kBilinear:
++      case GuestOutputPaintEffect::kBilinearDither:
++        name = "bilinear";
++        break;
++      case GuestOutputPaintEffect::kCasSharpen:
++      case GuestOutputPaintEffect::kCasSharpenDither:
++        name = "cas sharpen";
++        break;
++      case GuestOutputPaintEffect::kCasResample:
++      case GuestOutputPaintEffect::kCasResampleDither:
++        name = "cas resample";
++        break;
++      case GuestOutputPaintEffect::kFsrEasu:
++        name = "fsr easu";
++        break;
++      case GuestOutputPaintEffect::kFsrRcas:
++      case GuestOutputPaintEffect::kFsrRcasDither:
++        name = "fsr rcas";
++        break;
++      default:
++        break;
++    }
++    effects += (i ? ", " : "") + std::string(name) + " " + std::to_string(flow.effect_output_sizes[i].first) + "x" +
++               std::to_string(flow.effect_output_sizes[i].second);
++  }
++  REXLOG_INFO("Presenter: input {}x{} | output {}x{} | swap chain {}x{} | effects: {}", shape.input_width,
++              shape.input_height, shape.output_width, shape.output_height, swap_chain_width, swap_chain_height,
++              effects);
++}
++
+ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+     const GuestOutputProperties& properties, uint32_t host_rt_width, uint32_t host_rt_height,
+     uint32_t max_rt_width, uint32_t max_rt_height, const GuestOutputPaintConfig& config) const {
+@@ -1072,11 +1133,8 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+   uint32_t output_width_clamped = std::min(output_width, max_rt_width);
+   uint32_t output_height_clamped = std::min(output_height, max_rt_height);
+ 
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+   if (config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
+-      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
+-      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
+-      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
++      IsFsrEffect(config.GetEffect())) {
+     // FidelityFX Super Resolution and Contrast Adaptive Sharpening only work
+     // good for up to 2x2 upscaling due to the way they fetch texels.
+     // CAS is primarily a sharpening filter, not an upscaling one (its upscaling
+@@ -1098,12 +1156,16 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+       ffx_last_size.first = properties.frontbuffer_width;
+       ffx_last_size.second = properties.frontbuffer_height;
+     }
+-    bool is_temporal_effect = config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
+-                              config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3;
++#if defined(REX_HAS_FIDELITYFX_SDK)
++    bool is_temporal_effect = IsTemporalFsrCompatibilityEffect(config.GetEffect());
+     bool temporal_quality_mode_forced =
+         is_temporal_effect &&
+         config.GetFsrQualityMode() != GuestOutputPaintConfig::FsrQualityMode::kAuto;
+-    if ((config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr || is_temporal_effect) &&
++#else
++    constexpr bool is_temporal_effect = false;
++    constexpr bool temporal_quality_mode_forced = false;
++#endif
++    if (IsFsrEffect(config.GetEffect()) &&
+         ((ffx_last_size.first < output_width_clamped ||
+           ffx_last_size.second < output_height_clamped) ||
+          temporal_quality_mode_forced)) {
+@@ -1112,6 +1174,7 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+       // EASU will always write to intermediate images, and RCAS supports only
+       // 1:1.
+       if (is_temporal_effect) {
++#if defined(REX_HAS_FIDELITYFX_SDK)
+         uint32_t temporal_input_width = ffx_last_size.first;
+         uint32_t temporal_input_height = ffx_last_size.second;
+         uint32_t quality_mode_render_width = 0;
+@@ -1152,6 +1215,7 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+         assert_true(flow.effect_count < flow.effects.size());
+         flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
+         flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kFsrEasu;
++#endif
+       } else {
+         uint32_t easu_max_passes = config.GetFsrMaxUpsamplingPasses();
+         uint32_t easu_pass_count = 0;
+@@ -1187,7 +1251,6 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+                                               : GuestOutputPaintEffect::kCasResample;
+     }
+   }
+-#endif  // defined(REX_HAS_FIDELITYFX_SDK)
+ 
+   std::pair<uint32_t, uint32_t>* last_pre_bilinear_effect_size =
+       flow.effect_count ? &flow.effect_output_sizes[flow.effect_count - 1] : nullptr;
+@@ -1198,12 +1261,10 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+     // Clamp the output size of the last effect to the maximum render target
+     // size because it will go to an intermediate image now.
+     if (last_pre_bilinear_effect_size) {
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+       // RCAS only works for 1:1, clamping must be done explicitly for FSR.
+       assert_false(flow.effects[flow.effect_count - 1] == GuestOutputPaintEffect::kFsrRcas &&
+                    (last_pre_bilinear_effect_size->first > max_rt_width ||
+                     last_pre_bilinear_effect_size->second > max_rt_height));
+-#endif
+       last_pre_bilinear_effect_size->first =
+           std::min(last_pre_bilinear_effect_size->first, max_rt_width);
+       last_pre_bilinear_effect_size->second =
+@@ -1230,7 +1291,6 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+           last_effect = GuestOutputPaintEffect::kBilinearDither;
+         }
+         break;
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kCasSharpen:
+         last_effect = GuestOutputPaintEffect::kCasSharpenDither;
+         break;
+@@ -1240,7 +1300,6 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+       case GuestOutputPaintEffect::kFsrRcas:
+         last_effect = GuestOutputPaintEffect::kFsrRcasDither;
+         break;
+-#endif
+       default:
+         break;
+     }

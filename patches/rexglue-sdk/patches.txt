@@ -153,3 +153,7 @@
 0198-shader-storage-validation.patch                       windows,linux  rexgpu-xenos             iron-man-2 pair:0199,0200
 0199-d3d12-shader-storage-integrity.windows.patch          windows        rexgpu-xenos             iron-man-2 pair:0198
 0200-vulkan-shader-storage-integrity.linux.patch           linux          rexgpu-xenos             iron-man-2 pair:0198
+0201-presenter-spatial-upscalers.patch                     windows,linux  rexruntime               marvel     pair:0202,0203
+0202-d3d12-presenter-spatial-upscalers.windows.patch       windows        rexruntime               marvel     pair:0201
+0203-vulkan-presenter-spatial-upscalers.linux.patch        linux          rexruntime               marvel     pair:0201
+0204-d3d12-presenter-nvidia-image-scaling.windows.patch    windows        rexruntime               marvel     d3d12-specific

@@ -31,6 +31,9 @@ struct GraphicsAdapter {
   // deviceUUID). Empty when the platform reports neither.
   std::string location;
   int max_resolution_scale = kMaxResolutionScale;
+  // The card can emulate the EDRAM in pixel shaders: rasterizer-ordered views (Direct3D 12) or fragment shader
+  // interlock (Vulkan).
+  bool pixel_shader_edram = false;
 };
 
 // The hardware devices, each with the index ReXGlue counts it by; on Linux the best device (discrete before
@@ -202,6 +205,17 @@ inline std::optional<GraphicsAdapterChoice> ResolveGraphicsAdapter(std::string_v
     return first([&index](const GraphicsAdapter& a) { return a.index == *index; }).value_or(fallback);
   }
   return GraphicsAdapterChoice{adapters.front()};
+}
+
+// Whether the card the renderer selects for `configured_index` (-1 automatic, the first listed) can run the "rov" or
+// "fsi" render target path. False without a listed card.
+inline bool PixelShaderEdramSupported(const std::vector<GraphicsAdapter>& adapters, int configured_index) {
+  for (const GraphicsAdapter& adapter : adapters) {
+    if (configured_index < 0 || adapter.index == configured_index) {
+      return adapter.pixel_shader_edram;
+    }
+  }
+  return false;
 }
 
 // The Graphics card choices as {key, label}, one per adapter.

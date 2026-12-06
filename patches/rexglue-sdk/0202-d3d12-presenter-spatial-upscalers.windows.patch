@@ -1,0 +1,135 @@
+The Direct3D 12 half of 0201, ported from Marvel Ultimate Alliance (its 0127): the FSR 1 and CAS root signatures,
+pipelines and constants are built without the FidelityFX SDK, and the RTV heap has a slot for every intermediate
+image of the longest effect chain. The presenter logs the effect chain when it changes.
+
+diff --git a/include/rex/ui/d3d12/d3d12_presenter.h b/include/rex/ui/d3d12/d3d12_presenter.h
+index c5ef438..d6eec7a 100644
+--- a/include/rex/ui/d3d12/d3d12_presenter.h
++++ b/include/rex/ui/d3d12/d3d12_presenter.h
+@@ -132,12 +132,10 @@ class D3D12Presenter final : public Presenter {
+ 
+   enum GuestOutputPaintRootSignatureIndex : size_t {
+     kGuestOutputPaintRootSignatureIndexBilinear,
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+     kGuestOutputPaintRootSignatureIndexCasSharpen,
+     kGuestOutputPaintRootSignatureIndexCasResample,
+     kGuestOutputPaintRootSignatureIndexFsrEasu,
+     kGuestOutputPaintRootSignatureIndexFsrRcas,
+-#endif
+ 
+     kGuestOutputPaintRootSignatureCount,
+   };
+@@ -148,7 +146,6 @@ class D3D12Presenter final : public Presenter {
+       case GuestOutputPaintEffect::kBilinear:
+       case GuestOutputPaintEffect::kBilinearDither:
+         return kGuestOutputPaintRootSignatureIndexBilinear;
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kCasSharpen:
+       case GuestOutputPaintEffect::kCasSharpenDither:
+         return kGuestOutputPaintRootSignatureIndexCasSharpen;
+@@ -160,7 +157,6 @@ class D3D12Presenter final : public Presenter {
+       case GuestOutputPaintEffect::kFsrRcas:
+       case GuestOutputPaintEffect::kFsrRcasDither:
+         return kGuestOutputPaintRootSignatureIndexFsrRcas;
+-#endif
+       default:
+         assert_unhandled_case(effect);
+         return kGuestOutputPaintRootSignatureCount;
+@@ -183,7 +179,7 @@ class D3D12Presenter final : public Presenter {
+       // guest_output_intermediate_texture_paint_last_usage_.
+       kRTVIndexGuestOutputIntermediate0 = kRTVIndexSwapChainBuffer0 + kSwapChainBufferCount,
+ 
+-      kRTVCount = kRTVIndexGuestOutputIntermediate0 + kGuestOutputMailboxSize - 1,
++      kRTVCount = kRTVIndexGuestOutputIntermediate0 + kMaxGuestOutputPaintEffects - 1,
+     };
+ 
+     enum ViewIndex : UINT {
+diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
+index d9daa4a..743d951 100644
+--- a/src/ui/d3d12/d3d12_presenter.cpp
++++ b/src/ui/d3d12/d3d12_presenter.cpp
+@@ -49,7 +49,6 @@ namespace rex::ui::d3d12 {
+ namespace shaders {
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_bilinear_dither_ps.h"
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_bilinear_ps.h"
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_cas_resample_dither_ps.h"
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_cas_resample_ps.h"
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_cas_sharpen_dither_ps.h"
+@@ -57,7 +56,6 @@ namespace shaders {
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_easu_ps.h"
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_rcas_dither_ps.h"
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_rcas_ps.h"
+-#endif
+ #include "ui/shaders/bytecode/d3d12_5_1/guest_output_triangle_strip_rect_vs.h"
+ }  // namespace shaders
+ 
+@@ -635,6 +633,8 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+         guest_output_properties, paint_context_.swap_chain_width, paint_context_.swap_chain_height,
+         D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+         guest_output_paint_config);
++    LogGuestOutputPaintFlow(guest_output_flow, paint_context_.swap_chain_width,
++                            paint_context_.swap_chain_height);
+ 
+     // Check if all guest output paint effects are supported by the
+     // implementation.
+@@ -977,19 +977,16 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+           UINT effect_constants_size = 0;
+           union {
+             BilinearConstants bilinear;
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+             CasSharpenConstants cas_sharpen;
+             CasResampleConstants cas_resample;
+             FsrEasuConstants fsr_easu;
+             FsrRcasConstants fsr_rcas;
+-#endif
+           } effect_constants;
+           switch (guest_output_paint_root_signature_index) {
+             case kGuestOutputPaintRootSignatureIndexBilinear: {
+               effect_constants_size = sizeof(effect_constants.bilinear);
+               effect_constants.bilinear.Initialize(guest_output_flow, i);
+             } break;
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+             case kGuestOutputPaintRootSignatureIndexCasSharpen: {
+               effect_constants_size = sizeof(effect_constants.cas_sharpen);
+               effect_constants.cas_sharpen.Initialize(guest_output_flow, i,
+@@ -1008,7 +1005,6 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+               effect_constants_size = sizeof(effect_constants.fsr_rcas);
+               effect_constants.fsr_rcas.Initialize(guest_output_flow, i, guest_output_paint_config);
+             } break;
+-#endif
+             default:
+               break;
+           }
+@@ -1312,7 +1308,6 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
+     *(guest_output_paint_root_signatures_[kGuestOutputPaintRootSignatureIndexBilinear]
+           .ReleaseAndGetAddressOf()) = guest_output_paint_root_signature;
+   }
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+   // EASU (needs the sampler).
+   guest_output_paint_root_parameter_effect_constants.Constants.Num32BitValues =
+       sizeof(FsrEasuConstants) / sizeof(uint32_t);
+@@ -1375,7 +1370,6 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
+     *(guest_output_paint_root_signatures_[kGuestOutputPaintRootSignatureIndexCasResample]
+           .ReleaseAndGetAddressOf()) = guest_output_paint_root_signature;
+   }
+-#endif  // defined(REX_HAS_FIDELITYFX_SDK)
+ 
+   // Guest output painting pipelines.
+   D3D12_GRAPHICS_PIPELINE_STATE_DESC guest_output_paint_pipeline_desc = {};
+@@ -1406,7 +1400,6 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
+         guest_output_paint_pipeline_desc.PS.BytecodeLength =
+             sizeof(shaders::guest_output_bilinear_dither_ps);
+         break;
+-#if defined(REX_HAS_FIDELITYFX_SDK)
+       case GuestOutputPaintEffect::kCasSharpen:
+         guest_output_paint_pipeline_desc.PS.pShaderBytecode =
+             shaders::guest_output_ffx_cas_sharpen_ps;
+@@ -1447,7 +1440,6 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
+         guest_output_paint_pipeline_desc.PS.BytecodeLength =
+             sizeof(shaders::guest_output_ffx_fsr_rcas_dither_ps);
+         break;
+-#endif
+       default:
+         // Not supported by this implementation.
+         continue;

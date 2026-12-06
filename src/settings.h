@@ -14,6 +14,7 @@
 
 #include "graphics_adapters.h"
 #include "presentation_setting.h"
+#include "upscaling.h"
 #include "window_placement.h"
 
 REXCVAR_DECLARE(bool, iron_man_2_launcher);
@@ -75,6 +76,21 @@ void ApplyResolutionLimit(const std::filesystem::path& player_file,
 // Direct3D 12 draws a reduced Internal render resolution only on host render targets; picks them unless the player
 // set a path. Call with the player settings applied, before the graphics device is created.
 void ApplyInternalRenderPath();
+
+// What the runtime can run, from the values its present_effect accepts.
+UpscalerMask RuntimeUpscalers();
+
+// The saved Upscaling choice against the runtime: requested, effective and the reason they differ. Never rewrites the
+// saved value.
+UpscalerChoice ActiveUpscaler();
+
+// Sets present_effect and the method's sharpness for the Upscaling choice. Call with the player settings loaded, before
+// the presenter is created; Upscaling and its sharpness take effect at the next start.
+void ApplyUpscaler();
+
+// The render target path the renderer will use: "rtv", "rov" or "fsi", after the card's support is taken into account.
+std::string ActiveRenderTargetPath();
+std::string ActiveRenderTargetPath(const std::vector<GraphicsAdapter>& adapters);
 
 // Shrinks a windowed game's Window size that would not fit the display, without changing the saved choice.
 void FitGameWindow(const MonitorInfo& display);

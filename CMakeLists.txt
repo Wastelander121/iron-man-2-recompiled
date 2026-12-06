@@ -224,6 +224,17 @@ if(BUILD_TESTING)
     add_test(NAME iron_man_2_display_timing_tests COMMAND iron_man_2_display_timing_tests)
     set_tests_properties(iron_man_2_display_timing_tests PROPERTIES LABELS "display-timing" TIMEOUT 120)
 
+    add_executable(iron_man_2_advanced_graphics_tests tests/advanced_graphics_tests.cpp)
+    target_include_directories(iron_man_2_advanced_graphics_tests PRIVATE src tests
+        "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src/include" "${IM2_SDK_DIR}/include")
+    target_compile_definitions(iron_man_2_advanced_graphics_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_PATCH_DIR=\"${PROJECT_SOURCE_DIR}/patches/rexglue-sdk\""
+        "IM2_SDK_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src\"")
+    target_link_libraries(iron_man_2_advanced_graphics_tests PRIVATE iron_man_2_common_core rex::runtime Threads::Threads)
+    add_test(NAME iron_man_2_advanced_graphics_tests COMMAND iron_man_2_advanced_graphics_tests)
+    set_tests_properties(iron_man_2_advanced_graphics_tests PROPERTIES LABELS "advanced-graphics" TIMEOUT 120)
+
     set(_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/guest-fixtures")
     set(_fixture_sources)
     foreach(_function sub_8241E0A0 sub_823B5318 sub_827D1380 __savegprlr_24 __restgprlr_24
@@ -545,7 +556,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;linux-vulkan-parity;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback;build-test-release-hardening" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;linux-vulkan-parity;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback;build-test-release-hardening;advanced-graphics" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -571,6 +582,7 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests)
     im2_add_test_group(iron_man_2_linux_vulkan_parity_group iron_man_2_linux_vulkan_parity_tests
         iron_man_2_shader_storage_tests)
+    im2_add_test_group(iron_man_2_advanced_graphics_group iron_man_2_advanced_graphics_tests)
     im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
         iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
     im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests ${_input_sdl_device_tests})

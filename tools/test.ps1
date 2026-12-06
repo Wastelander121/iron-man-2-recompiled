@@ -2,7 +2,7 @@
 param(
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening' |
+        'All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics' |
             Where-Object { $_ -like "$word*" }
     })]
     [string]$Group = 'All',
@@ -19,7 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot -Parent
 $Results = [System.Collections.Generic.List[object]]::new()
-$ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening')
+$ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics')
 
 if ($ListGroups) {
     Write-Host 'Test groups (tools\test.ps1 -Group <name>):'
@@ -569,6 +569,7 @@ $CompiledGroups = @(
     @{ Groups = @('UpdaterHardening'); Check = 'Updater releases, checksums, downloads, ZIP safety, install transaction, recovery and helper'; Target = 'iron_man_2_updater_hardening_group'; Label = '^updater-hardening$'; Runtime = $true }
     @{ Groups = @('BugReportFeedback'); Check = 'Bug Report client, receipts, messages, player feedback and crash dumps against the Worker protocol on loopback'; Target = 'iron_man_2_bug_report_feedback_group'; Label = '^bug-report-feedback$'; Runtime = $true; Service = $true }
     @{ Groups = @('BuildTestReleaseHardening'); Check = 'Host CPU requirements, release naming and version tests (compiled)'; Target = 'iron_man_2_build_test_release_hardening_group'; Label = '^build-test-release-hardening$'; Runtime = $true }
+    @{ Groups = @('AdvancedGraphics'); Check = 'Spatial upscaling (FSR 1, CAS, NIS), temporal gate, HDR gate, MSAA and render target path, resource sizes, configuration and patches 0201 to 0204'; Target = 'iron_man_2_advanced_graphics_group'; Label = '^advanced-graphics$'; Runtime = $true; LinuxTree = $true }
     @{ Groups = @('LinuxVulkanParity'); Check = 'Vulkan pipeline cache helper, Linux patch contents, prepared Linux tree, RenderDoc policy and AppDir fixtures'; Target = 'iron_man_2_linux_vulkan_parity_group'; Label = '^linux-vulkan-parity$'; Runtime = $true; LinuxTree = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
@@ -605,7 +606,7 @@ if ($Selected.Count -or $ReadMedia) {
     }
 }
 
-if ($Group -in 'All', 'LinuxVulkanParity') {
+if ($Group -in 'All', 'LinuxVulkanParity', 'AdvancedGraphics') {
     Invoke-Check 'Linux and Windows patch series apply in order on the pinned baseline' { Initialize-PreparedSdkTrees }
 }
 
@@ -662,7 +663,7 @@ if ($Group -in 'All', 'LinuxVulkanParity') {
     Invoke-Check 'Linux AppRun selection of the bundled C++ runtime with a stand-in ldconfig and program' { Test-LinuxAppRunSelection }
 }
 
-if ($Group -in 'All', 'Runtime', 'LinuxVulkanParity', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {
+if ($Group -in 'All', 'Runtime', 'LinuxVulkanParity', 'AdvancedGraphics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline

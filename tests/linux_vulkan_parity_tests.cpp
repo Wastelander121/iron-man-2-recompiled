@@ -358,9 +358,10 @@ void TestPatchSeries() {
     }
   }
   EXPECT(on_disk == rows.size());
-  // Patch 0198 is shared and 0199 and 0200 are one per renderer, so each series gains two.
-  EXPECT(windows == 130);
-  EXPECT(linux == 117);
+  // Patch 0198 is shared and 0199 and 0200 are one per renderer, so each series gained two; 0201 is shared, 0202 and
+  // 0204 are Windows only and 0203 is Linux only.
+  EXPECT(windows == 133);
+  EXPECT(linux == 119);
 
   const std::string occlusion = ReadText(patches / "0192-vulkan-occlusion-query-end-pairing.linux.patch");
   const std::string constants = ReadText(patches / "0193-vulkan-unchanged-constant-writes.linux.patch");

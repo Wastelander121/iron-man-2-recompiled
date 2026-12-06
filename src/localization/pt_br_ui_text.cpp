@@ -853,6 +853,22 @@ An earlier report was not finished	Um relatório anterior não foi concluído
 It may or may not have reached the service. Sending it again uses the same report and does not create a second one.	Ele pode ou não ter chegado ao serviço. Enviar de novo usa o mesmo relatório e não cria um segundo.
 Resume sending	Retomar envio
 Discard	Descartar
+Upscaling	Upscaling
+Scales the finished picture to your window using the current frame only. Off keeps the picture as it is today. It is separate from Render resolution (how large the game draws) and Internal render resolution (a smaller draw size): an upscaler works on the render resolution, so the internal reduction is not used while it is on. Takes effect after the game restarts.	Amplia a imagem pronta para a sua janela usando somente o quadro atual. Desligado mantém a imagem como está hoje. É diferente da Resolução de render (o tamanho em que o jogo desenha) e da Resolução interna de render (um tamanho de desenho menor): o upscaler trabalha sobre a resolução de render, então a redução interna não é usada enquanto ele estiver ligado. Vale depois de reiniciar o jogo.
+AMD FSR 1	AMD FSR 1
+AMD CAS	AMD CAS
+NVIDIA NIS	NVIDIA NIS
+Not available in this runtime	Não disponível neste runtime
+Upscaling in use	Upscaling em uso
+Off: the saved method is not available on this graphics API	Desligado: o método salvo não está disponível nesta API gráfica
+Off: DLSS and FSR 3 are not supported	Desligado: DLSS e FSR 3 não são compatíveis
+Off: the saved method is not recognized	Desligado: o método salvo não é reconhecido
+Sharpness	Nitidez
+How much the upscaler sharpens the image. Higher is crisper and can show halos. The method's own default is used until you move the slider.	Quanto o upscaler afia a imagem. Valores maiores ficam mais nítidos e podem mostrar halos. O padrão do próprio método é usado até você mexer no controle.
+Not used while Upscaling is on	Não usada enquanto o Upscaling está ligado
+Fixed: the pixel shader render target path sets the samples	Fixo: o caminho de render targets em pixel shader define as amostras
+HDR	HDR
+Off: the game draws in SDR and no HDR output is available	Desligado: o jogo desenha em SDR e não há saída HDR disponível
 )PTBR";
 
 }  // namespace iron_man_2::localization

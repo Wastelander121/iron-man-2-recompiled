@@ -18,11 +18,13 @@
 #include "aspect_ratio.h"
 #include "controller_glyphs.h"
 #include "frame_rate.h"
+#include "hdr_capability.h"
 #include "internal_render_scale.h"
 #include "keybinds.h"
 #include "language.h"
 #include "localization/ui_text.h"
 #include "log_filter.h"
+#include "multisampling.h"
 #include "port_version.h"
 #include "presentation_setting.h"
 #include "settings.h"
@@ -451,21 +453,87 @@ void DrawDisplayPage(trg::Ui& ui, const std::vector<MonitorInfo>& monitors) {
            kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str(), FrameRateOptions());
 }
 
+namespace {
+
+// The method the pending (unsaved) choice would run, so the rows follow the launcher's own selection.
+UpscalerChoice PendingUpscaler(trg::Ui& ui) {
+  return ResolveUpscaler(ui.settings().Get(kUpscalerSetting, "off"), RuntimeUpscalers());
+}
+
+void UpscalingRows(trg::Ui& ui) {
+  const UpscalerMask available = RuntimeUpscalers();
+  if (available == UpscalerBit(Upscaler::kOff)) {
+    ui.Info("Upscaling", "Not available in this runtime");
+    return;
+  }
+  std::vector<trg::Option> options;
+  for (const UpscalerInfo& info : kUpscalers) {
+    if (available & UpscalerBit(info.upscaler)) {
+      options.push_back({info.key, info.label});
+    }
+  }
+  ui.Choice("Upscaling",
+            "Scales the finished picture to your window using the current frame only. Off keeps the picture as it is "
+            "today. It is separate from Render resolution (how large the game draws) and Internal render resolution "
+            "(a smaller draw size): an upscaler works on the render resolution, so the internal reduction is not used "
+            "while it is on. Takes effect after the game restarts.",
+            kUpscalerSetting, "off", options);
+  const UpscalerChoice choice = PendingUpscaler(ui);
+  switch (choice.fallback) {
+    case UpscalerFallback::kUnavailable:
+      ui.Info("Upscaling in use", "Off: the saved method is not available on this graphics API");
+      break;
+    case UpscalerFallback::kTemporalNotSupported:
+      ui.Info("Upscaling in use", "Off: DLSS and FSR 3 are not supported");
+      break;
+    case UpscalerFallback::kUnrecognizedValue:
+      ui.Info("Upscaling in use", "Off: the saved method is not recognized");
+      break;
+    default:
+      break;
+  }
+  if (choice.effective == Upscaler::kOff) {
+    return;
+  }
+  ui.Row("Sharpness",
+         "How much the upscaler sharpens the image. Higher is crisper and can show halos. The method's own default is "
+         "used until you move the slider.");
+  int sharpness = SharpnessPercentFor(choice.effective, ParseSharpness(ui.settings().Get(kUpscalerSharpnessSetting, "-1")));
+  ImGui::PushID(kUpscalerSharpnessSetting);
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (ImGui::SliderInt("##slider", &sharpness, 0, 100, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+    ui.settings().SetInt(kUpscalerSharpnessSetting, sharpness);
+  }
+  ImGui::PopID();
+}
+
+}  // namespace
+
 void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters, bool detecting) {
   GraphicsCardRow(ui, adapters, detecting);
   ui.Info("Renderer", GraphicsBackendName());
   RenderResolutionRow(ui, adapters);
-  ui.Combo("Internal render resolution",
-           "Renders the game internally at a lower resolution, then scales it to the selected render resolution. "
-           "Lower values improve GPU performance but reduce image sharpness.",
-           kInternalRenderScaleSetting, "100",
-           {{"100", "100% Native"}, {"75", "75% Performance"}, {"50", "50% Low-end"}});
+  if (PendingUpscaler(ui).effective == Upscaler::kOff) {
+    ui.Combo("Internal render resolution",
+             "Renders the game internally at a lower resolution, then scales it to the selected render resolution. "
+             "Lower values improve GPU performance but reduce image sharpness.",
+             kInternalRenderScaleSetting, "100",
+             {{"100", "100% Native"}, {"75", "75% Performance"}, {"50", "50% Low-end"}});
+  } else {
+    ui.Info("Internal render resolution", "Not used while Upscaling is on");
+  }
+  UpscalingRows(ui);
   ui.Choice("Anti-aliasing", "Smooths jagged edges after the frame is drawn. Extreme is softer but cleaner.",
             "swap_post_effect", "none", {{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}});
   if (rex::cvar::GetFlagInfo("native_2x_msaa")) {
-    ui.Toggle("Multisampling", "Lets the renderer use native 2\xC3\x97 MSAA where supported.",
-              "native_2x_msaa", true, "4\xC3\x97 MSAA (Compatibility)", "2\xC3\x97 MSAA");
+    if (!detecting && !HostRenderTargetsUsed(ActiveRenderTargetPath(adapters))) {
+      ui.Info("Multisampling", "Fixed: the pixel shader render target path sets the samples");
+    } else {
+      ui.Toggle("Multisampling", "Lets the renderer use native 2\xC3\x97 MSAA where supported.",
+                "native_2x_msaa", true, "4\xC3\x97 MSAA (Compatibility)", "2\xC3\x97 MSAA");
+    }
   }
+  ui.Info("HDR", "Off: the game draws in SDR and no HDR output is available");
   ui.Choice("Texture filtering", "Anisotropic filtering keeps textures sharp at oblique angles. Game leaves it to the game.",
             "anisotropic_override", "-1",
             {{"-1", "Game"},

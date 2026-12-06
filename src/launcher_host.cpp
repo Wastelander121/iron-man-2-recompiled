@@ -193,6 +193,7 @@ class LauncherHost final : public rex::ReXApp {
     }
 #endif
     ApplyGraphicsAdapter(PlayerSettingsPath(user_data_root()));
+    ApplyUpscaler();
     ApplyInternalRenderPath();
   }
 

@@ -80,14 +80,22 @@ std::string PciLocation(const LUID& luid) {
   return location;
 }
 
-int ResolutionLimit(IDXGIAdapter1* adapter, CreateDeviceFunction create_device) {
+struct AdapterTraitsRecord {
+  std::string location;
+  int max_resolution_scale;
+  bool pixel_shader_edram;
+};
+
+int ResolutionLimit(IDXGIAdapter1* adapter, CreateDeviceFunction create_device, bool& rov_supported) {
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (FAILED(create_device(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
     return kMaxResolutionScale;
   }
   D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
-  const bool tiled = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
-                     options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_1;
+  const bool options_known =
+      SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
+  rov_supported = options_known && options.ROVsSupported != FALSE;
+  const bool tiled = options_known && options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_1;
   D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT addresses{};
   const bool known = SUCCEEDED(
       device->CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &addresses, sizeof(addresses)));
@@ -95,13 +103,14 @@ int ResolutionLimit(IDXGIAdapter1* adapter, CreateDeviceFunction create_device) 
 }
 
 // Feature queries need a real device, so each adapter is asked once per run.
-std::pair<std::string, int> AdapterTraits(IDXGIAdapter1* adapter, const LUID& luid,
-                                          CreateDeviceFunction create_device) {
-  static std::map<std::pair<LONG, DWORD>, std::pair<std::string, int>> known;
+AdapterTraitsRecord AdapterTraits(IDXGIAdapter1* adapter, const LUID& luid, CreateDeviceFunction create_device) {
+  static std::map<std::pair<LONG, DWORD>, AdapterTraitsRecord> known;
   const std::pair<LONG, DWORD> id{luid.HighPart, luid.LowPart};
   auto found = known.find(id);
   if (found == known.end()) {
-    found = known.emplace(id, std::pair{PciLocation(luid), ResolutionLimit(adapter, create_device)}).first;
+    bool rov = false;
+    const int limit = ResolutionLimit(adapter, create_device, rov);
+    found = known.emplace(id, AdapterTraitsRecord{PciLocation(luid), limit, rov}).first;
   }
   return found->second;
 }
@@ -124,9 +133,9 @@ std::vector<GraphicsAdapter> ListGraphicsAdapters() {
         FAILED(create_device(adapter.Get(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr))) {
       continue;
     }
-    const auto [location, max_scale] = AdapterTraits(adapter.Get(), desc.AdapterLuid, create_device);
-    adapters.push_back(
-        {int(index), Utf8Name(desc.Description), desc.VendorId, desc.DeviceId, desc.SubSysId, location, max_scale});
+    const AdapterTraitsRecord traits = AdapterTraits(adapter.Get(), desc.AdapterLuid, create_device);
+    adapters.push_back({int(index), Utf8Name(desc.Description), desc.VendorId, desc.DeviceId, desc.SubSysId,
+                        traits.location, traits.max_resolution_scale, traits.pixel_shader_edram});
   }
   return adapters;
 }
@@ -204,6 +213,7 @@ struct VulkanDeviceRecord {
   int rank;
   std::string location;
   int max_resolution_scale;
+  bool fragment_shader_interlock;
 };
 
 int DeviceTypeRank(VkPhysicalDeviceType type) {
@@ -222,6 +232,45 @@ int DeviceTypeRank(VkPhysicalDeviceType type) {
 // ReXGlue's Vulkan GPU emulation refuses a device without these and silently opens another one.
 bool CanRunRenderer(const VkPhysicalDeviceFeatures& features) {
   return features.independentBlend && features.fragmentStoresAndAtomics && features.vertexPipelineStoresAndAtomics;
+}
+
+// ReXGlue's condition for render_target_path_vulkan = "fsi" (VulkanRenderTargetCache::Initialize), with the shared
+// memory binding count of SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2.
+bool FragmentShaderInterlockPathSupported(bool interlock, const VkPhysicalDeviceFeatures& features,
+                                          const VkPhysicalDeviceLimits& limits) {
+  const uint32_t shared_memory_bindings = limits.maxStorageBufferRange >= (UINT32_C(512) << 20)   ? 1
+                                          : limits.maxStorageBufferRange >= (UINT32_C(256) << 20) ? 2
+                                                                                                   : 4;
+  return interlock && features.fragmentStoresAndAtomics && features.sampleRateShading &&
+         limits.standardSampleLocations && shared_memory_bindings < limits.maxPerStageDescriptorStorageBuffers;
+}
+
+bool DeviceHasFragmentShaderInterlock(PFN_vkGetPhysicalDeviceFeatures2 features_2_of,
+                                      PFN_vkEnumerateDeviceExtensionProperties extensions_of, VkPhysicalDevice device,
+                                      const VkPhysicalDeviceProperties& properties) {
+  if (!features_2_of || !extensions_of || properties.apiVersion < VK_API_VERSION_1_1) {
+    return false;
+  }
+  uint32_t extension_count = 0;
+  if (extensions_of(device, nullptr, &extension_count, nullptr) != VK_SUCCESS) {
+    return false;
+  }
+  std::vector<VkExtensionProperties> extensions(extension_count);
+  if (extensions_of(device, nullptr, &extension_count, extensions.data()) < VK_SUCCESS) {
+    return false;
+  }
+  if (std::none_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties& extension) {
+        return std::string_view(extension.extensionName) == VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME;
+      })) {
+    return false;
+  }
+  VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock{};
+  interlock.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
+  VkPhysicalDeviceFeatures2 features{};
+  features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  features.pNext = &interlock;
+  features_2_of(device, &features);
+  return interlock.fragmentShaderSampleInterlock || interlock.fragmentShaderPixelInterlock;
 }
 
 std::string DeviceUuid(PFN_vkGetPhysicalDeviceProperties2 properties_of, VkPhysicalDevice device) {
@@ -292,6 +341,11 @@ std::vector<VulkanDeviceRecord> EnumerateVulkanDevices(const char* library_name)
   const auto ids_of = has_ids ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
                                     get_proc(instance, "vkGetPhysicalDeviceProperties2"))
                               : nullptr;
+  const auto features_2_of = has_ids ? reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                                           get_proc(instance, "vkGetPhysicalDeviceFeatures2"))
+                                     : nullptr;
+  const auto extensions_of = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+      get_proc(instance, "vkEnumerateDeviceExtensionProperties"));
   const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get_proc(instance, "vkDestroyInstance"));
   uint32_t count = 0;
   if (enumerate != nullptr && properties_of != nullptr && features_of != nullptr && memory_of != nullptr &&
@@ -317,7 +371,10 @@ std::vector<VulkanDeviceRecord> EnumerateVulkanDevices(const char* library_name)
         const bool identified = ids_of != nullptr && properties.apiVersion >= VK_API_VERSION_1_1;
         devices.push_back({int(index), details, DeviceTypeRank(properties.deviceType),
                            identified ? DeviceUuid(ids_of, physical[index]) : std::string(),
-                           MaxResolutionScaleFor(ResolveBufferBytes(features, properties.limits, memory))});
+                           MaxResolutionScaleFor(ResolveBufferBytes(features, properties.limits, memory)),
+                           FragmentShaderInterlockPathSupported(
+                               DeviceHasFragmentShaderInterlock(features_2_of, extensions_of, physical[index], properties),
+                               features, properties.limits)});
       }
     }
   }
@@ -337,7 +394,7 @@ std::vector<GraphicsAdapter> ListVulkanAdapters(const char* library) {
   std::vector<GraphicsAdapter> adapters;
   for (const VulkanDeviceRecord& device : EnumerateVulkanDevices(library)) {
     adapters.push_back({device.index, device.details.name, device.details.vendor_id, device.details.device_id, 0,
-                        device.location, device.max_resolution_scale});
+                        device.location, device.max_resolution_scale, device.fragment_shader_interlock});
   }
   return adapters;
 }

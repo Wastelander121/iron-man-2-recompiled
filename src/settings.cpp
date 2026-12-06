@@ -27,14 +27,18 @@
 #include "game_files.h"
 #include "game_manifest.h"
 #include "graphics_adapters.h"
+#include "graphics_detection.h"
+#include "hdr_capability.h"
 #include "input_summary.h"
 #include "internal_render_scale.h"
 #include "keybinds.h"
 #include "language.h"
 #include "localization/active_language.h"
 #include "legacy_settings.h"
+#include "multisampling.h"
 #include "skip_intro.h"
 #include "system_info.h"
+#include "upscaling.h"
 #include "window_settings.h"
 #include "updater/sha256.h"
 
@@ -57,6 +61,10 @@ REXCVAR_DEFINE_STRING(iron_man_2_language, "en", "Iron Man 2", "Game language, a
 REXCVAR_DEFINE_STRING(iron_man_2_ui_language, "en", "Iron Man 2", "Launcher language");
 REXCVAR_DEFINE_STRING(iron_man_2_graphics_adapter, "auto", "Iron Man 2",
                       "Graphics card: auto, or the index d3d12_adapter (Windows) or vulkan_device (Linux) takes (applied at start)");
+REXCVAR_DEFINE_STRING(iron_man_2_upscaler, "off", "Iron Man 2",
+                      "Upscaling: off, fsr (AMD FSR 1), cas (AMD CAS) or nis (NVIDIA NIS, Direct3D 12 only); applied at start");
+REXCVAR_DEFINE_INT32(iron_man_2_upscaler_sharpness, -1, "Iron Man 2",
+                     "Upscaling sharpness 0 to 100, or -1 for the method's own default");
 REXCVAR_DEFINE_INT32(iron_man_2_launcher_x, 0, "Iron Man 2", "Launcher window left edge, written by the launcher");
 REXCVAR_DEFINE_INT32(iron_man_2_launcher_y, 0, "Iron Man 2", "Launcher window top edge, written by the launcher");
 REXCVAR_DEFINE_INT32(iron_man_2_launcher_width, 0, "Iron Man 2", "Launcher window restored width, written by the launcher");
@@ -87,6 +95,8 @@ std::vector<std::string> GameSettingKeys() {
       kUiLanguageSetting,
       "resolution_scale",
       kInternalRenderScaleSetting,
+      kUpscalerSetting,
+      kUpscalerSharpnessSetting,
       "swap_post_effect",
       "native_2x_msaa",
       "anisotropic_override",
@@ -377,8 +387,14 @@ void GameSettings::ResetToDefaults() {
 }
 
 void GameSettings::Apply() const {
+  // The adapters found so far: a Play pressed while the detection is running must not wait for it.
+  const bool host_render_targets =
+      HostRenderTargetsUsed(ActiveRenderTargetPath(GraphicsAdapters().Poll().adapters));
   for (const auto& [key, value] : pending_) {
     if (IsWindowKey(key) || rex::cvar::GetFlagByName(key) == value) {
+      continue;
+    }
+    if (key == "native_2x_msaa" && !host_render_targets) {
       continue;
     }
     rex::cvar::SetFlagByName(key, value);
@@ -395,11 +411,93 @@ void ApplyLanguage() {
   REXLOG_INFO("Language: {} (user_language {})", language.label, language.xbox_language);
 }
 
+UpscalerMask RuntimeUpscalers() {
+  std::vector<std::string_view> allowed;
+  if (const rex::cvar::FlagEntry* effect = rex::cvar::GetFlagInfo("present_effect")) {
+    allowed.assign(effect->constraints.allowed_values.begin(), effect->constraints.allowed_values.end());
+  }
+  return AvailableUpscalers(kHostBackend, allowed);
+}
+
+UpscalerChoice ActiveUpscaler() {
+  return ResolveUpscaler(rex::cvar::GetFlagByName(kUpscalerSetting), RuntimeUpscalers());
+}
+
+namespace {
+
+void SetFlagIfDifferent(const char* name, const std::string& value) {
+  if (rex::cvar::GetFlagInfo(name) && rex::cvar::GetFlagByName(name) != value) {
+    rex::cvar::SetFlagByName(name, value);
+  }
+}
+
+std::string SharpnessValue(double value) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.3f", value);
+  return text;
+}
+
+}  // namespace
+
+void ApplyUpscaler() {
+  const UpscalerChoice choice = ActiveUpscaler();
+  if (choice.effective == Upscaler::kOff) {
+    return;
+  }
+  SetFlagIfDifferent("present_effect", UpscalerInfoFor(choice.effective).present_effect);
+  const int sharpness = ParseSharpness(rex::cvar::GetFlagByName(kUpscalerSharpnessSetting));
+  if (sharpness == kSharpnessUnset) {
+    return;
+  }
+  const PresentSharpness values = PresentSharpnessFor(choice.effective, sharpness);
+  switch (choice.effective) {
+    case Upscaler::kFsr1:
+      SetFlagIfDifferent("present_fsr_sharpness_reduction", SharpnessValue(values.fsr_reduction_stops));
+      break;
+    case Upscaler::kCas:
+      SetFlagIfDifferent("present_cas_additional_sharpness", SharpnessValue(values.cas_additional));
+      break;
+    default:
+      SetFlagIfDifferent("present_nis_sharpness", SharpnessValue(values.nis));
+      break;
+  }
+}
+
+std::string ActiveRenderTargetPath() {
+  return ActiveRenderTargetPath(CachedGraphicsAdapters());
+}
+
+std::string ActiveRenderTargetPath(const std::vector<GraphicsAdapter>& adapters) {
+  const int index = std::atoi(rex::cvar::GetFlagByName(kBackendAdapterCvar).c_str());
+  bool intel = false;
+  for (const GraphicsAdapter& adapter : adapters) {
+    if (index < 0 || adapter.index == index) {
+      intel = adapter.vendor_id == 0x8086;
+      break;
+    }
+  }
+#if defined(_WIN32)
+  const char* path_cvar = "render_target_path_d3d12";
+#else
+  const char* path_cvar = "render_target_path_vulkan";
+#endif
+  return EffectiveRenderTargetPath(kHostBackend, rex::cvar::GetFlagByName(path_cvar),
+                                   PixelShaderEdramSupported(adapters, index), intel);
+}
+
 void ApplyInternalRenderPath() {
+  const int saved = std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str());
+  const int percent = EffectiveInternalRenderScale(ActiveUpscaler().effective, saved);
+  if (percent != NormalizeInternalRenderScale(saved)) {
+    rex::cvar::SetFlagByName(kInternalRenderScaleSetting, std::to_string(percent));
+    static bool logged = false;
+    if (!std::exchange(logged, true)) {
+      REXLOG_INFO("Internal render resolution: {}% is not used while an upscaler is active", saved);
+    }
+  }
 #if defined(_WIN32)
   const std::optional<std::string_view> path =
-      RequiredRenderTargetPath(std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str()),
-                               rex::cvar::GetFlagByName("render_target_path_d3d12"));
+      RequiredRenderTargetPath(percent, rex::cvar::GetFlagByName("render_target_path_d3d12"));
   if (path && rex::cvar::SetFlagByName("render_target_path_d3d12", *path)) {
     REXLOG_INFO("Internal render resolution: using D3D12 host render targets");
   }
@@ -540,8 +638,20 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
   diagnostics.launcher_graphics.anti_aliasing =
       ChoiceLabel({{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}},
                   settings.Get("swap_post_effect", "none"), "Off");
-  diagnostics.launcher_graphics.multisampling =
-      settings.GetBool("native_2x_msaa", true) ? "2x native" : "4x compatibility";
+  const std::string render_target_path = ActiveRenderTargetPath();
+  const bool native_2x_msaa = settings.GetBool("native_2x_msaa", true);
+  const UpscalerMask upscalers = RuntimeUpscalers();
+  const UpscalerChoice saved_upscaling = ResolveUpscaler(settings.Get(kUpscalerSetting, "off"), upscalers);
+  const UpscalerChoice upscaling = ActiveUpscaler();
+  const int saved_sharpness = ParseSharpness(settings.Get(kUpscalerSharpnessSetting, "-1"));
+  const int internal_scale = std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str());
+  const GraphicsSizes sizes = ComputeGraphicsSizes(
+      scale, internal_scale, upscaling.effective,
+      FitGuestOutputSize({uint32_t(std::max(0, window.output_width)), uint32_t(std::max(0, window.output_height))}));
+  diagnostics.launcher_graphics.multisampling = MsaaLauncherText(render_target_path, native_2x_msaa);
+  diagnostics.launcher_graphics.upscaling = UpscalingText(saved_upscaling);
+  diagnostics.launcher_graphics.sharpness =
+      saved_sharpness == kSharpnessUnset ? "default" : std::to_string(saved_sharpness);
   diagnostics.launcher_graphics.texture_filtering =
       TextureFilteringName(settings.Get("anisotropic_override", "-1"));
 
@@ -586,10 +696,29 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
 
   diagnostics.gameplay.present = PresentationText(runtime_tearing);
 
+  const HdrDecision hdr = DecideHdr({}, false);
+  diagnostics.graphics.render_width = int(sizes.render.width);
+  diagnostics.graphics.render_height = int(sizes.render.height);
+  diagnostics.graphics.guest_width = int(sizes.guest.width);
+  diagnostics.graphics.guest_height = int(sizes.guest.height);
+  diagnostics.graphics.internal_width = int(sizes.host_internal.width);
+  diagnostics.graphics.internal_height = int(sizes.host_internal.height);
+  diagnostics.graphics.upscaler_output_width = int(sizes.upscaler_output.width);
+  diagnostics.graphics.upscaler_output_height = int(sizes.upscaler_output.height);
   diagnostics.graphics.msaa = diagnostics.launcher_graphics.multisampling;
   diagnostics.graphics.anti_aliasing = diagnostics.launcher_graphics.anti_aliasing;
   diagnostics.graphics.texture_filtering = diagnostics.launcher_graphics.texture_filtering;
-  diagnostics.graphics.render_target_path = CvarText("render_target_path_d3d12", "default");
+  diagnostics.graphics.render_target_path = render_target_path;
+  diagnostics.graphics.upscaler_requested = UpscalerInfoFor(upscaling.requested).key;
+  diagnostics.graphics.upscaler_effective = UpscalerInfoFor(upscaling.effective).key;
+  diagnostics.graphics.upscaler_fallback = UpscalerFallbackText(upscaling.fallback);
+  diagnostics.graphics.sharpness =
+      upscaling.effective == Upscaler::kOff
+          ? std::string()
+          : std::to_string(SharpnessPercentFor(upscaling.effective, ParseSharpness(rex::cvar::GetFlagByName(
+                                                                      kUpscalerSharpnessSetting)))) + "%";
+  diagnostics.graphics.hdr = hdr.enabled ? "hdr10" : "sdr";
+  diagnostics.graphics.color_space = "srgb";
 
   diagnostics.input.keyboard_mode = settings.GetBool("mnk_mode", true) ? "On" : "Off";
   diagnostics.input.controller = window.controller;
@@ -597,6 +726,12 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
   for (const std::string& line : FormatStartupDiagnostics(diagnostics)) {
     REXLOG_INFO("{}", line);
   }
+  REXLOG_INFO("Graphics pipeline: backend={} | guest {} | render {} | host internal {} | upscaler {} | output {} | "
+              "{} | render target path {} | HDR {}",
+              kHostBackend == GraphicsBackend::kDirect3D12 ? "Direct3D 12" : "Vulkan", SizeText(sizes.guest),
+              SizeText(sizes.render), SizeText(sizes.host_internal), UpscalingText(upscaling),
+              SizeText(sizes.upscaler_output), MsaaRuntimeText(render_target_path, native_2x_msaa),
+              render_target_path, HdrLogText(hdr));
   SetCrashRuntimeState(diagnostics.gpu.resolved_known ? diagnostics.gpu.resolved.c_str() : "unknown",
                        (std::to_string(display.width) + "x" + std::to_string(display.height) + " | window=" +
                         std::to_string(window.configured_width) + "x" + std::to_string(window.configured_height) +
@@ -604,9 +739,9 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
                         std::to_string(window.output_height))
                            .c_str(),
                        diagnostics.gameplay.present.c_str(),
-                       ("render=" + std::to_string(diagnostics.graphics.render_width) +
-                        "x" + std::to_string(diagnostics.graphics.render_height) + " | msaa=" +
-                        diagnostics.graphics.msaa)
+                       ("render=" + SizeText(sizes.render) + " | internal=" + SizeText(sizes.host_internal) +
+                        " | msaa=" + diagnostics.graphics.msaa + " | upscaler=" + diagnostics.graphics.upscaler_effective +
+                        " | target=" + render_target_path + " | hdr=" + diagnostics.graphics.hdr)
                            .c_str());
 }
 
