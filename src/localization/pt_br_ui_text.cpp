@@ -788,6 +788,11 @@ The download was cancelled. Nothing was changed.	O download foi cancelado. Nada 
 RESTORE PREVIOUS VERSION	RESTAURAR VERSÃO ANTERIOR
 An earlier update was interrupted. Restore the previous version before playing.	Uma atualização anterior foi interrompida. Restaure a versão anterior antes de jogar.
 An earlier update could not be undone. Reinstall the game files from the release page.	Uma atualização anterior não pôde ser desfeita. Reinstale os arquivos do jogo pela página da versão.
+Checking the selected game files	Verificando os arquivos do jogo selecionados
+Iron Man 2 version not supported yet	Versão do Iron Man 2 ainda não compatível
+This copy of Iron Man 2 is a version this port cannot run yet, so it was not installed. The installed game was not changed. Its details were written to the launcher log: open Bug Report and send that log to help add support for it.	Esta cópia do Iron Man 2 é uma versão que este port ainda não consegue executar, por isso não foi instalada. O jogo instalado não foi alterado. Os detalhes dela foram gravados no log do launcher: abra Relatar bug e envie esse log para ajudar a adicionar suporte a ela.
+Package not supported	Pacote não suportado
+The selection is an Xbox 360 package or a lone executable, not the game disc. This port installs only the Iron Man 2 disc image or its extracted folder. The installed game was not changed.	A seleção é um pacote do Xbox 360 ou um executável avulso, não o disco do jogo. Este port instala somente a imagem do disco do Iron Man 2 ou a pasta extraída dela. O jogo instalado não foi alterado.
 )PTBR";
 
 }  // namespace iron_man_2::localization

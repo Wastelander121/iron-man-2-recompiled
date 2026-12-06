@@ -11,6 +11,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace iron_man_2::content_fs {
@@ -142,6 +145,33 @@ bool IsPlainChildDirectory(const fs::path& parent, const fs::path& child) {
   return !ec && IsSameOrInside(real_parent, parent) && IsSameOrInside(parent, real_parent) &&
          IsSameOrInside(real_child, child) && IsSameOrInside(child, real_child) &&
          !IsLink(child) && fs::is_directory(child, ec);
+}
+
+bool FlushToDisk(const fs::path& path) {
+#if defined(_WIN32)
+  const DWORD attributes = GetFileAttributesW(path.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  // NTFS journals folder entries; only file data needs flushing.
+  if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+    return true;
+  }
+  const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const bool flushed = FlushFileBuffers(file) != 0;
+  return CloseHandle(file) != 0 && flushed;
+#else
+  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (file < 0) {
+    return false;
+  }
+  const bool flushed = fsync(file) == 0;
+  return close(file) == 0 && flushed;
+#endif
 }
 
 bool RenameWithRetry(const fs::path& from, const fs::path& to, const FileOps& ops, std::error_code& last) {

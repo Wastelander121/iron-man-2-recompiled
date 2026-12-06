@@ -18,6 +18,7 @@
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/logging.h>
+#include <rex/system/lzx.h>
 #include <rex/ui/image_decode.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
@@ -31,6 +32,7 @@
 #include "display_changes.h"
 #include "display_configuration.h"
 #include "dpi.h"
+#include "build_diagnostics.h"
 #include "game_files.h"
 #include "graphics_adapters.h"
 #include "graphics_detection.h"
@@ -612,7 +614,8 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   }
 
   void PagePlay(trg::Ui& ui) {
-    const PlayPageInfo info{game_files_, bool(cb_.play), paths_.game_dir, install_failure_, install_failure_text_};
+    const PlayPageInfo info{game_files_, bool(cb_.play), paths_.game_dir, install_failure_, install_failure_text_,
+                            install_failure_identity_};
     switch (DrawPlayPage(ui, info, install_)) {
       case PlayPageAction::kInstallImage:
         BrowseAndInstall(false);
@@ -645,6 +648,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   void StartInstall(const std::filesystem::path& source) {
     install_failure_.clear();
     install_failure_text_.clear();
+    install_failure_identity_.clear();
     achievements_.reset();
     achievements_tried_ = false;
     outcome_ = std::make_shared<InstallOutcome>();
@@ -658,7 +662,10 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
                           static_cast<long long>(progress.total_bytes));
             return !task.cancelled();
           };
-          outcome->result = InstallGame(source, game_dir, hooks);
+          DiagnosticsContext context;
+          context.port_version = PortVersion();
+          context.lzx = &lzx_decompress;
+          outcome->result = ImportGame(source, game_dir, hooks, context);
           if (outcome->result.ok()) {
             outcome->files = CheckGameFiles(game_dir).state;
           }
@@ -785,6 +792,9 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     }
     const InstallResult& result = outcome->result;
     const InstallMessage message = DescribeInstall(result.status);
+    for (const std::string& line : result.diagnostics) {
+      REXLOG_INFO("Build diagnostics: {}", line);
+    }
     if (result.ok() || result.status == InstallStatus::kCancelled) {
       if (result.ok()) {
         game_files_ = outcome->files;
@@ -801,6 +811,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     REXLOG_WARN("Game install failed: {} ({})", message.title, result.detail);
     install_failure_ = message.title;
     install_failure_text_ = message.text;
+    install_failure_identity_ = result.identity;
     launcher_->SetStatus(Tr("Install failed: ") + Tr(install_failure_), 8.0);
   }
 
@@ -876,6 +887,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   double leave_started_ = 0.0;
   std::string install_failure_;
   std::string install_failure_text_;
+  std::string install_failure_identity_;
   std::shared_ptr<InstallOutcome> outcome_;
   trg::Task install_;
   std::unique_ptr<LauncherAchievements> achievements_;

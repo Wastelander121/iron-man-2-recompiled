@@ -20,11 +20,16 @@ struct InstallHooks {
   std::function<bool(const InstallProgress&)> progress;
 };
 
+enum class CopyStep { kRead, kWrite, kFlush };
+
 // The file system calls an install makes that tests replace. An empty function means the real call.
 struct FileOps {
   std::function<void(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code&)> rename;
   std::function<void(const std::filesystem::path&, std::error_code&)> remove_all;
   std::function<uintmax_t(const std::filesystem::path&, std::error_code&)> available_space;
+  std::function<bool(const std::filesystem::path&)> flush;
+  // Fault injection only: true fails that step of copying the file to `dest`.
+  std::function<bool(CopyStep step, const std::filesystem::path& dest)> fails;
   std::chrono::milliseconds retry_delay{300};  // between attempts of a rename (antivirus can hold a new folder)
   int rename_attempts = 10;
 };
@@ -51,6 +56,8 @@ bool IsInside(const fs::path& root, const fs::path& path);
 // True when `child` is a real folder directly inside `parent`, reached without a link on the way.
 bool IsPlainChildDirectory(const fs::path& parent, const fs::path& child);
 bool RenameWithRetry(const fs::path& from, const fs::path& to, const FileOps& ops, std::error_code& last);
+// Writes a file's data, or a folder's entries on Linux, to the disk before a rename makes them live.
+bool FlushToDisk(const fs::path& path);
 
 enum class Removal { kGone, kUnsafe, kFailed };
 

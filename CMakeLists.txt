@@ -15,10 +15,19 @@ find_package(rexglue 0.10.0 EXACT REQUIRED CONFIG PATHS "${IM2_SDK_DIR}" NO_DEFA
 
 find_package(Threads REQUIRED)
 add_library(iron_man_2_installer STATIC
+    src/build_diagnostics.cpp
+    src/build_locators.cpp
     src/content_fs.cpp
     src/game_files.cpp
-    src/xdvdfs.cpp)
-target_include_directories(iron_man_2_installer PUBLIC src)
+    src/install_source.cpp
+    src/stfs.cpp
+    src/xdvdfs.cpp
+    src/xex_info.cpp
+    tools/xex-dump/rijndael-alg-fst.c)
+target_include_directories(iron_man_2_installer PUBLIC src PRIVATE tools/xex-dump)
+# Public-domain reference AES, kept byte-identical to its upstream; its warnings are not ours.
+set_source_files_properties(tools/xex-dump/rijndael-alg-fst.c TARGET_DIRECTORY iron_man_2_installer
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
 target_link_libraries(iron_man_2_installer PRIVATE Threads::Threads)
 
 # Session, crash and diagnostics code shared by the launcher and its headless tests.
@@ -93,6 +102,21 @@ if(BUILD_TESTING)
     target_link_libraries(iron_man_2_installer_tests PRIVATE iron_man_2_installer Threads::Threads)
     add_test(NAME iron_man_2_installer_tests COMMAND iron_man_2_installer_tests)
     set_tests_properties(iron_man_2_installer_tests PROPERTIES LABELS "installer;xdvdfs" TIMEOUT 90)
+
+    # Format, build and content diagnostics, locators and the import gate, on synthetic media in temporary
+    # directories; the updater's lock is linked to prove both exclude each other.
+    add_executable(iron_man_2_install_build_diagnostics_tests tests/install_build_diagnostics_tests.cpp
+        src/updater/update_journal.cpp src/updater/sha256.cpp src/updater/update_paths.cpp)
+    target_include_directories(iron_man_2_install_build_diagnostics_tests PRIVATE src tests tools/xex-dump)
+    target_compile_definitions(iron_man_2_install_build_diagnostics_tests PRIVATE
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
+    target_link_libraries(iron_man_2_install_build_diagnostics_tests PRIVATE iron_man_2_installer Threads::Threads)
+    if(MSVC)
+        target_compile_options(iron_man_2_install_build_diagnostics_tests PRIVATE /utf-8)
+    endif()
+    add_test(NAME iron_man_2_install_build_diagnostics_tests COMMAND iron_man_2_install_build_diagnostics_tests)
+    set_tests_properties(iron_man_2_install_build_diagnostics_tests PROPERTIES
+        LABELS "install-build-diagnostics" TIMEOUT 120)
 
     file(GLOB _test_icons CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/assets/launcher/icons/*.svg")
     list(SORT _test_icons)
@@ -449,12 +473,13 @@ if(BUILD_TESTING)
     function(im2_add_test_group name)
         add_custom_target(${name})
         add_dependencies(${name} ${ARGN})
-        if(TARGET iron_man_2_runtime_identity_tests AND NOT name MATCHES "installer|icons")
+        if(TARGET iron_man_2_runtime_identity_tests AND NOT name MATCHES "installer|icons|install_build")
             add_dependencies(${name} iron_man_2_runtime_identity_tests)
         endif()
     endfunction()
     get_property(_diagnostics_tests DIRECTORY PROPERTY IM2_DIAGNOSTICS_TESTS)
     im2_add_test_group(iron_man_2_installer_group iron_man_2_installer_tests)
+    im2_add_test_group(iron_man_2_install_build_diagnostics_group iron_man_2_install_build_diagnostics_tests)
     im2_add_test_group(iron_man_2_icons_group iron_man_2_icon_tests iron_man_2_gate_tests)
     im2_add_test_group(iron_man_2_offline_save_group iron_man_2_offline_save_tests
         iron_man_2_saves_profiles_achievements_tests)

@@ -25,6 +25,7 @@ inline constexpr std::string_view kNormalLogPrefixes[] = {
     "Game files installed",
     "Game install cancelled",
     "Installing game files",
+    "Build diagnostics:",
     "Graphics card:",
     "Internal render resolution:",
     "Ultrawide diagnostics:",

@@ -16,6 +16,36 @@ inline constexpr std::array<uint8_t, 32> kXexSha256 = {
     0x04, 0xFA, 0x1A, 0x29, 0x11, 0xA9, 0x44, 0x65, 0xE9, 0x3F, 0x3F, 0x68, 0x8A, 0x6F, 0x9A, 0x3C,
 };
 
+// The supported build as the diagnostics compare other builds with it; only the XEX SHA-256 makes a build supported.
+inline constexpr uint32_t kVersion = 0x00000001;
+inline constexpr uint32_t kBaseVersion = 0x00000001;
+inline constexpr uint32_t kImageSize = 0x00AD0000;
+inline constexpr uint32_t kPeTimestamp = 0x4B834F46;
+
+struct ImportLibrary {
+  const char* name;
+  uint32_t version;
+  uint32_t min_version;
+  uint32_t records;
+};
+inline constexpr ImportLibrary kImportLibraries[] = {
+    {"xam.xex", 0x20247000, 0x2022FB00, 116},
+    {"xboxkrnl.exe", 0x20247000, 0x2022FB00, 269},
+};
+// SHA-256 of "name:ORD,ORD,...;..." over each library's distinct ordinals, in header order.
+inline constexpr char kImportOrdinalsSha256[] = "982D8B3AB33B2C6CD3FECD454AAC08CC4256B6B2BB6220D007784D74D8B83D10";
+
+struct CodeSection {
+  const char* name;
+  uint32_t address;
+  uint32_t size;
+  const char* sha256;
+};
+inline constexpr CodeSection kCodeSections[] = {
+    {".text", 0x821A0000, 0x0069F5C4, "1F393AD850846F9D0D6C2EA4E83CC0E632DFCEFFED153C7902A98954BB513850"},
+    {"PSFD00", 0x8283F600, 0x000050F4, "2C1A5833E4D5521361946AC737E15EA2AA5CE6AF1A36581CC2A8DEFA2C8F3AB2"},
+};
+
 struct RequiredFile {
   const char* path;
   uint64_t size;

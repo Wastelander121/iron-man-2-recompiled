@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -29,6 +29,7 @@ function Invoke-Check([string]$Name, [scriptblock]$Body) {
 $InstallerLabel = if ($Group -eq 'XDVDFS') { '^xdvdfs$' } else { '^installer$' }
 $CompiledGroups = @(
     @{ Groups = 'Installer', 'XDVDFS'; Check = 'Installer and XDVDFS'; Target = 'iron_man_2_installer_group'; Label = $InstallerLabel; Runtime = $false }
+    @{ Groups = @('InstallBuildDiagnostics'); Check = 'Install source formats, build and content diagnostics, locators, import gate and Bug Report section'; Target = 'iron_man_2_install_build_diagnostics_group'; Label = '^install-build-diagnostics$'; Runtime = $false }
     @{ Groups = @('Icons'); Check = 'Launcher icons and Play gate'; Target = 'iron_man_2_icons_group'; Label = '^(icons|gate)$'; Runtime = $false }
     @{ Groups = @('OfflineSave'); Check = 'Offline save, profile and achievement persistence'; Target = 'iron_man_2_offline_save_group'; Label = '^(offline-save|profile|achievement)$'; Runtime = $true }
     @{ Groups = @('RuntimeMemory'); Check = 'Runtime memory and physical heap stress'; Target = 'iron_man_2_runtime_memory_group'; Label = '^runtime-memory$'; Runtime = $true }

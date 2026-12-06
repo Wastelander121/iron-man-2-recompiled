@@ -1,7 +1,9 @@
 #include "game_files.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <cwctype>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -25,6 +27,7 @@
 
 #include "content_fs.h"
 #include "game_manifest.h"
+#include "install_source.h"
 #include "sha256.h"
 #include "xdvdfs.h"
 
@@ -33,6 +36,7 @@ namespace {
 
 namespace fs = std::filesystem;
 using namespace content_fs;
+using namespace install_source;
 
 constexpr uint64_t kSpaceMargin = 64ull << 20;
 constexpr size_t kChunkBytes = 1 << 20;
@@ -54,63 +58,6 @@ using content_fs::PathToUtf8;
 
 // ---- Paths ----
 
-std::vector<std::string_view> SplitPath(std::string_view path) {
-  std::vector<std::string_view> parts;
-  while (!path.empty()) {
-    const size_t end = path.find('/');
-    if (end != 0) {
-      parts.push_back(path.substr(0, end));
-    }
-    path = end == std::string_view::npos ? std::string_view{} : path.substr(end + 1);
-  }
-  return parts;
-}
-
-bool IsSafeRelativePath(std::string_view path) {
-  const auto parts = SplitPath(path);
-  return !parts.empty() && std::all_of(parts.begin(), parts.end(), xdvdfs::IsSafeName) &&
-         !path.starts_with('/') && !path.ends_with('/') && path.find("//") == std::string_view::npos;
-}
-
-fs::path FromPortable(std::string_view path) {
-  fs::path out;
-  for (const std::string_view part : SplitPath(path)) {
-    out /= fs::path(std::string(part));
-  }
-  return out;
-}
-
-std::optional<fs::path> FindEntry(const fs::path& dir, std::string_view name) {
-  const fs::path::string_type wanted = LowerNative(fs::path(std::string(name)).native());
-  std::error_code ec;
-  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-    if (LowerNative(it->path().filename().native()) == wanted) {
-      return it->path();
-    }
-  }
-  return std::nullopt;
-}
-
-// `relative` is forward-slash separated; every component is matched ignoring case.
-std::optional<fs::path> FindFile(const fs::path& root, std::string_view relative) {
-  if (!IsSafeRelativePath(relative)) {
-    return std::nullopt;
-  }
-  fs::path current = root;
-  for (const std::string_view part : SplitPath(relative)) {
-    const fs::path direct = current / fs::path(std::string(part));
-    const auto next = IsAbsent(direct) ? FindEntry(current, part) : direct;
-    if (!next || IsLink(*next)) {
-      return std::nullopt;
-    }
-    current = *next;
-  }
-  if (!IsPlainFile(current)) {
-    return std::nullopt;
-  }
-  return current;
-}
-
 // ---- Hashing ----
 
 bool HashStream(std::istream& in, uint64_t size, Sha256Digest& digest) {
@@ -130,14 +77,6 @@ bool HashStream(std::istream& in, uint64_t size, Sha256Digest& digest) {
 }
 
 // ---- Install sources ----
-
-struct SourceFile {
-  std::string path;  // as stored in the source, forward-slash separated
-  uint64_t size = 0;
-  bool complete = true;  // all of its data is present
-  fs::path real_path;    // folder sources
-  uint64_t offset = 0;   // image sources, absolute
-};
 
 uint32_t ReadBe32(const uint8_t* bytes) {
   return uint32_t(bytes[0]) << 24 | uint32_t(bytes[1]) << 16 | uint32_t(bytes[2]) << 8 | bytes[3];
@@ -183,131 +122,6 @@ InstallResult CheckExecutionId(const GameDescriptor& game, uint64_t size, Reader
   return Failure(InstallStatus::kWrongVersion, "XEX2 execution ID is missing");
 }
 
-class Source {
- public:
-  virtual ~Source() = default;
-  virtual std::optional<SourceFile> Find(std::string_view path) = 0;
-  virtual bool Read(const SourceFile& file, uint64_t position, void* out, size_t length) = 0;
-
-  bool Hash(const SourceFile& file, Sha256Digest& digest) {
-    Sha256 hash;
-    std::vector<char> buffer(kChunkBytes);
-    for (uint64_t position = 0; position < file.size;) {
-      const size_t want = size_t(std::min<uint64_t>(buffer.size(), file.size - position));
-      if (!Read(file, position, buffer.data(), want)) {
-        return false;
-      }
-      hash.Update(buffer.data(), want);
-      position += want;
-    }
-    digest = hash.Finish();
-    return true;
-  }
-};
-
-class ImageSource final : public Source {
- public:
-  xdvdfs::Result Open(const fs::path& file) { return image_.Open(file); }
-
-  std::optional<SourceFile> Find(std::string_view path) override {
-    const xdvdfs::File* found = image_.Find(path);
-    if (!found) {
-      return std::nullopt;
-    }
-    SourceFile file;
-    file.path = found->path;
-    file.size = found->size;
-    file.complete = image_.Contains(*found);
-    file.offset = found->offset;
-    return file;
-  }
-
-  bool Read(const SourceFile& file, uint64_t position, void* out, size_t length) override {
-    return position <= file.size && length <= file.size - position &&
-           image_.ReadAt(file.offset + position, out, length);
-  }
-
- private:
-  xdvdfs::Image image_;
-};
-
-class FolderSource final : public Source {
- public:
-  explicit FolderSource(fs::path root) : root_(std::move(root)) {}
-
-  std::optional<SourceFile> Find(std::string_view path) override {
-    if (!IsSafeRelativePath(path)) {
-      return std::nullopt;
-    }
-    SourceFile file;
-    fs::path current = root_;
-    for (const std::string_view part : SplitPath(path)) {
-      const std::vector<fs::path>& names = Listing(current);
-      const fs::path wanted(std::string{part});
-      auto match = std::find(names.begin(), names.end(), wanted);
-      if (match == names.end()) {
-        const fs::path::string_type key = LowerNative(wanted.native());
-        match = std::find_if(names.begin(), names.end(),
-                             [&](const fs::path& name) { return LowerNative(name.native()) == key; });
-      }
-      if (match == names.end()) {
-        return std::nullopt;
-      }
-      current /= *match;
-      if (IsLink(current)) {
-        return std::nullopt;
-      }
-      file.path += (file.path.empty() ? "" : "/") + match->string();
-    }
-    std::error_code ec;
-    if (!IsPlainFile(current)) {
-      return std::nullopt;
-    }
-    file.size = fs::file_size(current, ec);
-    if (ec) {
-      return std::nullopt;
-    }
-    file.real_path = std::move(current);
-    return file;
-  }
-
-  bool Read(const SourceFile& file, uint64_t position, void* out, size_t length) override {
-    if (position > file.size || length > file.size - position) {
-      return false;
-    }
-    if (open_path_ != file.real_path) {
-      if (!IsPlainFile(file.real_path)) {
-        return false;
-      }
-      open_.close();
-      open_.clear();
-      open_.open(file.real_path, std::ios::binary);
-      open_path_ = file.real_path;
-    }
-    open_.clear();
-    open_.seekg(std::streamoff(position));
-    open_.read(static_cast<char*>(out), std::streamsize(length));
-    return open_.gcount() == std::streamsize(length);
-  }
-
- private:
-  const std::vector<fs::path>& Listing(const fs::path& dir) {
-    auto [it, added] = listings_.try_emplace(dir);
-    if (added) {
-      std::error_code ec;
-      for (fs::directory_iterator entry(dir, ec), end; !ec && entry != end; entry.increment(ec)) {
-        it->second.push_back(entry->path().filename());
-      }
-    }
-    return it->second;
-  }
-
-  fs::path root_;
-  std::map<fs::path, std::vector<fs::path>> listings_;
-  std::ifstream open_;
-  fs::path open_path_;
-};
-
 // ---- Work folders ----
 
 struct WorkPaths {
@@ -317,6 +131,42 @@ struct WorkPaths {
   fs::path backup;
 };
 
+#if defined(_WIN32)
+// The name trg::update::UpdateInstallLock gives its mutex for `install_dir`.
+std::string UpdateLockName(const fs::path& install_dir) {
+  std::wstring key = install_dir.lexically_normal().native();
+  std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
+  const std::string utf8 = PathToUtf8(fs::path(key));
+  Sha256 hash;
+  hash.Update(utf8.data(), utf8.size());
+  std::string hex = ToHex(hash.Finish());
+  std::transform(hex.begin(), hex.end(), hex.begin(), [](char c) { return char(std::tolower(uint8_t(c))); });
+  return "Local\\IronMan2Update-" + hex;
+}
+
+// WAIT_ABANDONED hands over a mutex whose owner died, so it counts as taken.
+HANDLE TakeMutex(const std::string& name) {
+  const HANDLE handle = CreateMutexA(nullptr, FALSE, name.c_str());
+  const DWORD status = handle ? WaitForSingleObject(handle, 0) : WAIT_FAILED;
+  if (status == WAIT_OBJECT_0 || status == WAIT_ABANDONED) {
+    return handle;
+  }
+  if (handle) {
+    CloseHandle(handle);
+  }
+  return nullptr;
+}
+
+void GiveMutex(HANDLE handle) {
+  if (handle) {
+    ReleaseMutex(handle);
+    CloseHandle(handle);
+  }
+}
+#endif
+
+// Also excludes the updater (trg::update::UpdateInstallLock): on Linux both flock the same folder, on Windows the
+// updater's mutex for that folder is taken too.
 class InstallLock {
  public:
   explicit InstallLock(const fs::path& parent) {
@@ -324,10 +174,9 @@ class InstallLock {
     const auto key = LowerNative(parent.native());
     Sha256 hash;
     hash.Update(key.data(), key.size() * sizeof(wchar_t));
-    const std::string name = "Local\\IronMan2Install-" + ToHex(hash.Finish());
-    handle_ = CreateMutexA(nullptr, FALSE, name.c_str());
-    const DWORD status = handle_ ? WaitForSingleObject(handle_, 0) : WAIT_FAILED;
-    held_ = status == WAIT_OBJECT_0 || status == WAIT_ABANDONED;
+    handle_ = TakeMutex("Local\\IronMan2Install-" + ToHex(hash.Finish()));
+    update_handle_ = handle_ ? TakeMutex(UpdateLockName(parent)) : nullptr;
+    held_ = handle_ && update_handle_;
 #else
     fd_ = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     held_ = fd_ >= 0 && flock(fd_, LOCK_EX | LOCK_NB) == 0;
@@ -339,12 +188,8 @@ class InstallLock {
 
   ~InstallLock() {
 #if defined(_WIN32)
-    if (held_) {
-      ReleaseMutex(handle_);
-    }
-    if (handle_) {
-      CloseHandle(handle_);
-    }
+    GiveMutex(update_handle_);
+    GiveMutex(handle_);
 #else
     if (fd_ >= 0) {
       close(fd_);
@@ -358,6 +203,7 @@ class InstallLock {
   bool held_ = false;
 #if defined(_WIN32)
   HANDLE handle_ = nullptr;
+  HANDLE update_handle_ = nullptr;
 #else
   int fd_ = -1;
 #endif
@@ -606,6 +452,9 @@ InstallResult Installer::CheckTarget() {
 InstallResult Installer::PlanFiles() {
   const std::optional<SourceFile> xex = source_->Find(game_.xex_name);
   if (!xex) {
+    if (const std::string ambiguous = source_->Ambiguous(); !ambiguous.empty()) {
+      return Failure(InstallStatus::kNotAnInstallSource, "names differ only in letter case: " + ambiguous);
+    }
     return Failure(InstallStatus::kNotAnInstallSource, "the source has no " + game_.xex_name);
   }
   if (!xex->complete) {
@@ -634,6 +483,9 @@ InstallResult Installer::PlanFiles() {
   for (const GameDescriptor::File& required : game_.required_files) {
     std::optional<SourceFile> found = source_->Find(required.path);
     if (!found) {
+      if (const std::string ambiguous = source_->Ambiguous(); !ambiguous.empty()) {
+        return Failure(InstallStatus::kNotAnInstallSource, "names differ only in letter case: " + ambiguous);
+      }
       return Failure(InstallStatus::kIncomplete, "missing " + required.path);
     }
     if (found->size != required.size) {
@@ -697,17 +549,18 @@ InstallResult Installer::CheckSpace() {
 }
 
 InstallResult Installer::CopyOne(const SourceFile& file, const fs::path& dest, uint64_t& done) {
+  const auto fails = [&](CopyStep step) { return ops_.fails && ops_.fails(step, dest); };
   std::ofstream out(dest, std::ios::binary | std::ios::trunc);
   if (!out) {
     return Failure(InstallStatus::kIoError, "cannot create '" + PathToUtf8(dest) + "'");
   }
   for (uint64_t position = 0; position < file.size;) {
     const size_t want = size_t(std::min<uint64_t>(buffer_.size(), file.size - position));
-    if (!source_->Read(file, position, buffer_.data(), want)) {
+    if (fails(CopyStep::kRead) || !source_->Read(file, position, buffer_.data(), want)) {
       return Failure(InstallStatus::kIoError, "cannot read " + file.path + " from the source");
     }
     out.write(buffer_.data(), std::streamsize(want));
-    if (!out) {
+    if (!out || fails(CopyStep::kWrite)) {
       return Failure(InstallStatus::kIoError, "cannot write '" + PathToUtf8(dest) + "'");
     }
     position += want;
@@ -717,7 +570,7 @@ InstallResult Installer::CopyOne(const SourceFile& file, const fs::path& dest, u
     }
   }
   out.close();
-  if (out.fail()) {
+  if (out.fail() || fails(CopyStep::kFlush) || !(ops_.flush ? ops_.flush(dest) : FlushToDisk(dest))) {
     return Failure(InstallStatus::kIoError, "cannot finish '" + PathToUtf8(dest) + "'");
   }
   return {};
@@ -787,7 +640,8 @@ InstallResult Installer::Swap() {
     return Failure(InstallStatus::kUnsafeTarget, "the installation work folders changed during staging");
   }
   std::error_code error;
-  if (!fs::remove(paths_.staging / kStagingMarker, error) || error) {
+  if (!fs::remove(paths_.staging / kStagingMarker, error) || error ||
+      !(ops_.flush ? ops_.flush(paths_.staging) : FlushToDisk(paths_.staging))) {
     return Failure(InstallStatus::kIoError, "cannot finalize the staging folder");
   }
   const bool had_previous = !IsAbsent(paths_.target);
@@ -950,6 +804,15 @@ InstallMessage DescribeInstall(InstallStatus status) {
               "overlap. Nothing was changed. Choose separate, ordinary folders."};
     case InstallStatus::kBusy:
       return {"Install already in progress", "Wait for the other installation to finish and try again."};
+    case InstallStatus::kUnsupportedBuild:
+      return {"Iron Man 2 version not supported yet",
+              "This copy of Iron Man 2 is a version this port cannot run yet, so it was not installed. The installed "
+              "game was not changed. Its details were written to the launcher log: open Bug Report and send that "
+              "log to help add support for it."};
+    case InstallStatus::kUnsupportedContent:
+      return {"Package not supported",
+              "The selection is an Xbox 360 package or a lone executable, not the game disc. This port installs only "
+              "the Iron Man 2 disc image or its extracted folder. The installed game was not changed."};
     case InstallStatus::kIoError:
       return {"Could not write the game files",
               "Check that the drive is not full or write-protected and that no other program is using the game "

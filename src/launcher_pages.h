@@ -54,6 +54,7 @@ struct PlayPageInfo {
   std::filesystem::path game_dir;
   std::string failure_title;
   std::string failure_text;
+  std::string failure_identity;  // Title ID, Media ID, version and SHA-256; never translated
 };
 
 enum class PlayPageAction { kNone, kInstallImage, kUseFolder };

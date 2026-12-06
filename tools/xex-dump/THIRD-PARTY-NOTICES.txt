@@ -1,6 +1,9 @@
 Development-only tool: dump-xex-image.cpp decrypts and decompresses a Turtles XEX into
-game/analysis/*.image.bin for tools/find-missing-functions.py. It is never built into the
-game or the launcher and ships in no release.
+game/analysis/*.image.bin for tools/find-missing-functions.py. The tool is never built into the
+game or the launcher and ships in no release. Only rijndael-alg-fst.c and TinySHA1.hpp are also
+compiled into the launcher, where the install build diagnostics decrypt a selected XEX and check
+its compressed blocks; the launcher decompresses LZX with the ReXGlue runtime's own lzx_decompress,
+so this copy of libmspack is not.
 
 rijndael-alg-fst.c/h       Public domain. Vincent Rijmen, Antoon Bosselaers, Paulo Barreto.
 TinySHA1.hpp                ISC-style permissive license. Copyright (c) 2012-22 Saurav Mohapatra.

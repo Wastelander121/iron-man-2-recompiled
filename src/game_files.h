@@ -59,11 +59,15 @@ enum class InstallStatus {
   kUnsafeTarget,        // links in the work folders, or the source and the game folder overlap
   kBusy,
   kIoError,
+  kUnsupportedBuild,    // Iron Man 2, but a build, disc or Title Update this port does not support
+  kUnsupportedContent,  // a recognized Xbox 360 package or lone executable, which is not an install source
 };
 
 struct InstallResult {
   InstallStatus status = InstallStatus::kOk;
   std::string detail;  // technical text for the log only
+  std::vector<std::string> diagnostics;  // the build diagnostics report, for the log
+  std::string identity;                  // Title ID, Media ID, version and SHA-256 when known; not translated
   bool ok() const { return status == InstallStatus::kOk; }
 };
 

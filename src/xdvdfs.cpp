@@ -268,8 +268,14 @@ Result Image::Open(const std::filesystem::path& file) {
     files_.clear();
     return parsed;
   }
+  // Lookups ignore case, so two names that differ only in case would make the result depend on storage order.
   for (size_t i = 0; i < files_.size(); ++i) {
-    index_.emplace(LowerAscii(files_[i].path), i);
+    if (!index_.emplace(LowerAscii(files_[i].path), i).second) {
+      const std::string path = Printable(files_[i].path);
+      files_.clear();
+      index_.clear();
+      return {Status::kUnsafeName, "two entries differ only in letter case: " + path};
+    }
   }
   return {};
 }

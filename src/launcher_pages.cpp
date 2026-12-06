@@ -283,12 +283,15 @@ void KeyboardRow(trg::Ui& ui, const KeyboardAction& action) {
   }
 }
 
-void DrawInstallFailure(trg::Ui& ui, const std::string& title, const std::string& text) {
+void DrawInstallFailure(trg::Ui& ui, const std::string& title, const std::string& text, const std::string& identity) {
   ui.Spacer(4);
   ImGui::PushStyleColor(ImGuiCol_Text, ui.theme().warn_dot);
   ImGui::TextUnformatted(Tr(title).c_str());
   ImGui::PopStyleColor();
   ui.Help(Tr(text).c_str());
+  if (!identity.empty()) {
+    ui.Help(identity.c_str());
+  }
   ui.Spacer(4);
 }
 
@@ -338,7 +341,7 @@ PlayPageAction DrawPlayPage(trg::Ui& ui, const PlayPageInfo& info, trg::Task& in
   PlayPageAction action = PlayPageAction::kNone;
   DrawGameFilesStatus(ui, info, install);
   if (!info.failure_title.empty()) {
-    DrawInstallFailure(ui, info.failure_title, info.failure_text);
+    DrawInstallFailure(ui, info.failure_title, info.failure_text, info.failure_identity);
   }
   if (info.game_dir.empty()) {
     ui.Help("No game folder was given: start the game with --game_data_root.");
