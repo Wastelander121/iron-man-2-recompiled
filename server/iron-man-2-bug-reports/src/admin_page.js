@@ -171,6 +171,11 @@ details summary { cursor: pointer; font-weight: 600; }
 .bug-status-form input, .bug-status-form textarea { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-0); color: var(--text-primary); }
 .bug-log { max-height: 480px; overflow: auto; margin: 0; padding: 10px; background: var(--surface-0); border: 1px solid var(--border); border-radius: 6px; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre; }
 .bug-snapshot { margin-bottom: 8px; }
+.bug-diagnostics { max-height: 240px; overflow: auto; margin: 0 0 24px; padding: 10px; background: var(--surface-0); border: 1px solid var(--border); border-radius: 6px; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bug-confirm { margin: 0 0 16px; padding: 12px; border: 1px solid var(--error); border-radius: 6px; }
+.bug-confirm[hidden] { display: none; }
+.bug-confirm p { margin: 0 0 8px; }
+button.danger { background: var(--error); border-color: var(--error); }
 .tip {
   position: fixed;
   pointer-events: none;
@@ -221,36 +226,59 @@ const BODY = String.raw`</head>
         <label for="bug-status-filter">Status</label>
         <select id="bug-status-filter">
             <option value="">All statuses</option>
-            <option value="new">Open</option>
+            <option value="new">New</option>
             <option value="investigating">Investigating</option>
+            <option value="awaiting_player_test">Awaiting player test</option>
             <option value="fixed">Fixed</option>
             <option value="cannot_reproduce">Cannot reproduce</option>
             <option value="duplicate">Duplicate</option>
             <option value="not_a_bug">Not a bug</option>
             <option value="closed">Closed</option>
         </select>
+        <label for="bug-feedback-filter">Player feedback</label>
+        <select id="bug-feedback-filter">
+            <option value="">Any feedback</option>
+            <option value="pending">Awaiting response</option>
+            <option value="fixed">Player confirmed fixed</option>
+            <option value="not_fixed">Still happening</option>
+        </select>
         <button id="bug-refresh" type="button">Refresh reports</button>
+        <span id="bug-new" class="muted" role="status"></span>
         <span id="bug-count" class="muted" role="status"></span>
       </div>
       <p id="bug-empty" class="empty" hidden>No bug reports yet.</p>
       <div id="bug-list-wrap" class="scroll bug-list"><table id="bug-list"></table></div>
+      <div class="toolbar"><button id="bug-more" type="button" class="quiet" hidden>Load more reports</button></div>
     </div>
     <div id="bug-detail" class="panel bug-detail" hidden>
       <div class="toolbar bug-header">
         <h2 id="bug-title"></h2>
         <button id="bug-download" type="button">Download log</button>
+        <button id="bug-dump" type="button" hidden>Download crash dump</button>
         <button id="bug-copy" type="button" class="quiet">Copy log</button>
+        <button id="bug-delete" type="button" class="quiet">Delete report</button>
         <span id="bug-note" class="muted" role="status"></span>
         <button id="bug-close" type="button" class="quiet bug-close">Close report</button>
       </div>
+      <div id="bug-delete-confirm" class="bug-confirm" role="alertdialog" aria-labelledby="bug-delete-text" hidden>
+        <p id="bug-delete-text">Delete this report for good? Its log, status, player feedback and crash dump are removed together. The player can no longer look it up.</p>
+        <button id="bug-delete-yes" type="button" class="danger">Delete report</button>
+        <button id="bug-delete-no" type="button" class="quiet">Keep it</button>
+      </div>
       <p id="bug-text" class="bug-text"></p>
       <dl id="bug-facts" class="bug-facts"></dl>
+      <div id="bug-diagnostics-wrap" hidden>
+        <h3>Build diagnostics</h3>
+        <p class="muted">Sent by a launcher that could not identify the game build. Lines are shown as stored.</p>
+        <pre id="bug-diagnostics" class="bug-diagnostics" tabindex="0"></pre>
+      </div>
       <h3>Report status</h3>
       <div class="bug-status-form">
         <label for="bug-status">Status</label>
         <select id="bug-status">
-            <option value="new">Open</option>
+            <option value="new">New</option>
             <option value="investigating">Investigating</option>
+            <option value="awaiting_player_test">Awaiting player test</option>
             <option value="fixed">Fixed</option>
             <option value="cannot_reproduce">Cannot reproduce</option>
             <option value="duplicate">Duplicate</option>
@@ -258,6 +286,7 @@ const BODY = String.raw`</head>
             <option value="closed">Closed</option>
         </select>
         <p id="bug-status-meaning" class="muted"></p>
+        <p id="bug-feedback" class="muted" role="status"></p>
         <div id="bug-fixed-field" class="bug-status-field" hidden>
           <label for="bug-fixed">Fixed in version</label>
           <input id="bug-fixed" type="text" maxlength="32" autocomplete="off" placeholder="0.1.1">
@@ -268,6 +297,7 @@ const BODY = String.raw`</head>
         </div>
         <div class="toolbar">
           <button id="bug-status-save" type="button">Save status</button>
+          <button id="bug-retest" type="button" class="quiet" hidden>Ask for a new test</button>
           <span id="bug-status-note" class="muted" role="status"></span>
         </div>
       </div>
@@ -326,9 +356,16 @@ const JS = String.raw`(function () {
   var bugTicket = '';
   var bugLoadingTicket = '';
   var bugLogText = '';
+  var bugCurrent = null;
+  var bugTotal = 0;
+  var bugAwaiting = 0;
+  var bugCounts = {};
+  var PAGE = 100;
+  var FEEDBACK = { '': '\u2014', pending: 'Awaiting response', fixed: 'Player confirmed fixed', not_fixed: 'Still happening' };
   var BUG_STATUSES = {
-    new: ['Open', 'The report has not been reviewed yet.'],
+    new: ['New', 'The report has not been reviewed yet.'],
     investigating: ['Investigating', 'The report is being investigated.'],
+    awaiting_player_test: ['Awaiting player test', 'The player is asked to try a build and say whether the problem is gone. Their answer does not change this status.'],
     fixed: ['Fixed', 'The problem has been corrected.'],
     cannot_reproduce: ['Cannot reproduce', 'The problem could not be reproduced with the available information.'],
     duplicate: ['Duplicate', 'The same problem is already tracked by another report.'],
@@ -360,8 +397,10 @@ const JS = String.raw`(function () {
     var version = $('bug-version').value;
     var build = $('bug-build').value;
     var status = $('bug-status-filter').value;
+    var feedback = $('bug-feedback-filter').value;
     return bugReports.filter(function (r) {
-      return (!version || r.launcher_version === version) && (!build || r.guest === build) && (!status || r.status === status);
+      return (!version || r.launcher_version === version) && (!build || r.guest === build) && (!status || r.status === status) &&
+        (!feedback || r.player_feedback === feedback);
     });
   }
 
@@ -374,14 +413,29 @@ const JS = String.raw`(function () {
     var status = $('bug-status').value;
     $('bug-status-meaning').textContent = BUG_STATUSES[status] ? BUG_STATUSES[status][1] : '';
     $('bug-fixed-field').hidden = status !== 'fixed';
+    $('bug-retest').hidden = !(status === 'awaiting_player_test' && bugCurrent && bugCurrent.status === 'awaiting_player_test');
+  }
+
+  function feedbackLabel(value) { return FEEDBACK[value || ''] || value; }
+
+  function diagnosticLines(text) {
+    return String(text || '').split('\n').filter(function (line) { return line.indexOf('Build diagnostics:') >= 0; }).join('\n');
   }
 
   function bugStatusForm(r) {
+    bugCurrent = r;
     $('bug-status').value = r.status;
+    $('bug-feedback').textContent = r.status === 'awaiting_player_test' ? 'Player answer: ' + feedbackLabel(r.player_feedback) : '';
     $('bug-fixed').value = r.fixed_version || '';
     $('bug-message').value = r.player_message || '';
     $('bug-status-note').textContent = '';
     showBugStatusMeaning();
+  }
+
+  function dumpLabel(r) {
+    if (r.dump_status === 'stored') return r.dump_file + ' (' + fmt(r.dump_bytes) + ' bytes)';
+    if (r.dump_status === 'uploading') return 'Announced, not complete: ' + r.dump_file + ' (not downloadable)';
+    return '';
   }
 
   function bugDetail(r) {
@@ -396,11 +450,22 @@ const JS = String.raw`(function () {
     bugFact(facts, 'Submitted', stampLabel.format(r.ms) + ' (Sao Paulo)');
     bugFact(facts, 'Port version', r.launcher_version);
     bugFact(facts, 'Game image', bugBuildLabel(r.guest));
+    bugFact(facts, 'Title ID', r.title_id);
+    bugFact(facts, 'Media ID', r.media_id);
+    bugFact(facts, 'Game build', r.game_build);
+    bugFact(facts, 'XEX SHA-256', r.xex_sha256);
     bugFact(facts, 'Platform', r.platform);
     bugFact(facts, 'Operating system', r.operating_system);
     bugFact(facts, 'Runtime', r.runtime);
     bugFact(facts, 'Original log file', r.log_file);
     bugFact(facts, 'Log clipped', r.log_clipped === 'yes' ? 'Yes, only its end was sent' : 'No');
+    bugFact(facts, 'Crash dump', dumpLabel(r));
+    bugFact(facts, 'Player feedback', r.status === 'awaiting_player_test' ? feedbackLabel(r.player_feedback) : '');
+    var diagnostics = diagnosticLines(bugLogText);
+    $('bug-diagnostics').textContent = diagnostics;
+    $('bug-diagnostics-wrap').hidden = !diagnostics;
+    $('bug-dump').hidden = r.dump_status !== 'stored';
+    $('bug-delete-confirm').hidden = true;
     $('bug-log-name').textContent = 'Sanitized log';
     $('bug-log').textContent = bugLogText;
     $('bug-note').textContent = '';
@@ -422,6 +487,8 @@ const JS = String.raw`(function () {
   }
 
   function closeBugReport() {
+    bugCurrent = null;
+    $('bug-delete-confirm').hidden = true;
     bugTicket = '';
     bugLoadingTicket = '';
     bugLogText = '';
@@ -434,24 +501,27 @@ const JS = String.raw`(function () {
     else openBugReport(ticket);
   }
 
-  function downloadBugLog() {
+  function downloadBugLog() { return downloadBug('log', '.log', 'log'); }
+  function downloadBugDump() { return downloadBug('dump', '.dmp', 'crash dump'); }
+
+  function downloadBug(part, extension, what) {
     var ticket = bugTicket;
     if (!ticket) return Promise.resolve();
-    return fetch('/admin/api/incidents/' + encodeURIComponent(ticket) + '/log', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', credentials: 'omit' }).then(function (r) {
+    return fetch('/admin/api/incidents/' + encodeURIComponent(ticket) + '/' + part, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store', credentials: 'omit' }).then(function (r) {
       if (r.status === 401) throw new AuthError();
-      if (!r.ok) throw new Error('log');
+      if (!r.ok) throw new Error(part);
       var named = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '');
       return r.blob().then(function (blob) {
         var object = URL[OBJECT_MAKE](blob);
         var link = el('a');
         link.href = object;
-        link.download = named ? named[1] : ticket + '.log';
+        link.download = named ? named[1] : ticket + extension;
         link.click();
         setTimeout(function () { URL[OBJECT_DROP](object); }, 1000);
       });
     }).catch(function (error) {
       if (error instanceof AuthError) { signOut('The token was not accepted.'); return; }
-      $('bug-note').textContent = 'Could not download the log.';
+      $('bug-note').textContent = 'Could not download the ' + what + '.';
     });
   }
 
@@ -462,23 +532,24 @@ const JS = String.raw`(function () {
     return navigator.clipboard.writeText(bugLogText).then(function () { say('Log copied.'); }, function () { say('Could not copy the log.'); });
   }
 
-  function saveBugStatus() {
+  function saveBugStatus(retest) {
     var ticket = bugTicket;
     if (!ticket) return Promise.resolve();
     var status = $('bug-status').value;
     var change = { status: status, fixed_version: status === 'fixed' ? $('bug-fixed').value.trim() : '', player_message: $('bug-message').value };
+    if (retest === true) change.retest = true;
     return fetch('/admin/api/incidents/' + encodeURIComponent(ticket) + '/status', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(change), cache: 'no-store', credentials: 'omit' }).then(function (r) {
       if (r.status === 401) throw new AuthError();
       if (!r.ok) throw new Error('status');
       return r.json();
     }).then(function (saved) {
       bugReports.forEach(function (r) {
-        if (r.ticket === ticket) { r.status = saved.status; r.status_updated_at = saved.status_updated_at; }
+        if (r.ticket === ticket) { r.status = saved.status; r.status_updated_at = saved.status_updated_at; r.player_feedback = saved.player_feedback; }
       });
-      renderBugList();
+      loadBugReports();
       if (ticket !== bugTicket) return;
       bugStatusForm(saved);
-      $('bug-status-note').textContent = 'Saved.';
+      $('bug-status-note').textContent = retest === true ? 'New test requested.' : 'Saved.';
     }).catch(function (error) {
       if (error instanceof AuthError) { signOut('The token was not accepted.'); return; }
       if (ticket === bugTicket) $('bug-status-note').textContent = 'Could not save the status. Check the version and the message.';
@@ -499,18 +570,20 @@ const JS = String.raw`(function () {
     var node = $('bug-list');
     clear(node);
     var head = el('tr');
-    ['Report ID', 'Submitted', 'Port', 'Game image', 'Platform', 'Operating system', 'Description', 'Status'].forEach(function (c) { head.appendChild(el('th', '', c)); });
+    ['Report ID', 'Submitted', 'Port', 'Game build', 'Platform', 'Operating system', 'Description', 'Status', 'Feedback', 'Dump'].forEach(function (c) { head.appendChild(el('th', '', c)); });
     node.appendChild(head);
     shown.forEach(function (r) {
       var tr = el('tr', r.ticket === bugTicket ? 'selected' : '');
       tr.appendChild(bugTicketCell(r));
       tr.appendChild(el('td', '', stampLabel.format(r.ms)));
       tr.appendChild(el('td', '', r.launcher_version));
-      tr.appendChild(el('td', '', bugBuildLabel(r.guest)));
+      tr.appendChild(el('td', '', r.game_build || bugBuildLabel(r.guest)));
       tr.appendChild(el('td', '', r.platform));
       tr.appendChild(el('td', '', r.operating_system));
       tr.appendChild(el('td', 'bug-summary', r.preview));
       tr.appendChild(el('td', '', bugStatusLabel(r.status)));
+      tr.appendChild(el('td', '', r.status === 'awaiting_player_test' ? feedbackLabel(r.player_feedback) : ''));
+      tr.appendChild(el('td', '', r.dump_status === 'stored' ? 'Yes' : r.dump_status === 'uploading' ? 'Incomplete' : ''));
       node.appendChild(tr);
     });
     $('bug-empty').textContent = 'No bug reports yet.';
@@ -518,19 +591,47 @@ const JS = String.raw`(function () {
     $('bug-list-wrap').hidden = bugReports.length === 0;
     $('bug-count').textContent = !bugReports.length ? ''
       : shown.length === bugReports.length ? fmt(shown.length) + ' reports' : fmt(shown.length) + ' of ' + fmt(bugReports.length) + ' reports';
+    $('bug-more').hidden = bugReports.length >= bugTotal;
+    $('bug-more').textContent = 'Load more reports (' + fmt(bugTotal - bugReports.length) + ' not loaded)';
+    $('bug-new').textContent = bugTotal ? 'New: ' + fmt(bugCounts.new || 0) + ' \u00b7 Awaiting response: ' + fmt(bugAwaiting) + ' \u00b7 Total: ' + fmt(bugTotal) : '';
+  }
+
+  function takePage(r, append) {
+    var page = Array.isArray(r.incidents) ? r.incidents : [];
+    bugReports = append ? bugReports.concat(page) : page;
+    bugTotal = Number(r.total) || bugReports.length;
+    bugCounts = r.counts || {};
+    bugAwaiting = Number(r.awaiting_response) || 0;
+    bugOptions('bug-version', 'launcher_version');
+    bugOptions('bug-build', 'guest', bugBuildLabel);
+    renderBugList();
+  }
+
+  function bugLoadFailed(error) {
+    if (error instanceof AuthError) { signOut('The token was not accepted.'); return; }
+    $('bug-count').textContent = error && error.message ? error.message : 'Could not load the reports.';
+  }
+
+  function loadMoreBugReports() {
+    $('bug-count').textContent = 'Loading...';
+    return api('/admin/api/incidents?limit=' + PAGE + '&offset=' + bugReports.length).then(function (r) { takePage(r, true); }).catch(bugLoadFailed);
+  }
+
+  function deleteBugReport() {
+    var ticket = bugTicket;
+    if (!ticket) return Promise.resolve();
+    return api('/admin/api/incidents/' + encodeURIComponent(ticket), { method: 'DELETE' }).then(function () {
+      closeBugReport();
+      return loadBugReports();
+    }).catch(function (error) {
+      if (error instanceof AuthError) { signOut('The token was not accepted.'); return; }
+      $('bug-note').textContent = 'Could not delete the report.';
+    });
   }
 
   function loadBugReports() {
     $('bug-count').textContent = 'Loading...';
-    return api('/admin/api/incidents').then(function (r) {
-      bugReports = Array.isArray(r.incidents) ? r.incidents : [];
-      bugOptions('bug-version', 'launcher_version');
-      bugOptions('bug-build', 'guest', bugBuildLabel);
-      renderBugList();
-    }).catch(function (error) {
-      if (error instanceof AuthError) { signOut('The token was not accepted.'); return; }
-      $('bug-count').textContent = error && error.message ? error.message : 'Could not load the reports.';
-    });
+    return api('/admin/api/incidents?limit=' + Math.max(PAGE, bugReports.length) + '&offset=0').then(function (r) { takePage(r, false); }).catch(bugLoadFailed);
   }
 
   function showDashboard() {
@@ -567,11 +668,18 @@ const JS = String.raw`(function () {
   $('bug-version').addEventListener('change', renderBugList);
   $('bug-build').addEventListener('change', renderBugList);
   $('bug-status-filter').addEventListener('change', renderBugList);
+  $('bug-feedback-filter').addEventListener('change', renderBugList);
+  $('bug-more').addEventListener('click', loadMoreBugReports);
+  $('bug-dump').addEventListener('click', downloadBugDump);
+  $('bug-delete').addEventListener('click', function () { $('bug-delete-confirm').hidden = false; $('bug-delete-no').focus(); });
+  $('bug-delete-no').addEventListener('click', function () { $('bug-delete-confirm').hidden = true; });
+  $('bug-delete-yes').addEventListener('click', deleteBugReport);
+  $('bug-retest').addEventListener('click', function () { saveBugStatus(true); });
   $('bug-close').addEventListener('click', closeBugReport);
   $('bug-download').addEventListener('click', downloadBugLog);
   $('bug-copy').addEventListener('click', copyBugLog);
   $('bug-status').addEventListener('change', showBugStatusMeaning);
-  $('bug-status-save').addEventListener('click', saveBugStatus);
+  $('bug-status-save').addEventListener('click', function () { saveBugStatus(false); });
 
   token = storedToken();
   if (token) { $('remember').checked = true; showDashboard(); }

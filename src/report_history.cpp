@@ -24,6 +24,7 @@ constexpr size_t kPreviewCharacters = 60;
 constexpr std::string_view kStatuses[][2] = {
     {"new", "New"},
     {"investigating", "Investigating"},
+    {"awaiting_player_test", "Awaiting player test"},
     {"fixed", "Fixed"},
     {"cannot_reproduce", "Cannot reproduce"},
     {"duplicate", "Duplicate"},
@@ -53,6 +54,8 @@ std::string EntryJson(const TrackedReport& report) {
   out += "\"status_updated_at\":" + std::to_string(report.status_updated_at) + ",";
   Member(out, "fixed_version", report.fixed_version);
   Member(out, "player_message", report.player_message);
+  out += "\"message_updated_at\":" + std::to_string(report.message_updated_at) + ",";
+  Member(out, "test_feedback", report.test_feedback);
   out += "\"unseen\":";
   out += report.unseen ? "true" : "false";
   out += ",\"message_unseen\":";
@@ -84,6 +87,8 @@ TrackedReport EntryOf(const json::Value& entry) {
   report.status_updated_at = IntOf(entry.Find("status_updated_at"));
   report.fixed_version = StringOf(entry.Find("fixed_version"));
   report.player_message = StringOf(entry.Find("player_message"));
+  report.message_updated_at = IntOf(entry.Find("message_updated_at"));
+  report.test_feedback = StringOf(entry.Find("test_feedback"));
   report.unseen = BoolOf(entry.Find("unseen"));
   report.message_unseen = entry.Find("message_unseen") ? BoolOf(entry.Find("message_unseen"))
                                                        : report.unseen && !report.player_message.empty();
@@ -111,6 +116,10 @@ void SetAside(const fs::path& file) {
 const char* ReportStatusText(std::string_view status) {
   const auto found = std::find_if(std::begin(kStatuses), std::end(kStatuses), [&](const auto& pair) { return pair[0] == status; });
   return found == std::end(kStatuses) ? nullptr : (*found)[1].data();
+}
+
+bool AwaitsTestAnswer(const TrackedReport& report) {
+  return report.status == "awaiting_player_test" && report.test_feedback == "pending" && !report.unavailable;
 }
 
 std::string ReportStatusLine(const TrackedReport& report) {
@@ -151,21 +160,14 @@ void ReportHistory::Load() {
   NewestFirst(reports_);
 }
 
-bool ReportHistory::Save() const {
-  std::string root = "{\"version\":" + std::to_string(kHistoryVersion) + ",\"reports\":[";
-  for (size_t i = 0; i < reports_.size(); ++i) {
-    if (i) root += ',';
-    root += EntryJson(reports_[i]);
-  }
-  root += "]}";
-
+bool WriteFileAtomically(const fs::path& file, const std::string& text) {
   std::error_code ec;
-  fs::create_directories(file_.parent_path(), ec);
-  fs::path temporary = file_;
+  fs::create_directories(file.parent_path(), ec);
+  fs::path temporary = file;
   temporary += ".new";
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-    out << root;
+    out << text;
     out.flush();
     if (!out) {
       out.close();
@@ -174,11 +176,25 @@ bool ReportHistory::Save() const {
     }
   }
   fs::permissions(temporary, fs::perms::owner_read | fs::perms::owner_write, ec);
-  fs::rename(temporary, file_, ec);
+  fs::rename(temporary, file, ec);
   if (!ec) return true;
   std::error_code ignored;
   fs::remove(temporary, ignored);
   return false;
+}
+
+bool ReportHistory::Save() const {
+  std::string root = "{\"version\":" + std::to_string(kHistoryVersion) + ",\"reports\":[";
+  for (size_t i = 0; i < reports_.size(); ++i) {
+    if (i) root += ',';
+    root += EntryJson(reports_[i]);
+  }
+  root += "]}";
+  return WriteFileAtomically(file_, root);
+}
+
+bool ReportHistory::Contains(std::string_view ticket) const {
+  return std::any_of(reports_.begin(), reports_.end(), [&](const TrackedReport& r) { return r.ticket == ticket; });
 }
 
 bool ReportHistory::HasUnseen() const {
@@ -214,16 +230,23 @@ bool ReportHistory::Apply(const std::vector<ReportStatus>& statuses, const std::
     const auto found = std::find_if(reports_.begin(), reports_.end(), [&](const TrackedReport& r) { return r.ticket == status.ticket; });
     if (found == reports_.end()) continue;
     if (std::exchange(found->unavailable, false)) changed = true;
+    const bool message_changed = found->player_message != status.player_message ||
+                                 (!status.player_message.empty() && found->message_updated_at != status.message_updated_at);
     if (found->status == status.status && found->status_updated_at == status.updated_at &&
-        found->fixed_version == status.fixed_version && found->player_message == status.player_message) {
+        found->fixed_version == status.fixed_version && !message_changed && found->test_feedback == status.test_feedback) {
       continue;
     }
-    if (found->player_message != status.player_message) found->message_unseen = !status.player_message.empty();
+    // A status change alone is not a new message, and a refresh that changes nothing is not a reading.
+    if (message_changed) found->message_unseen = !status.player_message.empty();
+    const bool news = found->status != status.status || found->status_updated_at != status.updated_at ||
+                      found->fixed_version != status.fixed_version || message_changed;
     found->status = status.status;
     found->status_updated_at = status.updated_at;
     found->fixed_version = status.fixed_version;
     found->player_message = status.player_message;
-    found->unseen = true;
+    found->message_updated_at = status.message_updated_at;
+    found->test_feedback = status.test_feedback;
+    if (news) found->unseen = true;
     changed = true;
   }
   for (const std::string& ticket : asked) {
@@ -241,6 +264,14 @@ bool ReportHistory::MarkSeen(std::string_view ticket) {
   if (found == reports_.end() || (!found->unseen && !found->message_unseen)) return false;
   found->unseen = false;
   found->message_unseen = false;
+  return true;
+}
+
+bool ReportHistory::ApplyAnswer(std::string_view ticket, int64_t revision, std::string_view result) {
+  if (result != "fixed" && result != "not_fixed") return false;
+  const auto found = std::find_if(reports_.begin(), reports_.end(), [&](const TrackedReport& r) { return r.ticket == ticket; });
+  if (found == reports_.end() || found->status != "awaiting_player_test" || found->status_updated_at != revision) return false;
+  found->test_feedback = std::string(result);
   return true;
 }
 

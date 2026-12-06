@@ -142,15 +142,38 @@ bool DrawLogFacts(trg::Ui& ui, const GameLog& log) {
 }  // namespace
 
 IncidentPage::IncidentPage(Places places)
-    : places_(std::move(places)), my_reports_(MyReports(places_.user_dir / kReportHistoryFile)) {}
+    : places_(std::move(places)),
+      my_reports_(MyReports(places_.user_dir / kReportHistoryFile)),
+      pending_store_(places_.user_dir / kPendingReportFile) {
+  pending_ = pending_store_.Load();
+  if (pending_ && pending_->Filed()) {
+    if (const std::optional<IncidentPackage> package = PackageOf(*pending_)) {
+      my_reports_.Remember(*package, {IncidentOutcome::kSent, pending_->ticket, pending_->receipt, pending_->submitted_at});
+    }
+  }
+}
+
+IncidentPage::~IncidentPage() {
+  finding_.Cancel();
+  building_.Cancel();
+  sending_.Cancel();
+  dumping_.Cancel();
+  my_reports_.Stop();
+}
 
 void IncidentPage::Draw(trg::Ui& ui, const ReportFacts& facts) {
-  if (!logs_found_) FindLogs();
-  CollectDelivery();
+  if (!logs_found_ && !finding_.Active()) StartFindingLogs();
+  Collect();
   if (ImGui::GetFrameCount() != std::exchange(last_drawn_frame_, ImGui::GetFrameCount()) + 1) {
     my_reports_.RefreshIfStale(ConfiguredIncidentService());
   }
-  const bool sending = delivery_ != nullptr;
+  if (my_reports_.TakeNewReportRequest()) {
+    scroll_to_top_ = true;
+    focus_description_ = true;
+  }
+  if (std::exchange(scroll_to_top_, false)) ImGui::SetScrollY(0.0f);
+  if (previewed_ && !(previewed_facts_ == facts)) ForgetPreview();
+  const bool busy = Busy();
   if (CheckDraft(description_, !logs_.empty()) != problem_) problem_ = DraftProblem::kNone;
   AccentText(ui, kPrivacyHeadline);
   ui.Paragraph(kPrivacyNote);
@@ -161,41 +184,80 @@ void IncidentPage::Draw(trg::Ui& ui, const ReportFacts& facts) {
       my_reports_.ShowUpdate();
     }
   }
+  DrawPending(ui);
   ui.Heading("1. Report the problem");
-  DrawDescription(ui, sending);
+  DrawDescription(ui, busy);
   ui.Heading("2. Choose one game log");
-  DrawLogs(ui, sending);
+  DrawLogs(ui, busy);
+  DrawCrashReport(ui, busy);
   ui.Heading("3. Preview what will be sent");
-  DrawPreview(ui, facts, sending);
+  DrawPreview(ui, facts, busy);
   ui.Heading("4. Send");
-  DrawSend(ui, facts, sending);
+  DrawSend(ui, facts, busy);
   ui.EndRows();
-  my_reports_.Draw(ui);
+  my_reports_.Draw(ui, facts);
   ui.EndRows();
 }
 
-void IncidentPage::FindLogs() {
-  logs_ = FindGameLogs(places_.logs_dir, places_.running_log);
-  logs_found_ = true;
-  selected_ = DefaultGameLog(logs_);
+void IncidentPage::StartFindingLogs() {
+  finding_.Start([logs_dir = places_.logs_dir, running = places_.running_log](CancelToken&) { return FindGameLogs(logs_dir, running); });
 }
 
-void IncidentPage::CollectDelivery() {
-  if (!delivery_ || !delivery_->done) return;
-  result_ = delivery_->receipt;
-  if (result_->outcome == IncidentOutcome::kSent) sent_report_remembered_ = my_reports_.Remember(*delivery_->package, *result_);
-  delivery_.reset();
-  bring_result_into_view_ = true;
-  if (result_->outcome == IncidentOutcome::kSent) {
-    description_[0] = '\0';
-    ForgetPreview();
+void IncidentPage::Collect() {
+  if (std::optional<std::vector<GameLog>> found = finding_.Take()) {
+    logs_ = std::move(*found);
+    logs_found_ = true;
+    selected_ = DefaultGameLog(logs_);
+  }
+  if (std::optional<Built> built = building_.Take()) {
+    if (!built->package) {
+      log_failed_ = true;
+      bring_problem_into_view_ = true;
+      logs_found_ = false;
+    } else if (built->send_when_built) {
+      dump_problem_ = built->dump_problem;
+      StartSending(built->package);
+    } else {
+      dump_problem_ = built->dump_problem;
+      previewed_ = built->package;
+      previewed_facts_ = built->facts;
+      preview_text_ = IncidentPreviewText(*previewed_);
+      reconfirm_ = false;
+    }
+  }
+  if (std::optional<Delivered> delivered = sending_.Take()) {
+    result_ = delivered->receipt;
+    sent_package_ = delivered->package;
+    bring_result_into_view_ = true;
+    pending_ = pending_store_.Load();
+    if (result_->capabilities_changed) {
+      ForgetPreview();
+      reconfirm_ = true;
+    } else if (result_->outcome == IncidentOutcome::kSent) {
+      sent_report_remembered_ = my_reports_.Remember(*delivered->package, *result_);
+      description_[0] = '\0';
+      ForgetPreview();
+    } else if (result_->dump == DumpUpload::kChanged) {
+      // The player agreed to one file; a changed one needs a new preview, and with it a new report.
+      ForgetPreview();
+      dump_problem_ = DumpProblem::kChanged;
+    }
+  }
+  if (std::optional<DumpUpload> dumped = dumping_.Take()) {
+    if (result_) result_->dump = *dumped;
+    pending_ = pending_store_.Load();
+    dump_retried_ = true;
+    bring_result_into_view_ = true;
   }
 }
 
 void IncidentPage::ForgetPreview() {
+  building_.Cancel();
   previewed_.reset();
+  unfinished_.reset();
   preview_text_.clear();
   log_failed_ = false;
+  dump_problem_ = DumpProblem::kNone;
 }
 
 bool IncidentPage::AcceptDraft() {
@@ -205,17 +267,55 @@ bool IncidentPage::AcceptDraft() {
   return problem_ == DraftProblem::kNone;
 }
 
-std::shared_ptr<const IncidentPackage> IncidentPage::BuildPackage(const ReportFacts& facts) {
+void IncidentPage::StartBuilding(const ReportFacts& facts, bool send_when_built) {
+  if (building_.Active() || logs_.empty() || selected_ >= logs_.size()) return;
   log_failed_ = false;
-  const PrivateFacts private_facts = GatherPrivateFacts(places_.install_folders, places_.user_dir);
-  std::optional<IncidentPackage> package = BuildIncidentPackage(description_, logs_[selected_], facts, private_facts);
-  if (!package) {
-    log_failed_ = true;
-    bring_problem_into_view_ = true;
-    FindLogs();
-    return nullptr;
-  }
-  return std::make_shared<const IncidentPackage>(std::move(*package));
+  IncidentServiceConfig config = ConfiguredIncidentService();
+  config.log = [](const std::string& line) { REXLOG_INFO("{}", line); };
+  building_.Start([description = std::string(description_), log = logs_[selected_], facts, attach = attach_crash_dump_, config,
+                   folders = places_.install_folders, user_dir = places_.user_dir, send_when_built](CancelToken& cancel) {
+    Built built;
+    built.facts = facts;
+    built.send_when_built = send_when_built;
+    const PrivateFacts private_facts = GatherPrivateFacts(folders, user_dir);
+    if (cancel.Cancelled()) return built;
+    // The preview shows what this service takes, so it is asked first. No report goes with the question.
+    std::optional<ServiceCapabilities> service;
+    if (!config.url.empty()) {
+      IncidentCallOptions probe;
+      probe.cancel = &cancel;
+      service = ProbeServiceCapabilities(config, user_dir, probe);
+    }
+    if (cancel.Cancelled()) return built;
+    std::optional<IncidentPackage> package = BuildIncidentPackage(description, log, facts, private_facts, attach, &built.dump_problem,
+                                                                  service ? &*service : nullptr);
+    if (package) built.package = std::make_shared<const IncidentPackage>(std::move(*package));
+    return built;
+  });
+}
+
+void IncidentPage::StartSending(std::shared_ptr<const IncidentPackage> package) {
+  IncidentServiceConfig config = ConfiguredIncidentService();
+  if (config.url.empty() || !package) return;
+  config.log = [](const std::string& line) { REXLOG_INFO("{}", line); };
+  result_.reset();
+  dump_retried_ = false;
+  progress_->sent = 0;
+  progress_->total = package->dump ? package->dump->bytes : 0;
+  unfinished_ = package;
+  bring_result_into_view_ = true;
+  sending_.Start([config, package, store = &pending_store_, user_dir = places_.user_dir, progress = progress_](CancelToken& cancel) {
+    IncidentCallOptions options;
+    options.cancel = &cancel;
+    options.progress = [progress](uint64_t sent, uint64_t total) {
+      progress->sent = sent;
+      progress->total = total;
+    };
+    Delivered delivered;
+    delivered.package = package;
+    delivered.receipt = FileIncidentDurably(config, user_dir, *store, *package, options);
+    return delivered;
+  });
 }
 
 void IncidentPage::TogglePreview(const ReportFacts& facts) {
@@ -224,33 +324,108 @@ void IncidentPage::TogglePreview(const ReportFacts& facts) {
     return;
   }
   if (!AcceptDraft()) return;
-  previewed_ = BuildPackage(facts);
-  if (previewed_) preview_text_ = IncidentPreviewText(*previewed_);
+  StartBuilding(facts, false);
 }
 
-void IncidentPage::Send(trg::Ui& ui, const ReportFacts& facts) {
-  IncidentServiceConfig config = ConfiguredIncidentService();
-  if (config.url.empty()) return;
-  (void)ui;
+void IncidentPage::Send(const ReportFacts& facts) {
+  if (ConfiguredIncidentService().url.empty() || Busy() || building_.Active()) return;
   if (!AcceptDraft()) return;
-  std::shared_ptr<const IncidentPackage> package = previewed_ ? previewed_ : BuildPackage(facts);
-  if (!package) return;
-  config.log = [](const std::string& line) { REXLOG_INFO("{}", line); };
-  result_.reset();
-  delivery_ = std::make_shared<Delivery>();
-  delivery_->package = package;
-  bring_result_into_view_ = true;
-  std::thread([delivery = delivery_, package = std::move(package), config = config, user_dir = places_.user_dir] {
-    delivery->receipt = FileIncident(config, user_dir, *package);
-    delivery->done = true;
-  }).detach();
+  if (reconfirm_ && !previewed_) {
+    StartBuilding(facts, false);
+    return;
+  }
+  if (previewed_) StartSending(previewed_);
+  else if (unfinished_) StartSending(unfinished_);
+  else StartBuilding(facts, true);
 }
 
-void IncidentPage::DrawDescription(trg::Ui& ui, bool sending) {
+void IncidentPage::CancelSending() {
+  sending_.Cancel();
+  dumping_.Cancel();
+  IncidentReceipt cancelled;
+  cancelled.outcome = IncidentOutcome::kCancelled;
+  result_ = cancelled;
+  bring_result_into_view_ = true;
+}
+
+void IncidentPage::RetryCrashDump() {
+  IncidentServiceConfig config = ConfiguredIncidentService();
+  if (config.url.empty() || dumping_.Active() || !result_ || !sent_package_ || !sent_package_->dump) return;
+  config.log = [](const std::string& line) { REXLOG_INFO("{}", line); };
+  TrackedReport report;
+  report.ticket = result_->ticket;
+  report.receipt = result_->credential;
+  progress_->sent = 0;
+  progress_->total = sent_package_->dump->bytes;
+  dumping_.Start([config, package = sent_package_, report, store = &pending_store_, user_dir = places_.user_dir,
+                  progress = progress_](CancelToken& cancel) {
+    IncidentCallOptions options;
+    options.cancel = &cancel;
+    options.progress = [progress](uint64_t sent, uint64_t total) {
+      progress->sent = sent;
+      progress->total = total;
+    };
+    return SendCrashDumpDurably(config, user_dir, *store, *package, report, options);
+  });
+}
+
+void IncidentPage::DiscardPending() {
+  pending_store_.Clear();
+  pending_.reset();
+}
+
+void IncidentPage::ResumePending() {
+  if (!pending_ || Busy() || building_.Active() || ConfiguredIncidentService().url.empty()) return;
+  const std::optional<IncidentPackage> restored = PackageOf(*pending_);
+  if (!restored) {
+    DiscardPending();
+    return;
+  }
+  auto package = std::make_shared<const IncidentPackage>(*restored);
+  if (!pending_->Filed()) {
+    StartSending(package);
+    return;
+  }
+  IncidentReceipt filed;
+  filed.outcome = IncidentOutcome::kSent;
+  filed.ticket = pending_->ticket;
+  filed.credential = pending_->receipt;
+  filed.submitted_at = pending_->submitted_at;
+  filed.dump = DumpUpload::kFailed;
+  result_ = filed;
+  sent_package_ = package;
+  bring_result_into_view_ = true;
+  RetryCrashDump();
+}
+
+void IncidentPage::DrawPending(trg::Ui& ui) {
+  if (!pending_ || Busy() || unfinished_) return;
+  const bool filed = pending_->Filed();
+  if (filed && result_ && result_->outcome == IncidentOutcome::kSent && result_->ticket == pending_->ticket) return;
+  ui.StatusCard(trg::Status::kAttention, filed ? "A crash report was not fully sent" : "An earlier report was not finished",
+                filed ? "The report itself was sent. Sending the crash report again continues where it stopped and does not create a second report."
+                      : "It may or may not have reached the service. Sending it again uses the same report and does not create a second one.");
+  ui.Spacer(4);
+  const bool configured = !ConfiguredIncidentService().url.empty();
+  ImGui::BeginDisabled(!configured || building_.Active());
+  if (ImGui::Button(Tr(filed ? "Send crash report again" : "Resume sending"))) ResumePending();
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (ImGui::Button(Tr("Discard"))) DiscardPending();
+  if (!filed) {
+    const auto description = std::find_if(pending_->fields.begin(), pending_->fields.end(), [](const auto& field) { return field.first == "description"; });
+    if (description != pending_->fields.end()) FactValue(ui, ReportPreview(description->second));
+  }
+  ui.Spacer(4);
+}
+
+void IncidentPage::DrawDescription(trg::Ui& ui, bool busy) {
   const bool too_short = problem_ == DraftProblem::kDescriptionTooShort;
-  if (too_short && std::exchange(bring_problem_into_view_, false)) ImGui::SetKeyboardFocusHere();
+  if ((too_short && std::exchange(bring_problem_into_view_, false)) || std::exchange(focus_description_, false)) {
+    ImGui::SetKeyboardFocusHere();
+  }
   const ImVec4 frame = ImGui::GetStyleColorVec4(ImGuiCol_FrameBg);
-  ImGui::BeginDisabled(sending);
+  ImGui::BeginDisabled(busy);
   ImGui::PushStyleColor(ImGuiCol_FrameBg, too_short ? AlertedColor(frame, ui.theme().warn_dot, ImGui::GetTime() - problem_time_) : frame);
   const ImGuiInputTextFlags flags = ImGuiInputTextFlags_WordWrap | ImGuiInputTextFlags_CallbackEdit;
   if (ImGui::InputTextMultiline("##description", description_, sizeof(description_),
@@ -271,7 +446,11 @@ void IncidentPage::DrawDescription(trg::Ui& ui, bool sending) {
   ui.Help("What were you doing, what went wrong, and does it happen every time?");
 }
 
-void IncidentPage::DrawLogs(trg::Ui& ui, bool sending) {
+void IncidentPage::DrawLogs(trg::Ui& ui, bool busy) {
+  if (!logs_found_) {
+    ui.Paragraph("Looking for the game logs...");
+    return;
+  }
   if (logs_.empty()) {
     ui.Paragraph("No game log is available yet, so a report cannot be sent. Start the game once and try again. "
                  "Logs from crashes and startup failures are always kept.");
@@ -288,7 +467,7 @@ void IncidentPage::DrawLogs(trg::Ui& ui, bool sending) {
     LogRoleLine(ui, logs_[i].role);
     ui.RowControl();
     ImGui::PushID(int(i));
-    ImGui::BeginDisabled(sending);
+    ImGui::BeginDisabled(busy);
     ImGui::AlignTextToFramePadding();
     if (ImGui::RadioButton(Tr("Send this log"), selected_ == i) && selected_ != i) {
       selected_ = i;
@@ -306,10 +485,29 @@ void IncidentPage::DrawLogs(trg::Ui& ui, bool sending) {
   if (DrawLogFacts(ui, log)) trg::OpenUrl(Utf8(log.path));
 }
 
-void IncidentPage::DrawPreview(trg::Ui& ui, const ReportFacts& facts, bool sending) {
-  ImGui::BeginDisabled(sending);
+void IncidentPage::DrawCrashReport(trg::Ui& ui, bool busy) {
+  if (!logs_found_ || logs_.empty()) return;
+  ui.RowLeft("Attach crash report", "Only if the game crashed during the selected session. Off unless you turn it on.");
+  ui.RowControl();
+  ImGui::BeginDisabled(busy);
+  ImGui::AlignTextToFramePadding();
+  if (ImGui::Checkbox((std::string(Tr("Attach crash report")) + "##attach_crash_dump").c_str(), &attach_crash_dump_)) ForgetPreview();
+  ImGui::EndDisabled();
+  ui.EndRows();
+  if (attach_crash_dump_) {
+    WarningText(ui, "A crash report holds program memory and a list of loaded files. It is not privacy-filtered. "
+                    "It is sent only with this box ticked, for the selected session only.");
+    if (previewed_ && dump_problem_ != DumpProblem::kNone) {
+      if (const char* text = DumpProblemText(dump_problem_)) WarningText(ui, text);
+    }
+  }
+}
+
+void IncidentPage::DrawPreview(trg::Ui& ui, const ReportFacts& facts, bool busy) {
+  const bool building = building_.Active();
+  ImGui::BeginDisabled(busy || (building && !previewed_));
   const bool clicked = ui.ButtonRow("Preview", "Shows exactly what will be sent, after the privacy filter.",
-                                    PreviewButtonText(previewed_ != nullptr));
+                                    building && !previewed_ ? "Preparing..." : PreviewButtonText(previewed_ != nullptr));
   ImGui::EndDisabled();
   if (clicked) TogglePreview(facts);
   ui.EndRows();
@@ -320,25 +518,41 @@ void IncidentPage::DrawPreview(trg::Ui& ui, const ReportFacts& facts, bool sendi
   }
 }
 
-void IncidentPage::DrawSend(trg::Ui& ui, const ReportFacts& facts, bool sending) {
+void IncidentPage::DrawSend(trg::Ui& ui, const ReportFacts& facts, bool busy) {
   if (ConfiguredIncidentService().url.empty()) {
     ui.Help("The bug report service is not configured.");
     return;
   }
-  ImGui::BeginDisabled(sending);
+  const bool preparing = building_.Active();
+  ImGui::BeginDisabled(busy || preparing);
   const bool clicked = ui.ButtonRow("Send report", "Sends the selected log after the privacy filter is applied.",
-                                    sending ? "Sending..." : "Send report", true);
+                                    busy ? "Sending..." : "Send report", true);
   ImGui::EndDisabled();
-  if (clicked) Send(ui, facts);
+  if (clicked) Send(facts);
   ui.EndRows();
+  if (busy) {
+    if (ImGui::Button(Tr("Cancel sending"))) CancelSending();
+  }
   DrawResult(ui);
   if (std::exchange(bring_result_into_view_, false)) ImGui::SetScrollHereY(1.0f);
 }
 
-void IncidentPage::DrawResult(trg::Ui& ui) {
-  if (delivery_) {
-    ui.Spacer(4);
+void IncidentPage::DrawProgress(trg::Ui& ui) {
+  const uint64_t total = progress_->total.load();
+  if (total == 0) {
     ui.StatusCard(trg::Status::kBusy, "Sending your report...", "This takes a few seconds.");
+    return;
+  }
+  const uint64_t sent = std::min(progress_->sent.load(), total);
+  const float fraction = float(double(sent) / double(total));
+  const std::string title = std::string(Tr("Sending your report and the crash report...")) + " " + std::to_string(int(fraction * 100.0f)) + "%";
+  ui.StatusCard(trg::Status::kBusy, title.c_str(), "", fraction);
+}
+
+void IncidentPage::DrawResult(trg::Ui& ui) {
+  if (Busy()) {
+    ui.Spacer(4);
+    DrawProgress(ui);
     return;
   }
   if (!result_) return;
@@ -346,13 +560,30 @@ void IncidentPage::DrawResult(trg::Ui& ui) {
   switch (result_->outcome) {
     case IncidentOutcome::kSent: {
       const std::string id = std::string(Tr("Report ID:")) + " " + result_->ticket;
-      ui.StatusCard(trg::Status::kReady, "Report sent successfully", id.c_str());
+      const bool attached = result_->dump == DumpUpload::kStored;
+      const bool dump_problem = result_->dump != DumpUpload::kNotRequested && !attached;
+      ui.StatusCard(dump_problem ? trg::Status::kAttention : trg::Status::kReady,
+                    dump_problem ? "Report sent, but the crash report was not sent" : "Report sent successfully", id.c_str());
       ui.Spacer(4);
       if (ImGui::Button(Tr("Copy report ID"))) {
         ImGui::SetClipboardText(result_->ticket.c_str());
         ui.SetStatus("Report ID copied.");
       }
       if (!sent_report_remembered_) ui.Help("The report was sent, but it could not be added to My reports on this PC.");
+      if (attached) ui.Help("The crash report was sent with it.");
+      if (dump_problem) {
+        switch (result_->dump) {
+          case DumpUpload::kChanged:
+            ui.Help("The crash report changed after the report was created, so it cannot be attached. The report itself was kept and is not sent again.");
+            break;
+          case DumpUpload::kNotSupported: ui.Help("The online service cannot take crash reports yet. The report itself was sent."); break;
+          case DumpUpload::kCancelled: ui.Help("Sending the crash report was cancelled. The report itself was sent."); break;
+          default: ui.Help("The crash report could not be sent. The report itself is saved and can be looked up."); break;
+        }
+        const bool retryable = result_->dump != DumpUpload::kChanged && result_->dump != DumpUpload::kNotSupported;
+        if (retryable && sent_package_ && sent_package_->dump && ImGui::Button(Tr("Send crash report again"))) RetryCrashDump();
+        if (dump_retried_ && result_->dump == DumpUpload::kStored) ui.Help("The crash report was sent.");
+      }
       break;
     }
     case IncidentOutcome::kRecentLimit:
@@ -363,9 +594,21 @@ void IncidentPage::DrawResult(trg::Ui& ui) {
       ui.StatusCard(trg::Status::kAttention, "Cannot reach the online service",
                     "Check your connection and press Send report again; your text is kept.");
       break;
+    case IncidentOutcome::kCancelled:
+      ui.StatusCard(trg::Status::kAttention, "Sending was cancelled",
+                    "Nothing is lost: press Send report again to continue. It will not create a second report.");
+      break;
     case IncidentOutcome::kRefused:
-      ui.StatusCard(trg::Status::kAttention, "The report was not accepted",
-                    "Change the description or choose another log, then send it again.");
+      if (result_->capabilities_changed) {
+        ui.StatusCard(trg::Status::kAttention, "The online service changed what it accepts",
+                      "Open the preview again to check what will be sent, then send the report.");
+      } else if (result_->dump == DumpUpload::kChanged) {
+        ui.StatusCard(trg::Status::kAttention, "The crash report changed after the preview",
+                      "Open the preview again to check it, then send the report.");
+      } else {
+        ui.StatusCard(trg::Status::kAttention, "The report was not accepted",
+                      "Change the description or choose another log, then send it again.");
+      }
       break;
     case IncidentOutcome::kNotSupported:
       ui.StatusCard(trg::Status::kAttention, "The online service cannot take reports yet",

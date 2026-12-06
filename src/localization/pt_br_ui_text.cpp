@@ -793,6 +793,66 @@ Iron Man 2 version not supported yet	Versão do Iron Man 2 ainda não compatíve
 This copy of Iron Man 2 is a version this port cannot run yet, so it was not installed. The installed game was not changed. Its details were written to the launcher log: open Bug Report and send that log to help add support for it.	Esta cópia do Iron Man 2 é uma versão que este port ainda não consegue executar, por isso não foi instalada. O jogo instalado não foi alterado. Os detalhes dela foram gravados no log do launcher: abra Relatar bug e envie esse log para ajudar a adicionar suporte a ela.
 Package not supported	Pacote não suportado
 The selection is an Xbox 360 package or a lone executable, not the game disc. This port installs only the Iron Man 2 disc image or its extracted folder. The installed game was not changed.	A seleção é um pacote do Xbox 360 ou um executável avulso, não o disco do jogo. Este port instala somente a imagem do disco do Iron Man 2 ou a pasta extraída dela. O jogo instalado não foi alterado.
+Title ID	ID do título
+Media ID	ID da mídia
+Game build	Build do jogo
+XEX SHA-256	SHA-256 do XEX
+Crash report	Relatório de falha
+A crash report holds program memory and a list of loaded files. It is not privacy-filtered and is sent only because you chose to.	Um relatório de falha contém memória do programa e a lista de arquivos carregados. Ele não passa pelo filtro de privacidade e só é enviado porque você escolheu.
+not completely received	recebido de forma incompleta
+Awaiting player test	Aguardando teste do jogador
+Message date	Data da mensagem
+Did this fix the issue?	Isto resolveu o problema?
+The developer asked you to test again. Your answer is stored with this report.	O desenvolvedor pediu que você teste de novo. Sua resposta fica guardada neste relatório.
+Yes, fixed	Sim, resolvido
+No, still happening	Não, ainda acontece
+Sending your answer...	Enviando sua resposta...
+You answered: Yes, fixed. The developer decides when the report is closed.	Você respondeu: Sim, resolvido. O desenvolvedor decide quando o relatório é encerrado.
+You answered: No, still happening.	Você respondeu: Não, ainda acontece.
+Send a new report	Enviar um novo relatório
+Nothing is sent until you press Send report.	Nada é enviado até você pressionar Enviar relatório.
+This request changed. The latest status is being loaded.	Este pedido mudou. O status mais recente está sendo carregado.
+Could not reach the online service. Your answer was not sent.	Não foi possível acessar o serviço online. Sua resposta não foi enviada.
+The online service cannot take answers yet.	O serviço online ainda não aceita respostas.
+The online service could not take your answer. Try again later.	O serviço online não conseguiu receber sua resposta. Tente de novo mais tarde.
+This PC keeps the private receipt for the report. Without it, the report can no longer be looked up from here.	Este PC guarda o recibo privado do relatório. Sem ele, o relatório não pode mais ser consultado daqui.
+The private receipt is removed too. Without it, this PC can no longer check the report's status. The report itself stays with the developer.	O recibo privado também é removido. Sem ele, este PC não consegue mais consultar o status do relatório. O relatório em si continua com o desenvolvedor.
+Looking for the game logs...	Procurando os logs do jogo...
+Attach crash report	Anexar relatório de falha
+Only if the game crashed during the selected session. Off unless you turn it on.	Somente se o jogo travou durante a sessão selecionada. Fica desligado até você ligar.
+A crash report holds program memory and a list of loaded files. It is not privacy-filtered. It is sent only with this box ticked, for the selected session only.	Um relatório de falha contém memória do programa e a lista de arquivos carregados. Ele não passa pelo filtro de privacidade. É enviado somente com esta caixa marcada e apenas para a sessão selecionada.
+No crash report was written for this session.	Nenhum relatório de falha foi gravado nesta sessão.
+The crash report is not a regular file and was not used.	O relatório de falha não é um arquivo comum e não foi usado.
+The crash report is larger than 8 MB and cannot be sent.	O relatório de falha tem mais de 8 MB e não pode ser enviado.
+The crash report is too small to be valid.	O relatório de falha é pequeno demais para ser válido.
+The file is not a valid crash report.	O arquivo não é um relatório de falha válido.
+The crash report belongs to another session.	O relatório de falha pertence a outra sessão.
+The crash report could not be read.	Não foi possível ler o relatório de falha.
+The crash report changed after the preview. Open the preview again.	O relatório de falha mudou depois da prévia. Abra a prévia de novo.
+Preparing...	Preparando...
+Cancel sending	Cancelar envio
+Sending your report and the crash report...	Enviando seu relatório e o relatório de falha...
+Report sent, but the crash report was not sent	Relatório enviado, mas o relatório de falha não foi enviado
+The crash report was sent with it.	O relatório de falha foi enviado junto.
+The online service cannot take crash reports yet. The report itself was sent.	O serviço online ainda não aceita relatórios de falha. O relatório em si foi enviado.
+Sending the crash report was cancelled. The report itself was sent.	O envio do relatório de falha foi cancelado. O relatório em si foi enviado.
+The crash report could not be sent. The report itself is saved and can be looked up.	Não foi possível enviar o relatório de falha. O relatório em si está salvo e pode ser consultado.
+Send crash report again	Enviar o relatório de falha de novo
+The crash report was sent.	O relatório de falha foi enviado.
+Sending was cancelled	O envio foi cancelado
+Nothing is lost: press Send report again to continue. It will not create a second report.	Nada se perde: pressione Enviar relatório de novo para continuar. Isso não cria um segundo relatório.
+The crash report changed after the preview	O relatório de falha mudou depois da prévia
+Open the preview again to check it, then send the report.	Abra a prévia de novo para conferir e depois envie o relatório.
+The crash report changed after the report was created, so it cannot be attached. The report itself was kept and is not sent again.	O relatório de falha mudou depois que o relatório foi criado, então não pode ser anexado. O relatório em si foi mantido e não é enviado de novo.
+The online service cannot take crash reports yet, so the crash report will not be sent.	O serviço online ainda não aceita relatórios de falha, então o relatório de falha não será enviado.
+The online service changed what it accepts	O serviço online mudou o que aceita
+Open the preview again to check what will be sent, then send the report.	Abra a prévia de novo para conferir o que será enviado e depois envie o relatório.
+A crash report was not fully sent	Um relatório de falha não foi enviado por completo
+The report itself was sent. Sending the crash report again continues where it stopped and does not create a second report.	O relatório em si foi enviado. Enviar o relatório de falha de novo continua de onde parou e não cria um segundo relatório.
+An earlier report was not finished	Um relatório anterior não foi concluído
+It may or may not have reached the service. Sending it again uses the same report and does not create a second one.	Ele pode ou não ter chegado ao serviço. Enviar de novo usa o mesmo relatório e não cria um segundo.
+Resume sending	Retomar envio
+Discard	Descartar
 )PTBR";
 
 }  // namespace iron_man_2::localization

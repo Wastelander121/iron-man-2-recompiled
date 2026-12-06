@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening')]
+    [ValidateSet('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback')]
     [string]$Group = 'All',
     [string]$BuildDir,
     [string]$Iso,
@@ -26,6 +26,144 @@ function Invoke-Check([string]$Name, [scriptblock]$Body) {
     $Results.Add([pscustomobject]@{ Check = $Name; Status = $status; Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 2) })
 }
 
+$WorkerDir = Join-Path $Root 'server/iron-man-2-bug-reports'
+
+# Runs a program with a real-time limit, output on the console; the exit code is returned. Only this process tree is stopped.
+function Invoke-Bounded([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [int]$Seconds) {
+    $arguments = @($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
+    $process = Start-Process -FilePath $File -ArgumentList $arguments -WorkingDirectory $WorkingDirectory -PassThru -NoNewWindow
+    $null = $process.Handle
+    if (-not $process.WaitForExit($Seconds * 1000)) {
+        try { $process.Kill($true) } catch { }
+        [void]$process.WaitForExit(5000)
+        throw "$([IO.Path]::GetFileName($File)) did not finish within $Seconds s and was stopped"
+    }
+    $process.WaitForExit()
+    return $process.ExitCode
+}
+
+function Remove-OwnScratch([string]$Path, [string]$Prefix) {
+    if ($Path -and (Split-Path -Leaf $Path) -like "$Prefix*" -and
+        [IO.Path]::GetFullPath((Split-Path -Parent $Path)).TrimEnd('\', '/') -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') -and
+        (Test-Path -LiteralPath $Path)) {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# The Worker's own protocol code behind a WebSocket on 127.0.0.1, with a free port and a finite life, owned by this run.
+function Start-ReportService([int]$Seconds) {
+    $node = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $node) { throw 'node is not installed; the report service tests cannot run.' }
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-report-service-" + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $scratch)
+    $stdout = Join-Path $scratch 'out.txt'
+    $stderr = Join-Path $scratch 'err.txt'
+    $server = Join-Path $WorkerDir 'local/server.js'
+    $process = Start-Process -FilePath $node.Source -ArgumentList @("`"$server`"", '--max-seconds', "$Seconds") -WorkingDirectory $WorkerDir `
+        -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $null = $process.Handle
+    $service = @{ Process = $process; Scratch = $scratch; Url = $null }
+    $until = [DateTime]::UtcNow.AddSeconds(20)
+    while ([DateTime]::UtcNow -lt $until -and -not $process.HasExited) {
+        $text = if (Test-Path -LiteralPath $stdout) { Get-Content -LiteralPath $stdout -Raw -ErrorAction SilentlyContinue } else { '' }
+        if ($text -match 'LISTENING 127\.0\.0\.1:(\d+)') {
+            $service.Url = "ws://127.0.0.1:$($Matches[1])/reports"
+            return $service
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    Stop-ReportService $service
+    throw 'The loopback report service did not start.'
+}
+
+function Stop-ReportService($Service) {
+    if (-not $Service) { return }
+    $process = $Service.Process
+    if ($process -and -not $process.HasExited) {
+        try { $process.Kill($true) } catch { }
+        [void]$process.WaitForExit(5000)
+    }
+    Remove-OwnScratch $Service.Scratch 'im2-report-service-'
+}
+
+function Invoke-WorkerSuite {
+    $node = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $node) { throw 'node is not installed.' }
+    $code = Invoke-Bounded $node.Source @('--test', '--test-concurrency=1', 'test/') $WorkerDir 300
+    if ($code) { throw "Node tests exited with $code" }
+}
+
+# tools/worker.ps1 against a stand-in wrangler: it must bundle without publishing, run in the Worker folder and pass the exit code on.
+function Test-WorkerScript {
+    $hostPath = (Get-Process -Id $PID).Path
+    $script = Join-Path $PSScriptRoot 'worker.ps1'
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-worker-test-" + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $scratch)
+    try {
+        $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'Check') $Root 60
+        if ($code) { throw "worker.ps1 -Mode Check exited with $code on the real configuration" }
+
+        $broken = Join-Path $scratch 'broken'
+        [void](New-Item -ItemType Directory -Path $broken)
+        [IO.File]::WriteAllText((Join-Path $broken 'wrangler.toml'), "name = `"iron-man-2-bug-reports`"`nmain = `"src/worker.js`"`n")
+        if ((Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'Check', '-WorkerDir', $broken) $Root 60) -eq 0) {
+            throw 'worker.ps1 accepted a Worker folder without its entry point'
+        }
+        $secret = Join-Path $scratch 'secret'
+        Copy-Item -LiteralPath $WorkerDir -Destination $secret -Recurse -Exclude 'node_modules'
+        Add-Content -LiteralPath (Join-Path $secret 'wrangler.toml') -Value "`nADMIN_TOKEN = `"placeholder`""
+        if ((Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'Check', '-WorkerDir', $secret) $Root 60) -eq 0) {
+            throw 'worker.ps1 accepted a wrangler.toml that holds a secret'
+        }
+
+        $windows = $env:OS -eq 'Windows_NT'
+        $record = Join-Path $scratch 'record.txt'
+        foreach ($exit in 0, 7) {
+            $fake = Join-Path $scratch $(if ($windows) { "wrangler$exit.cmd" } else { "wrangler$exit.sh" })
+            if ($windows) {
+                [IO.File]::WriteAllText($fake, "@echo off`r`n(echo %CD%& echo %*& echo token=%CLOUDFLARE_API_TOKEN%) > `"$record`"`r`nexit /b $exit`r`n")
+            } else {
+                [IO.File]::WriteAllText($fake, "#!/bin/sh`n{ pwd; echo `"`$*`"; echo token=`$CLOUDFLARE_API_TOKEN; } > `"$record`"`nexit $exit`n")
+                & chmod +x $fake
+            }
+            if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record -Force }
+            $env:CLOUDFLARE_API_TOKEN = 'must-not-reach-wrangler'
+            try {
+                $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'DryRun', '-WranglerPath', $fake) $Root 120
+            } finally {
+                Remove-Item Env:\CLOUDFLARE_API_TOKEN -ErrorAction SilentlyContinue
+            }
+            if ($code -ne $exit) { throw "worker.ps1 -Mode DryRun returned $code for a wrangler that exited with $exit" }
+            $lines = @(Get-Content -LiteralPath $record)
+            if ($lines.Count -lt 3) { throw 'The stand-in wrangler recorded nothing.' }
+            if ($lines[1] -notmatch '(^|\s)deploy --dry-run --outdir ') { throw "Unexpected wrangler arguments: $($lines[1])" }
+            if ($lines[1] -match 'publish|secret|migrations|--no-dry-run') { throw "Unexpected wrangler arguments: $($lines[1])" }
+            if ([IO.Path]::GetFullPath($lines[0].Trim()).TrimEnd('\', '/') -ne [IO.Path]::GetFullPath($WorkerDir).TrimEnd('\', '/')) { throw "wrangler ran in $($lines[0]), not in the Worker folder" }
+            if ($lines[2] -notmatch '^token=\s*$' -and $lines[2] -ne 'token=%CLOUDFLARE_API_TOKEN%') { throw 'A Cloudflare credential reached wrangler.' }
+        }
+        if ((Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'DryRun', '-WranglerPath', (Join-Path $scratch 'missing.cmd')) $Root 60) -eq 0) {
+            throw 'worker.ps1 -Mode DryRun succeeded without a wrangler'
+        }
+    } finally {
+        Remove-OwnScratch $scratch 'im2-worker-test-'
+    }
+}
+
+# The real Worker bundled by an installed wrangler, through tools/worker.ps1: nothing is published, no login, nothing downloaded.
+function Test-WorkerRealDryRun {
+    $suffix = if ($env:OS -eq 'Windows_NT') { '.cmd' } else { '' }
+    $local = Join-Path $WorkerDir ('node_modules/.bin/wrangler' + $suffix)
+    $installed = (Test-Path -LiteralPath $local -PathType Leaf) -or
+        [bool](Get-Command ('wrangler' + $suffix) -CommandType Application -ErrorAction SilentlyContinue)
+    if (-not $installed) {
+        Write-Host 'Real wrangler DryRun: not run. wrangler is not installed in the Worker folder or globally; nothing is downloaded. The stand-in checks above still ran.'
+        return
+    }
+    $hostPath = (Get-Process -Id $PID).Path
+    $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'worker.ps1'), '-Mode', 'DryRun', '-TimeoutSeconds', '120') $Root 180
+    if ($code) { throw "worker.ps1 -Mode DryRun exited with $code against the installed wrangler" }
+}
+
 $InstallerLabel = if ($Group -eq 'XDVDFS') { '^xdvdfs$' } else { '^installer$' }
 $CompiledGroups = @(
     @{ Groups = 'Installer', 'XDVDFS'; Check = 'Installer and XDVDFS'; Target = 'iron_man_2_installer_group'; Label = $InstallerLabel; Runtime = $false }
@@ -44,6 +182,7 @@ $CompiledGroups = @(
     @{ Groups = @('LauncherRobustness'); Check = 'Launcher pacing, first frame, graphics detection and recovery, displays, placement, F11 and lifecycle'; Target = 'iron_man_2_launcher_robustness_group'; Label = '^launcher-robustness$'; Runtime = $true }
     @{ Groups = @('SavesProfilesAchievements'); Check = 'Saves, sign-in, profile settings, achievements, user_data migration and offline services'; Target = 'iron_man_2_saves_profiles_achievements_group'; Label = '^saves-profiles-achievements$'; Runtime = $true }
     @{ Groups = @('UpdaterHardening'); Check = 'Updater releases, checksums, downloads, ZIP safety, install transaction, recovery and helper'; Target = 'iron_man_2_updater_hardening_group'; Label = '^updater-hardening$'; Runtime = $true }
+    @{ Groups = @('BugReportFeedback'); Check = 'Bug Report client, receipts, messages, player feedback and crash dumps against the Worker protocol on loopback'; Target = 'iron_man_2_bug_report_feedback_group'; Label = '^bug-report-feedback$'; Runtime = $true; Service = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
 $ReadMedia = $Group -eq 'Media' -or ($Iso -and $Group -in 'All', 'Installer', 'XDVDFS')
@@ -64,8 +203,19 @@ if ($Selected.Count -or $ReadMedia) {
 foreach ($entry in $Selected) {
     Invoke-Check $entry.Check {
         if (-not $CTest) { throw 'Not run: the test build did not succeed.' }
-        & $CTest --test-dir $BuildDir -L $entry.Label --output-on-failure --parallel 1 --no-tests=error
-        if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
+        $service = $null
+        try {
+            if ($entry.Service) {
+                $service = Start-ReportService 420
+                $env:IM2_TEST_REPORT_SERVICE = $service.Url
+                Write-Host "Loopback report service on $($service.Url)"
+            }
+            & $CTest --test-dir $BuildDir -L $entry.Label --output-on-failure --parallel 1 --no-tests=error --timeout 240
+            if ($LASTEXITCODE) { throw "CTest exited with $LASTEXITCODE" }
+        } finally {
+            Remove-Item Env:\IM2_TEST_REPORT_SERVICE -ErrorAction SilentlyContinue
+            Stop-ReportService $service
+        }
     }
 }
 
@@ -79,7 +229,7 @@ if ($ReadMedia) {
     }
 }
 
-if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening') {
+if ($Group -in 'All', 'Runtime', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline
@@ -165,12 +315,10 @@ if ($Group -eq 'GpuPerformance') {
     }
 }
 
-if ($Group -in 'All', 'Worker') {
-    Invoke-Check 'Bug Report Worker' {
-        $reportTests = Join-Path $Root 'server/iron-man-2-bug-reports/test/reports.test.js'
-        & node --test --test-concurrency=1 $reportTests
-        if ($LASTEXITCODE) { throw "Node tests exited with $LASTEXITCODE" }
-    }
+if ($Group -in 'All', 'Worker', 'BugReportFeedback') {
+    Invoke-Check 'Bug Report Worker: protocol, receipts, messages, feedback, crash dumps, dashboard and retention' { Invoke-WorkerSuite }
+    Invoke-Check 'Worker script: configuration checks, bundle-only DryRun, exit codes and no credentials' { Test-WorkerScript }
+    Invoke-Check 'Worker bundle: real wrangler DryRun when one is installed' { Test-WorkerRealDryRun }
 }
 
 if ($Group -eq 'BringUp') {

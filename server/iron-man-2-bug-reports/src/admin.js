@@ -2,11 +2,24 @@
 // secret is set, the JSON routes only with `Authorization: Bearer <ADMIN_TOKEN>`. No Cloudflare import, so Node runs it in
 // the tests and in the development server.
 import { ADMIN_CSP, ADMIN_HTML } from './admin_page.js';
-import { isTicket, logDownloadName, readStatusChange } from './incidents.js';
+import { INCIDENT, dumpDownloadName, isTicket, logDownloadName, readStatusChange } from './incidents.js';
+import { RateLimiter } from './rate_limit.js';
 import { sha256Hex } from './sha256.js';
 
 export const MIN_TOKEN_CHARS = 16;
 const MAX_STATUS_BODY_CHARS = 8 * 1024;
+export const ADMIN_LIMITS = {
+  // Wrong tokens per address; a right token is never counted.
+  failures: { burst: 10, perSecond: 1 / 60 },
+  operations: { burst: 120, perSecond: 2 },
+};
+
+// The limits of one isolate, which is also where a guessing client is: it cannot spread its tries over the others.
+export function adminGuard() {
+  return { failures: new RateLimiter(ADMIN_LIMITS.failures), operations: new RateLimiter(ADMIN_LIMITS.operations) };
+}
+
+const defaultGuard = adminGuard();
 
 const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
@@ -49,10 +62,23 @@ function adminRoute(pathname) {
   if (!pathname.startsWith(`${INCIDENTS_PATH}/`)) return null;
   const [ticket, rest, ...more] = pathname.slice(INCIDENTS_PATH.length + 1).split('/');
   if (more.length > 0) return null;
-  if (rest === undefined) return { name: 'incident', ticket, methods: ['GET'] };
+  if (rest === undefined) return { name: 'incident', ticket, methods: ['GET', 'DELETE'] };
   if (rest === 'log') return { name: 'incident_log', ticket, methods: ['GET'] };
+  if (rest === 'dump') return { name: 'incident_dump', ticket, methods: ['GET'] };
   if (rest === 'status') return { name: 'incident_status', ticket, methods: ['POST'] };
   return null;
+}
+
+// The page of the list asked for, or null when `limit` or `offset` is not a whole number in range.
+function listPage(url) {
+  const number = (name, fallback, lo, hi) => {
+    const text = url.searchParams.get(name);
+    if (text === null) return fallback;
+    return /^[0-9]{1,6}$/.test(text) && Number(text) >= lo && Number(text) <= hi ? Number(text) : null;
+  };
+  const limit = number('limit', INCIDENT.listMost, 1, INCIDENT.listMost);
+  const offset = number('offset', 0, 0, INCIDENT.kept);
+  return limit === null || offset === null ? null : { limit, offset };
 }
 
 async function saveIncidentStatus(request, ticket, source) {
@@ -70,7 +96,7 @@ async function saveIncidentStatus(request, ticket, source) {
   return saved ? json(saved) : json({ error: 'not_found' }, 404);
 }
 
-export async function handleAdmin(request, env, source, log = () => {}) {
+export async function handleAdmin(request, env, source, log = () => {}, guard = defaultGuard) {
   if (!adminEnabled(env)) return json({ error: 'not_found' }, 404);
   const url = new URL(request.url);
   if (request.method === 'GET' && (url.pathname === '/admin' || url.pathname === '/admin/')) {
@@ -84,14 +110,33 @@ export async function handleAdmin(request, env, source, log = () => {}) {
   if (!route.methods.includes(request.method)) {
     return json({ error: 'method_not_allowed' }, 405, { Allow: route.methods.join(', ') });
   }
+  const now = source.now?.() ?? Date.now();
+  const caller = `${request.headers.get('CF-Connecting-IP') ?? ''}`;
+  if (!guard.failures.allows(caller, now)) return json({ error: 'limit' }, 429, { 'Retry-After': '60' });
   if (!tokenMatches(request.headers.get('Authorization'), env.ADMIN_TOKEN)) {
+    guard.failures.take(caller, now);
     return json({ error: 'unauthorized' }, 401, { 'WWW-Authenticate': 'Bearer' });
   }
+  if (!guard.operations.take(caller, now)) return json({ error: 'limit' }, 429, { 'Retry-After': '30' });
   if (route.ticket !== undefined && !isTicket(route.ticket)) {
     return json({ error: 'bad_request', detail: 'invalid report id' }, 400);
   }
   try {
-    if (route.name === 'incidents') return json(await source.incidents());
+    if (route.name === 'incidents') {
+      const page = listPage(url);
+      return page ? json(await source.incidents(page)) : json({ error: 'bad_request', detail: 'page' }, 400);
+    }
+    if (route.name === 'incident' && request.method === 'DELETE') {
+      return await source.deleteIncident(route.ticket) ? json({ deleted: true }) : json({ error: 'not_found' }, 404);
+    }
+    if (route.name === 'incident_dump') {
+      const dump = await source.incidentDump(route.ticket);
+      if (!dump) return json({ error: 'not_found' }, 404);
+      return reply(dump.bytes, 200, 'application/octet-stream', {
+        'Content-Disposition': `attachment; filename="${dumpDownloadName({ ticket: route.ticket }, dump.file)}"`,
+        'Content-Length': String(dump.bytes.byteLength),
+      });
+    }
     if (route.name === 'incident_status') return await saveIncidentStatus(request, route.ticket, source);
     if (route.name === 'incident') {
       const incident = await source.incident(route.ticket);

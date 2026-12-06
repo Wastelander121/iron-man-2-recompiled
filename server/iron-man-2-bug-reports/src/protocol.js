@@ -17,8 +17,12 @@ export const LIMITS = {
 
 export const BUCKETS = {
   any: { burst: 60, perSecond: 20 },
-  incidentStatus: { burst: 10, perSecond: 0.3 },
+  report: { burst: 10, perSecond: 0.3 },
+  dumpChunk: { burst: 160, perSecond: 40 },
 };
+
+// What the service tells a launcher it can do, in the answer to `hello`. A launcher uses only what it is told here.
+export const REPORT_SCHEMA = 2;
 
 export const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
@@ -33,14 +37,15 @@ export function takeToken(bucket, spec, now, cost = 1) {
 const PLAYER_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export class ProtocolError extends Error {
-  constructor(code, detail = '') {
+  constructor(code, detail = '', body = {}) {
     super(detail || code);
     this.code = code;
+    this.body = body;
   }
 }
 
-export const fail = (code, detail) => {
-  throw new ProtocolError(code, detail);
+export const fail = (code, detail, body) => {
+  throw new ProtocolError(code, detail, body);
 };
 
 export function playerIdFor(token) {

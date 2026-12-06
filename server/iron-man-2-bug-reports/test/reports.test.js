@@ -1,125 +1,136 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { Script } from 'node:vm';
-import { handleAdmin } from '../src/admin.js';
-import { ADMIN_JS } from '../src/admin_page.js';
-import { playerIdFor } from '../src/protocol.js';
-import { ReportHub } from '../src/report_hub.js';
+import { INCIDENT, incidentTicket } from '../src/incidents.js';
+import { sha256Hex } from '../src/sha256.js';
+import { START, fileReport, harness, hello, packageBody, tokenFor } from './support.js';
 
-function harness(t) {
+const OLD_SCHEMA = [
+  `CREATE TABLE report_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+  `CREATE TABLE incidents (ticket TEXT PRIMARY KEY, ms INTEGER NOT NULL, launcher_version TEXT NOT NULL, guest TEXT NOT NULL,
+    platform TEXT NOT NULL, operating_system TEXT NOT NULL, runtime TEXT NOT NULL, description TEXT NOT NULL, log_file TEXT NOT NULL,
+    log_clipped TEXT NOT NULL, log_text TEXT NOT NULL)`,
+  `CREATE TABLE incident_quota (account_key TEXT NOT NULL, address_key TEXT NOT NULL, ms INTEGER NOT NULL)`,
+  `CREATE TABLE incident_tracking (ticket TEXT PRIMARY KEY, receipt_hash TEXT NOT NULL, submitted_ms INTEGER NOT NULL,
+    status TEXT NOT NULL, status_ms INTEGER NOT NULL, fixed_version TEXT NOT NULL, player_message TEXT NOT NULL)`,
+  `CREATE TABLE incident_dumps (ticket TEXT PRIMARY KEY, file TEXT NOT NULL, bytes INTEGER NOT NULL, complete INTEGER NOT NULL, ms INTEGER NOT NULL)`,
+  `CREATE TABLE incident_dump_chunks (ticket TEXT NOT NULL, pos INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (ticket, pos))`,
+];
+
+function oldStore() {
   const db = new DatabaseSync(':memory:');
+  for (const statement of OLD_SCHEMA) db.exec(statement);
+  const salt = 'ab'.repeat(16);
+  const receipt = '7'.repeat(64);
+  db.prepare('INSERT INTO report_meta (k, v) VALUES (?, ?)').run('salt', salt);
+  db.prepare(`INSERT INTO incidents VALUES ('IM2-HNKMPQ', ?, '0.0.1', 'Iron Man 2 (Xbox 360) 0.0.0.1 (53450836)', 'Windows', 'Windows 11',
+    'ReXGlue SDK 0.10.0', 'An old report from before schema 2.', 'iron_man_2_001.log', 'no', 'old log line')`).run(START - 5000);
+  db.prepare(`INSERT INTO incident_tracking VALUES ('IM2-HNKMPQ', ?, ?, 'investigating', ?, '', 'Looking into it.')`)
+    .run(sha256Hex(`${salt}|receipt|${receipt}`), START - 5000, START - 1000);
+  return { db, receipt };
+}
+
+test('a store from before schema 2 gains columns, keeps its rows and its receipts', (t) => {
+  const { db, receipt } = oldStore();
   t.after(() => db.close());
-  const sql = {
-    all: (query, ...args) => db.prepare(query).all(...args),
-    get: (query, ...args) => db.prepare(query).get(...args),
-    run: (query, ...args) => db.prepare(query).run(...args),
-  };
-  let now = 1780000000000;
-  const sockets = [];
-  const hub = new ReportHub({
-    sql,
-    transaction(fn) {
-      db.exec('BEGIN');
-      try { fn(); db.exec('COMMIT'); } catch (error) { db.exec('ROLLBACK'); throw error; }
-    },
-    sockets: () => sockets,
-    now: () => now,
-    log: (message) => assert.fail(message),
-  });
-  function connect(ip = '192.0.2.1') {
-    let attachment = hub.admit(ip);
-    assert.ok(attachment);
-    let answer;
-    let seq = 0;
-    const socket = {
-      attachment: () => attachment,
-      setAttachment: (value) => { attachment = value; },
-      send: (text) => { answer = JSON.parse(text); },
-    };
-    sockets.push(socket);
-    return (op, payload) => {
-      hub.message(socket, JSON.stringify({ op, seq: ++seq, ...payload }));
-      assert.equal(answer.re, seq);
-      return answer;
-    };
-  }
-  return { hub, connect, advance: (ms) => { now += ms; } };
-}
-
-const hello = (token) => ({
-  proto: 4, game: 'iron-man-2', build: 1, guest: 'base', token, player: playerIdFor(token),
-  presence: false, relay: false,
+  const env = harness(t, { database: db });
+  const call = env.connect();
+  const claim = { ticket: 'IM2-HNKMPQ', receipt };
+  const status = call('incident.status', { reports: [claim] }).reports[0];
+  assert.equal(status.status, 'investigating');
+  assert.equal(status.player_message, 'Looking into it.');
+  assert.equal(status.test_feedback, undefined);
+  const read = call('incident.read', claim).report;
+  assert.equal(read.description, 'An old report from before schema 2.');
+  assert.equal(read.title_id, '');
+  assert.equal(read.game_build, '');
+  assert.equal(read.dump_status, 'none');
+  const columns = db.prepare('PRAGMA table_info(incident_tracking)').all().map((c) => c.name);
+  for (const name of ['feedback', 'feedback_revision', 'message_ms', 'request_hash', 'payload_hash']) assert.ok(columns.includes(name), name);
+  assert.equal(env.hub.desk.list().incidents[0].player_feedback, '');
 });
 
-function packageBody(overrides = {}) {
-  return {
-    description: 'The launcher closes on the Play page.',
-    launcher_version: '0.0.1',
-    guest: 'Iron Man 2 (Xbox 360) 0.0.0.1 (53450836)',
-    platform: 'Windows',
-    operating_system: 'Windows 11',
-    runtime: 'ReXGlue SDK 0.10.0',
-    log_file: 'iron_man_2_003.log',
-    log_clipped: 'no',
-    log_text: 'Runtime configuration:\nRuntime OS: Windows 11\n',
-    ...overrides,
-  };
-}
-
-test('reports retain private receipts, status and player messages', async (t) => {
-  const { hub, connect } = harness(t);
-  const outgoing = connect();
-  const token = 'a'.repeat(64);
-  assert.equal(outgoing('incident.file', packageBody()).code, 'no_session');
-  assert.equal(outgoing('hello', hello(token)).code, 'ok');
-  const answer = outgoing('incident.file', packageBody({ log_text: 'line\n'.repeat(3000) }));
+test('opening a store twice changes nothing and an old report still takes a status', (t) => {
+  const { db, receipt } = oldStore();
+  t.after(() => db.close());
+  harness(t, { database: db });
+  const env = harness(t, { database: db });
+  const saved = env.hub.desk.setStatus('IM2-HNKMPQ', { status: 'awaiting_player_test', fixed_version: '', player_message: 'Please test.' }, START);
+  assert.equal(saved.status, 'awaiting_player_test');
+  const call = env.connect();
+  const claim = { ticket: 'IM2-HNKMPQ', receipt };
+  const answer = call('incident.feedback', { ...claim, revision: saved.status_updated_at, result: 'fixed', launcher_version: '0.2.0', game_build: '' });
   assert.equal(answer.code, 'ok');
-  assert.match(answer.ticket, /^IM2-[A-HJ-NP-Z2-9]{6}$/);
-  assert.match(answer.receipt, /^[0-9a-f]{64}$/);
-  const pull = connect('192.0.2.2');
-  const claim = { ticket: answer.ticket, receipt: answer.receipt };
-  const wrong = { ...claim, receipt: '0'.repeat(64) };
-  assert.deepEqual(pull('incident.status', { reports: [wrong] }).reports, []);
-  assert.equal(pull('incident.read', wrong).code, 'not_found');
-  assert.equal(pull('incident.read', claim).report.log_text.length, 15000);
-  const adminToken = 'test-token-for-report-admin';
-  const api = (path, init = {}) => handleAdmin(new Request('https://local.invalid' + path, init),
-    { ADMIN_TOKEN: adminToken }, {
-      incidents: () => hub.desk.list(),
-      incident: (id) => hub.incident(id),
-      setIncidentStatus: (id, change) => hub.desk.setStatus(id, change, 1780000000010),
-    });
-  assert.equal((await api('/admin/api/incidents')).status, 401);
-  const headers = { Authorization: 'Bearer ' + adminToken, 'Content-Type': 'application/json' };
-  const result = await api('/admin/api/incidents/' + answer.ticket + '/status', {
-    method: 'POST', headers, body: JSON.stringify({ status: 'investigating', player_message: 'We are checking this.' }),
-  });
-  assert.equal(result.status, 200);
-  const reports = pull('incident.status', { reports: [claim] }).reports;
-  assert.equal(reports[0].status, 'investigating');
-  assert.equal(reports[0].player_message, 'We are checking this.');
-  const log = await api('/admin/api/incidents/' + answer.ticket + '/log', { headers });
-  assert.equal((await log.text()).length, 15000);
-  assert.match(log.headers.get('Content-Disposition'), /iron_man_2_003\.log/);
+  assert.equal(call('incident.status', { reports: [claim] }).reports[0].test_feedback, 'fixed');
 });
 
-test('worker rejects foreign identity, unsafe report fields and hourly overuse', (t) => {
-  const { connect, advance } = harness(t);
+test('a launcher that predates schema 2 files a report the new service accepts', (t) => {
+  const env = harness(t);
+  const call = env.connect();
+  assert.equal(call('hello', { ...hello(tokenFor('a')), version: '0.0.1', platform: 'Windows' }).code, 'ok');
+  const old = packageBody();
+  for (const key of ['title_id', 'media_id', 'game_build', 'xex_sha256', 'request_id', 'dump_file']) assert.ok(!(key in old));
+  const filed = call('incident.file', old);
+  assert.equal(filed.code, 'ok');
+  assert.equal(filed.dump_status, 'none');
+  assert.equal(env.hub.desk.get(filed.ticket).title_id, '');
+});
+
+test('report retention keeps the newest reports and a status for longer than a log', (t) => {
+  const env = harness(t);
+  const desk = env.hub.desk;
+  const file = (i) => {
+    const ticket = incidentTicket(new Uint8Array([i % 32, (i >> 5) % 32, (i >> 10) % 32, 1, 2, 3]));
+    desk.file({ ...packageBody(), title_id: '', media_id: '', game_build: '', xex_sha256: '' }, ticket, `acct${i}`, 'addr', START + i);
+    desk.track(ticket, 'a'.repeat(64), START + i);
+    return ticket;
+  };
+  const tickets = [];
+  for (let i = 0; i < INCIDENT.kept + 5; i++) tickets.push(file(i));
+  assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM incidents').get().n, INCIDENT.kept);
+  assert.equal(desk.get(tickets[0]), null);
+  assert.ok(desk.get(tickets.at(-1)));
+  assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM incident_tracking').get().n, INCIDENT.kept + 5, 'statuses outlive their logs');
+  assert.equal(desk.status(tickets[0]).status, 'new');
+  assert.equal(desk.report({ ticket: tickets[0], receipt: 'a'.repeat(64) }), null);
+});
+
+test('quota rows and request keys expire on the synthetic clock', (t) => {
+  const env = harness(t);
+  fileReport(env, { request_id: 'a'.repeat(64) });
+  assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM incident_quota').get().n, 1);
+  env.advance(24 * 3600 * 1000 + 1);
+  env.hub.maintain(env.clock.now);
+  assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM incident_quota').get().n, 0);
+  assert.equal(env.db.prepare("SELECT request_hash FROM incident_tracking").get().request_hash, '');
+});
+
+test('the effective retention values are the documented ones', () => {
+  assert.equal(INCIDENT.kept, 500);
+  assert.equal(INCIDENT.statusKept, 5000);
+  assert.equal(INCIDENT.dumpsKept, 100);
+  assert.equal(INCIDENT.dumpPendingMs, 24 * 3600 * 1000);
+  assert.equal(INCIDENT.requestKeyMs, 24 * 3600 * 1000);
+  assert.equal(INCIDENT.dumpBytes, 8 * 1024 * 1024);
+  assert.equal(INCIDENT.dumpChunkBytes, 64 * 1024);
+  assert.equal(INCIDENT.logBytes, 64 * 1024);
+});
+
+test('the Worker configuration is dedicated, additive and carries no secret', () => {
+  const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8');
+  assert.match(toml, /^name = "iron-man-2-bug-reports"$/m);
+  assert.match(toml, /main = "src\/worker\.js"/);
+  assert.match(toml, /workers_dev = false/);
+  assert.match(toml, /name = "REPORTS"\s*\nclass_name = "IronMan2Reports"/);
+  assert.equal((toml.match(/\[\[migrations\]\]/g) ?? []).length, 1, 'no new Durable Object migration');
+  assert.match(toml, /tag = "v1"\s*\nnew_sqlite_classes = \["IronMan2Reports"\]/);
+  assert.doesNotMatch(toml, /ADMIN_TOKEN|secret|token\s*=|Bearer|account_id|zone_id|routes?\s*=|\[vars\]/i);
+  for (const other of ['dragon', 'tmnt', 'turtles', 'ninja']) assert.ok(!toml.toLowerCase().includes(other), other);
+});
+
+test('another game cannot use this service', (t) => {
+  const { connect } = harness(t);
   const call = connect();
-  const identity = hello('b'.repeat(64));
-  assert.equal(call('hello', { ...identity, game: 'foreign-title' }).code, 'bad_game');
-  assert.equal(call('hello', identity).code, 'ok');
-  assert.equal(call('incident.file', packageBody({ log_file: '../settings.log' })).code, 'bad_request');
-  assert.equal(call('incident.file', packageBody()).code, 'ok');
-  assert.equal(call('incident.file', packageBody()).code, 'ok');
-  assert.equal(call('incident.file', packageBody()).code, 'incident_hourly_limit');
-  advance(3600001);
-  assert.equal(call('incident.file', packageBody()).code, 'ok');
-});
-
-test('admin is disabled until configured and the inline script parses', async () => {
-  const response = await handleAdmin(new Request('https://local.invalid/admin'), {}, {});
-  assert.equal(response.status, 404);
-  assert.doesNotThrow(() => new Script(ADMIN_JS));
+  for (const game of ['dragon', 'tmnt', 'iron-man-3', '']) assert.equal(call('hello', { ...hello(tokenFor('a')), game }).code, 'bad_game');
 });

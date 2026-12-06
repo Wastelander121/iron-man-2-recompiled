@@ -34,6 +34,7 @@
 #include "dpi.h"
 #include "build_diagnostics.h"
 #include "game_files.h"
+#include "game_manifest.h"
 #include "graphics_adapters.h"
 #include "graphics_detection.h"
 #include "imgui_gamepad.h"
@@ -844,14 +845,26 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   ReportFacts CurrentReportFacts() const {
     static const std::string operating_system = OperatingSystemText();
     const bool ready = game_files_ == GameFiles::kReady;
-    return {PortVersion(),
-            ready ? "Iron Man 2 (Xbox 360) 0.0.0.1 (53450836)" : "Not installed",
+    ReportFacts facts{PortVersion(),
+                      ready ? "Iron Man 2 (Xbox 360) 0.0.0.1 (53450836)" : "Not installed",
 #if defined(_WIN32)
-            "Windows",
+                      "Windows",
 #else
-            "Linux",
+                      "Linux",
 #endif
-            operating_system, "ReXGlue SDK " REXGLUE_VERSION_STRING};
+                      operating_system, "ReXGlue SDK " REXGLUE_VERSION_STRING};
+    // Only an identified game has these; for any other state they stay empty rather than guessed.
+    if (ready) {
+      constexpr char kHex[] = "0123456789ABCDEF";
+      facts.title_id = "53450836";
+      facts.media_id = "2DF670B9";
+      facts.game_build = "Iron Man 2 (Xbox 360) 0.0.0.1";
+      for (const uint8_t byte : manifest::kXexSha256) {
+        facts.xex_sha256 += kHex[byte >> 4];
+        facts.xex_sha256 += kHex[byte & 15];
+      }
+    }
+    return facts;
   }
 
   LauncherPaths paths_;

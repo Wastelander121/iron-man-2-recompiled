@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -15,7 +16,9 @@
 #include "incident_json.h"
 #include "localization/ui_text.h"
 #include "online/identity.h"
+#include "online/random.h"
 #include "online/websocket.h"
+#include "platform.h"
 #include "port_version.h"
 #include "updater/json.h"
 
@@ -50,6 +53,13 @@ constexpr std::string_view kLauncherClosedMark = "Launcher closed";
 constexpr char kDescriptionKey[] = "description";
 constexpr char kLogTextKey[] = "log_text";
 constexpr size_t kReceiptHexDigits = 64;
+constexpr size_t kRequestIdBytes = 32;
+constexpr int kDumpAttempts = 3;
+constexpr int kMostResyncs = 8;
+constexpr int kCallTimeoutMs = 20000;
+constexpr size_t kDumpFrameHeaderBytes = 12;
+// Fields the service only takes from report schema 2.
+constexpr std::string_view kSchema2Fields[] = {"title_id", "media_id", "game_build", "xex_sha256"};
 constexpr size_t kMostMetadataCharacters = 64;
 
 struct FieldName {
@@ -60,6 +70,10 @@ constexpr FieldName kFieldNames[] = {
     {kDescriptionKey, "Description"},
     {"launcher_version", "Launcher version"},
     {"guest", "Game image"},
+    {"title_id", "Title ID"},
+    {"media_id", "Media ID"},
+    {"game_build", "Game build"},
+    {"xex_sha256", "XEX SHA-256"},
     {"platform", "Platform"},
     {"operating_system", "Operating system"},
     {"runtime", "Runtime"},
@@ -249,9 +263,42 @@ class Watchdog {
 
 class ServiceSession {
  public:
-  bool Connect(const std::string& url, std::string* error) {
+  bool Connect(const std::string& url, std::string* error, CancelToken* cancel = nullptr) {
+    if (!IsSecureReportServiceUrl(url)) {
+      if (error) *error = "the report service address must be wss://, or ws:// to this PC only";
+      return false;
+    }
     socket_ = std::shared_ptr<online::WebSocket>(online::WebSocket::connect(url, 8000, error));
+    if (socket_ && cancel) {
+      cancel_ = cancel;
+      cancel->SetInterrupt([socket = socket_] { socket->close(); });
+    }
     return socket_ != nullptr;
+  }
+
+  bool Cancelled() const { return cancel_ && cancel_->Cancelled(); }
+
+  // Sends one binary message and waits for the service's acknowledgement of it.
+  std::optional<json::Value> CallBinary(const std::vector<uint8_t>& frame, std::string* code) {
+    if (!socket_ || !socket_->send_binary(frame.data(), frame.size())) {
+      if (code) *code = "unreachable";
+      return std::nullopt;
+    }
+    Watchdog watchdog(socket_, kCallTimeoutMs);
+    for (int frames = 0; frames < 200; ++frames) {
+      std::string text;
+      bool binary = false;
+      if (!socket_->receive(text, binary) || binary) {
+        if (code) *code = "timeout";
+        return std::nullopt;
+      }
+      const std::optional<json::Value> root = json::Parse(text);
+      if (!root || !root->IsObject() || StringOf(root->Find("dump")) != "chunk") continue;
+      if (code) *code = StringOf(root->Find("code"));
+      return root;
+    }
+    if (code) *code = "timeout";
+    return std::nullopt;
   }
 
   std::optional<json::Value> Call(std::string_view op, std::string_view fields, std::string* code) {
@@ -268,12 +315,12 @@ class ServiceSession {
       if (code) *code = "unreachable";
       return std::nullopt;
     }
-    Watchdog watchdog(socket_, 20000);
+    Watchdog watchdog(socket_, kCallTimeoutMs);
     for (int frames = 0; frames < 200; ++frames) {
       std::string text;
       bool binary = false;
       if (!socket_->receive(text, binary) || binary) {
-        if (code) *code = "timeout";
+        if (code) *code = Cancelled() ? "cancelled" : "timeout";
         return std::nullopt;
       }
       const std::optional<json::Value> root = json::Parse(text);
@@ -290,6 +337,7 @@ class ServiceSession {
   int TakeSeq() { return next_seq_++; }
 
   void Close() {
+    if (cancel_) cancel_->ClearInterrupt();
     if (socket_) socket_->close();
     socket_.reset();
   }
@@ -298,6 +346,7 @@ class ServiceSession {
 
  private:
   std::shared_ptr<online::WebSocket> socket_;
+  CancelToken* cancel_ = nullptr;
   int next_seq_ = 1;
 };
 
@@ -319,17 +368,6 @@ std::string HelloBody(const online::Identity& identity) {
   return fields;
 }
 
-std::string JoinedValues(const IncidentPackage& package) {
-  std::string body;
-  for (const IncidentField& field : package.fields) {
-    if (!body.empty()) body += ',';
-    body += JsonQuote(field.key);
-    body += ':';
-    body += JsonQuote(field.value);
-  }
-  return body;
-}
-
 std::vector<ReportStatus> StatusesOf(const json::Value& answer) {
   std::vector<ReportStatus> statuses;
   const json::Value* list = answer.Find("reports");
@@ -337,16 +375,48 @@ std::vector<ReportStatus> StatusesOf(const json::Value& answer) {
   for (const json::Value& entry : list->AsArray()) {
     if (!entry.IsObject()) continue;
     statuses.push_back({StringOf(entry.Find("ticket")), StringOf(entry.Find("status")), Int64Of(entry.Find("status_updated_at")),
-                        StringOf(entry.Find("fixed_version")), StringOf(entry.Find("player_message"))});
+                        StringOf(entry.Find("fixed_version")), StringOf(entry.Find("player_message")),
+                        Int64Of(entry.Find("message_updated_at")), StringOf(entry.Find("test_feedback"))});
   }
   return statuses;
 }
 
+bool HasFacts(const ServiceCapabilities& service) { return service.schema >= 2; }
+
+bool IsSchema2Field(std::string_view key) {
+  return std::find(std::begin(kSchema2Fields), std::end(kSchema2Fields), key) != std::end(kSchema2Fields);
+}
+
+bool SentTo(const IncidentField& field, const ServiceCapabilities& service) { return !IsSchema2Field(field.key) || HasFacts(service); }
+
 IncidentPackage ReportOf(const json::Value* report) {
   IncidentPackage package;
   if (!report || !report->IsObject()) return package;
-  for (const FieldName& name : kFieldNames) package.fields.push_back({name.key, name.label, StringOf(report->Find(name.key))});
+  for (const FieldName& name : kFieldNames) {
+    // A report filed with an older schema never held these fields.
+    if (IsSchema2Field(name.key) && !report->Find(name.key)) continue;
+    package.fields.push_back({name.key, name.label, StringOf(report->Find(name.key))});
+  }
+  const std::string dump_status = StringOf(report->Find("dump_status"));
+  if (dump_status == "stored" || dump_status == "uploading") {
+    const std::string file = StringOf(report->Find("dump_file"));
+    const std::string size = LogSizeText(uintmax_t(std::max<int64_t>(Int64Of(report->Find("dump_bytes")), 0)));
+    package.fields.push_back({"crash_report", "Crash report",
+                              file + " (" + size + ")" + (dump_status == "stored" ? "" : std::string(" - ") + Tr("not completely received"))});
+  }
   return package;
+}
+
+std::string NewRequestId() { return online::RandomHex(kRequestIdBytes); }
+
+std::string SafeVersion(std::string_view text) {
+  std::string clean;
+  for (const char c : text) {
+    const bool alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    if (alnum || (!clean.empty() && (c == '.' || c == '+' || c == '-'))) clean += c;
+    if (clean.size() == 32) break;
+  }
+  return clean;
 }
 
 }  // namespace
@@ -464,8 +534,20 @@ std::string LastBytes(std::string_view text, size_t most) {
   return std::string(tail);
 }
 
+ServiceCapabilities CurrentCapabilities() {
+  ServiceCapabilities service;
+  service.bug_reports = true;
+  service.schema = 2;
+  service.feedback = true;
+  service.dump = true;
+  service.idempotent = true;
+  return service;
+}
+
 std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description, const GameLog& log, const ReportFacts& facts,
-                                                    const PrivateFacts& private_facts) {
+                                                    const PrivateFacts& private_facts, bool attach_crash_dump,
+                                                    DumpProblem* dump_problem, const ServiceCapabilities* service) {
+  if (dump_problem) *dump_problem = DumpProblem::kNone;
   std::error_code ec;
   const uintmax_t size = fs::file_size(log.path, ec);
   if (ec || size == 0) return std::nullopt;
@@ -489,6 +571,10 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
   std::string values[] = {std::move(summary),
                           Clamped(facts.launcher_version),
                           Clamped(facts.guest),
+                          Clamped(facts.title_id),
+                          Clamped(facts.media_id),
+                          Clamped(facts.game_build),
+                          Clamped(facts.xex_sha256),
                           Clamped(facts.platform),
                           Clamped(facts.operating_system),
                           Clamped(facts.runtime),
@@ -498,6 +584,17 @@ std::optional<IncidentPackage> BuildIncidentPackage(std::string_view description
   IncidentPackage package;
   for (size_t i = 0; i < std::size(kFieldNames); ++i) {
     package.fields.push_back({kFieldNames[i].key, kFieldNames[i].label, std::move(values[i])});
+  }
+  package.request_id = NewRequestId();
+  package.log_path = log.path;
+  if (service) {
+    package.service = *service;
+    package.negotiated = true;
+  }
+  if (attach_crash_dump) {
+    DumpLookup lookup = FindCrashDump(log.path);
+    if (lookup.problem == DumpProblem::kNone) package.dump = std::move(lookup.dump);
+    if (dump_problem) *dump_problem = lookup.problem;
   }
   return package;
 }
@@ -510,6 +607,7 @@ IncidentPackage SentReportOf(std::string_view report_json) {
 std::string IncidentPreviewText(const IncidentPackage& package) {
   std::string out;
   for (const IncidentField& field : package.fields) {
+    if (!SentTo(field, package.service)) continue;
     const std::string label = Tr(std::string(field.label));
     if (field.key == kDescriptionKey || field.key == kLogTextKey) {
       out += (out.empty() ? "" : "\n") + label + ":\n" + field.value + "\n";
@@ -518,10 +616,34 @@ std::string IncidentPreviewText(const IncidentPackage& package) {
       out += label + ": " + (field.value.empty() ? "-" : field.value) + "\n";
     }
   }
+  if (package.dump && package.service.dump) {
+    out += "\n" + std::string(Tr("Crash report")) + ": " + package.dump->file + " (" + LogSizeText(package.dump->bytes) + ")\n";
+    out += std::string(Tr("A crash report holds program memory and a list of loaded files. It is not privacy-filtered and is sent only because you chose to.")) + "\n";
+  } else if (package.dump) {
+    out += "\n" + std::string(Tr("The online service cannot take crash reports yet, so the crash report will not be sent.")) + "\n";
+  }
   return out;
 }
 
-std::string IncidentRequestFields(const IncidentPackage& package) { return "," + JoinedValues(package); }
+bool SameReportContent(const IncidentPackage& package, const ServiceCapabilities& a, const ServiceCapabilities& b) {
+  return HasFacts(a) == HasFacts(b) && (!package.dump || a.dump == b.dump);
+}
+
+std::string IncidentRequestFields(const IncidentPackage& package, const ServiceCapabilities& service) {
+  std::string body;
+  for (const IncidentField& field : package.fields) {
+    if (!SentTo(field, service)) continue;
+    if (!body.empty()) body += ',';
+    body += JsonQuote(field.key) + ':' + JsonQuote(field.value);
+  }
+  if (service.idempotent && !package.request_id.empty()) body += ",\"request_id\":" + JsonQuote(package.request_id);
+  if (service.dump && package.dump) {
+    body += ",\"dump_file\":" + JsonQuote(package.dump->file);
+    body += ",\"dump_bytes\":" + std::to_string(package.dump->bytes);
+    body += ",\"dump_sha256\":" + JsonQuote(package.dump->sha256);
+  }
+  return "," + body;
+}
 
 IncidentOutcome IncidentOutcomeOf(const std::string& code) {
   if (code == "ok") return IncidentOutcome::kSent;
@@ -529,6 +651,8 @@ IncidentOutcome IncidentOutcomeOf(const std::string& code) {
   if (code == "incident_daily_limit") return IncidentOutcome::kDailyLimit;
   if (code == "bad_request" || code == "too_large") return IncidentOutcome::kRefused;
   if (code == "link_lost" || code == "unreachable" || code == "timeout") return IncidentOutcome::kUnreachable;
+  if (code == "cancelled") return IncidentOutcome::kCancelled;
+  if (code == "request_conflict") return IncidentOutcome::kRefused;
   return IncidentOutcome::kServiceError;
 }
 
@@ -579,8 +703,8 @@ std::string IncidentReadRequest(const TrackedReport& report) {
   return ",\"ticket\":" + JsonQuote(report.ticket) + ",\"receipt\":" + JsonQuote(report.receipt);
 }
 
-std::string IncidentFileMessage(int seq, const IncidentPackage& package) {
-  return Envelope(kIncidentOperation, seq, IncidentRequestFields(package));
+std::string IncidentFileMessage(int seq, const IncidentPackage& package, const ServiceCapabilities& service) {
+  return Envelope(kIncidentOperation, seq, IncidentRequestFields(package, service));
 }
 
 std::string IncidentStatusMessage(int seq, const std::vector<TrackedReport>& reports) {
@@ -604,48 +728,279 @@ IncidentServiceConfig ConfiguredIncidentService() {
   return config;
 }
 
-IncidentReceipt FileIncident(const IncidentServiceConfig& config, const fs::path& user_dir, const IncidentPackage& package) {
-  if (config.url.empty()) {
-    return NotSent(IncidentOutcome::kNotSupported);
+bool IsSecureReportServiceUrl(std::string_view url) {
+  if (url.find_first_of("@?# \t\r\n\\") != std::string_view::npos) return false;
+  online::WsUrl parts;
+  if (!online::parse_ws_url(std::string(url), parts, nullptr)) return false;
+  return parts.tls || parts.host == "localhost" || parts.host == "127.0.0.1";
+}
+
+bool IsReportFieldKey(std::string_view key) {
+  return std::any_of(std::begin(kFieldNames), std::end(kFieldNames), [&](const FieldName& name) { return name.key == key; });
+}
+
+PendingReport PendingOf(const IncidentPackage& package) {
+  PendingReport pending;
+  pending.request_id = package.request_id;
+  for (const IncidentField& field : package.fields) pending.fields.emplace_back(std::string(field.key), field.value);
+  pending.schema = package.service.schema;
+  pending.dump_capable = package.service.dump;
+  pending.idempotent = package.service.idempotent;
+  pending.negotiated = package.negotiated;
+  pending.log_path = Utf8(package.log_path);
+  if (package.dump) {
+    pending.has_dump = true;
+    pending.dump_path = Utf8(package.dump->path);
+    pending.dump_file = package.dump->file;
+    pending.dump_bytes = package.dump->bytes;
+    pending.dump_sha256 = package.dump->sha256;
   }
+  return pending;
+}
+
+std::optional<IncidentPackage> PackageOf(const PendingReport& pending) {
+  if (pending.request_id.empty()) return std::nullopt;
+  IncidentPackage package;
+  for (const FieldName& name : kFieldNames) {
+    const auto found = std::find_if(pending.fields.begin(), pending.fields.end(), [&](const auto& field) { return field.first == name.key; });
+    package.fields.push_back({name.key, name.label, found == pending.fields.end() ? std::string() : found->second});
+  }
+  package.request_id = pending.request_id;
+  package.log_path = PathFromUtf8(pending.log_path);
+  package.service = CurrentCapabilities();
+  package.service.schema = pending.schema;
+  package.service.dump = pending.dump_capable;
+  package.service.idempotent = pending.idempotent;
+  package.negotiated = pending.negotiated;
+  if (pending.has_dump) {
+    package.dump = CrashDump{PathFromUtf8(pending.dump_path), pending.dump_file, pending.dump_bytes, pending.dump_sha256};
+  }
+  return package;
+}
+
+namespace {
+
+ServiceCapabilities CapabilitiesOf(const json::Value& greeted) {
+  ServiceCapabilities service;
+  const json::Value* capabilities = greeted.Find("capabilities");
+  if (!capabilities || !capabilities->IsObject()) return service;
+  service.bug_reports = BoolOf(capabilities->Find("bug_reports"), false);
+  const int64_t schema = Int64Of(capabilities->Find("report_schema"));
+  service.schema = schema >= 2 ? int(std::min<int64_t>(schema, 2)) : 1;
+  service.feedback = BoolOf(capabilities->Find("incident_feedback"), false);
+  service.dump = BoolOf(capabilities->Find("incident_dump"), false);
+  service.idempotent = BoolOf(capabilities->Find("incident_idempotent"), false);
+  const int64_t chunk = Int64Of(capabilities->Find("dump_chunk_bytes"));
+  if (chunk > 0) service.chunk_bytes = size_t(std::min<int64_t>(chunk, int64_t(kCrashDumpChunkBytes)));
+  return service;
+}
+
+// Connects and signs in. The outcome says why not; `service` holds what the service announced.
+IncidentOutcome OpenSession(const IncidentServiceConfig& config, const fs::path& user_dir, const IncidentCallOptions& options,
+                            ServiceSession& session, ServiceCapabilities& service) {
+  if (config.url.empty()) return IncidentOutcome::kNotSupported;
+  if (options.cancel && options.cancel->Cancelled()) return IncidentOutcome::kCancelled;
   const online::Identity identity = online::LoadOrCreateIdentity(user_dir);
   if (!identity.ok()) {
     Say(config, "Bug report: no online identity (" + identity.error + ")");
-    return {};
+    return IncidentOutcome::kServiceError;
   }
-  ServiceSession session;
   std::string error, code;
-  if (!session.Connect(config.url, &error)) {
+  if (!session.Connect(config.url, &error, options.cancel)) {
     Say(config, "Bug report: no session: " + error);
-    return NotSent(IncidentOutcome::kUnreachable);
+    return session.Cancelled() ? IncidentOutcome::kCancelled : IncidentOutcome::kUnreachable;
   }
   const std::optional<json::Value> greeted = session.Call("hello", HelloBody(identity), &code);
   if (!greeted) {
     Say(config, "Bug report: no session: " + code);
-    return NotSent(IncidentOutcomeOf(code));
+    return IncidentOutcomeOf(code);
   }
   if (code != "ok") {
     Say(config, "Bug report: session refused (" + code + ")");
-    return NotSent(IncidentOutcomeOf(code));
+    return IncidentOutcomeOf(code);
   }
-  const json::Value* capabilities = greeted->Find("capabilities");
-  const bool supported = capabilities && capabilities->IsObject() && BoolOf(capabilities->Find("bug_reports"), false);
-  if (!supported) {
+  service = CapabilitiesOf(*greeted);
+  if (!service.bug_reports) {
     Say(config, "Bug report: the service takes no reports");
-    session.Close();
-    return NotSent(IncidentOutcome::kNotSupported);
+    return IncidentOutcome::kNotSupported;
+  }
+  return IncidentOutcome::kSent;
+}
+
+struct DumpPass {
+  bool retry = false;
+  DumpUpload result = DumpUpload::kFailed;
+};
+
+std::string DumpClaimFields(const std::string& ticket, const std::string& receipt) {
+  return ",\"ticket\":" + JsonQuote(ticket) + ",\"receipt\":" + JsonQuote(receipt);
+}
+
+std::vector<uint8_t> DumpFrame(uint64_t offset, const std::vector<char>& data, size_t size) {
+  std::vector<uint8_t> frame(kDumpFrameHeaderBytes + size);
+  frame[0] = 'D';
+  frame[1] = 'I';
+  frame[2] = 2;
+  frame[3] = 1;
+  for (int i = 0; i < 8; ++i) frame[4 + i] = uint8_t(offset >> (56 - 8 * i));
+  std::memcpy(frame.data() + kDumpFrameHeaderBytes, data.data(), size);
+  return frame;
+}
+
+// One pass over an open upload: asks where the service is, sends from there, finishes. `retry` asks for another pass on a new
+// connection, which is what a lost link calls for.
+DumpPass UploadPass(ServiceSession& session, const ServiceCapabilities& service, const IncidentCallOptions& options,
+                    const fs::path& log_path, const CrashDump& dump, const std::string& ticket, const std::string& receipt) {
+  if (RecheckCrashDump(log_path, dump) != DumpProblem::kNone) return {false, DumpUpload::kChanged};
+  const auto progress = [&](uint64_t sent) {
+    if (options.progress) options.progress(sent, dump.bytes);
+  };
+  std::string code;
+  const std::optional<json::Value> opened = session.Call(kIncidentDumpOperation, DumpClaimFields(ticket, receipt), &code);
+  if (!opened) return {!session.Cancelled(), session.Cancelled() ? DumpUpload::kCancelled : DumpUpload::kFailed};
+  if (code != "ok") return {false, DumpUpload::kFailed};
+  if (StringOf(opened->Find("state")) == "stored") {
+    progress(dump.bytes);
+    return {false, DumpUpload::kStored};
+  }
+  uint64_t offset = uint64_t(std::max<int64_t>(Int64Of(opened->Find("offset")), 0));
+  if (offset > dump.bytes) return {false, DumpUpload::kFailed};
+  const size_t chunk = std::clamp<size_t>(service.chunk_bytes, 1, kCrashDumpChunkBytes);
+  std::ifstream in(dump.path, std::ios::binary);
+  if (!in) return {false, DumpUpload::kChanged};
+  std::vector<char> data(chunk);
+  int resyncs = 0;
+  progress(offset);
+  while (offset < dump.bytes) {
+    if (session.Cancelled()) return {false, DumpUpload::kCancelled};
+    const size_t size = size_t(std::min<uint64_t>(chunk, dump.bytes - offset));
+    in.clear();
+    in.seekg(std::streamoff(offset));
+    in.read(data.data(), std::streamsize(size));
+    if (size_t(in.gcount()) != size) return {false, DumpUpload::kChanged};
+    const std::optional<json::Value> ack = session.CallBinary(DumpFrame(offset, data, size), &code);
+    if (!ack) return {!session.Cancelled(), session.Cancelled() ? DumpUpload::kCancelled : DumpUpload::kFailed};
+    const uint64_t held = uint64_t(std::max<int64_t>(Int64Of(ack->Find("offset")), 0));
+    if (code == "wrong_offset" && resyncs++ < kMostResyncs && held <= dump.bytes) {
+      offset = held;
+      progress(offset);
+      continue;
+    }
+    if (code != "ok" || held != offset + size) return {false, DumpUpload::kFailed};
+    offset = held;
+    progress(offset);
+  }
+  const std::optional<json::Value> ended = session.Call(kIncidentDumpEndOperation, DumpClaimFields(ticket, receipt), &code);
+  if (!ended) return {!session.Cancelled(), session.Cancelled() ? DumpUpload::kCancelled : DumpUpload::kFailed};
+  if (code == "ok") return {false, DumpUpload::kStored};
+  if (code == "dump_incomplete") return {true, DumpUpload::kFailed};
+  if (code == "dump_corrupt" || code == "not_minidump") return {false, DumpUpload::kChanged};
+  return {false, DumpUpload::kFailed};
+}
+
+// Sends the dump over `session`, then over new connections for as long as the attempts last. Never files a report.
+DumpUpload UploadDump(const IncidentServiceConfig& config, const fs::path& user_dir, const IncidentCallOptions& options,
+                      ServiceSession& session, const ServiceCapabilities& first_service, const fs::path& log_path,
+                      const CrashDump& dump, const std::string& ticket, const std::string& receipt) {
+  ServiceCapabilities service = first_service;
+  for (int attempt = 0; attempt < kDumpAttempts; ++attempt) {
+    if (options.cancel && options.cancel->Cancelled()) return DumpUpload::kCancelled;
+    if (attempt > 0) {
+      session.Close();
+      const IncidentOutcome opened = OpenSession(config, user_dir, options, session, service);
+      if (opened == IncidentOutcome::kCancelled) return DumpUpload::kCancelled;
+      if (opened != IncidentOutcome::kSent) continue;
+      if (!service.dump) return DumpUpload::kNotSupported;
+    }
+    const DumpPass pass = UploadPass(session, service, options, log_path, dump, ticket, receipt);
+    if (!pass.retry) {
+      Say(config, pass.result == DumpUpload::kStored ? "Bug report: crash report stored" : "Bug report: crash report not stored");
+      return pass.result;
+    }
+  }
+  Say(config, "Bug report: crash report not stored");
+  return DumpUpload::kFailed;
+}
+
+}  // namespace
+
+const char* TestResultName(TestResult result) { return result == TestResult::kFixed ? "fixed" : "not_fixed"; }
+
+FeedbackOutcome FeedbackOutcomeOf(const std::string& code) {
+  if (code == "ok") return FeedbackOutcome::kRecorded;
+  if (code == "stale_request") return FeedbackOutcome::kStale;
+  if (code == "already_answered") return FeedbackOutcome::kAlreadyAnswered;
+  if (code == "not_found") return FeedbackOutcome::kNotFound;
+  // A service from before the feedback request does not know its operation.
+  if (code == "bad_request") return FeedbackOutcome::kNotSupported;
+  if (code == "link_lost" || code == "unreachable" || code == "timeout" || code == "cancelled") return FeedbackOutcome::kUnreachable;
+  return FeedbackOutcome::kServiceError;
+}
+
+std::string IncidentFeedbackMessage(int seq, const TrackedReport& report, TestResult result, const ReportFacts& facts) {
+  std::string fields = ",\"ticket\":" + JsonQuote(report.ticket) + ",\"receipt\":" + JsonQuote(report.receipt);
+  fields += ",\"revision\":" + std::to_string(report.status_updated_at);
+  fields += ",\"result\":" + JsonQuote(TestResultName(result));
+  fields += ",\"launcher_version\":" + JsonQuote(SafeVersion(facts.launcher_version));
+  fields += ",\"game_build\":" + JsonQuote(Clamped(facts.game_build));
+  return Envelope(kIncidentFeedbackOperation, seq, fields);
+}
+
+FeedbackReceipt SendTestFeedback(const IncidentServiceConfig& config, const TrackedReport& report, TestResult result,
+                                 const ReportFacts& facts, const IncidentCallOptions& options) {
+  FeedbackReceipt receipt;
+  if (config.url.empty()) {
+    receipt.outcome = FeedbackOutcome::kNotSupported;
+    return receipt;
+  }
+  ServiceSession session;
+  std::string error, code;
+  if (!session.Connect(config.url, &error, options.cancel)) {
+    receipt.outcome = FeedbackOutcome::kUnreachable;
+    return receipt;
   }
   const int seq = session.TakeSeq();
-  const std::string message = IncidentFileMessage(seq, package);
+  const std::optional<json::Value> answer = session.CallRaw(IncidentFeedbackMessage(seq, report, result, facts), seq, &code);
+  session.Close();
+  receipt.outcome = FeedbackOutcomeOf(code);
+  if (answer && receipt.outcome == FeedbackOutcome::kRecorded) {
+    const json::Value* state = answer->Find("state");
+    receipt.test_feedback = state && state->IsObject() ? StringOf(state->Find("test_feedback")) : std::string();
+    if (receipt.test_feedback != "fixed" && receipt.test_feedback != "not_fixed") receipt.outcome = FeedbackOutcome::kServiceError;
+  }
+  Say(config, receipt.outcome == FeedbackOutcome::kRecorded ? "Bug report: test answer recorded"
+                                                              : "Bug report: test answer not recorded (" + code + ")");
+  return receipt;
+}
+
+IncidentReceipt FileIncident(const IncidentServiceConfig& config, const fs::path& user_dir, const IncidentPackage& package,
+                             const IncidentCallOptions& options) {
+  if (config.url.empty()) return NotSent(IncidentOutcome::kNotSupported);
+  if (package.dump && RecheckCrashDump(package.log_path, *package.dump) != DumpProblem::kNone) {
+    // The player agreed to this exact file; another one needs a new preview.
+    IncidentReceipt receipt = NotSent(IncidentOutcome::kRefused);
+    receipt.dump = DumpUpload::kChanged;
+    return receipt;
+  }
+  ServiceSession session;
+  ServiceCapabilities service;
+  const IncidentOutcome opened = OpenSession(config, user_dir, options, session, service);
+  if (opened != IncidentOutcome::kSent) return NotSent(opened);
+  if (!SameReportContent(package, package.service, service)) {
+    Say(config, "Bug report: the service accepts something other than what was previewed; nothing was sent");
+    IncidentReceipt receipt = NotSent(IncidentOutcome::kRefused);
+    receipt.capabilities_changed = true;
+    return receipt;
+  }
+  const int seq = session.TakeSeq();
+  const std::string message = IncidentFileMessage(seq, package, service);
   const std::optional<json::Value> parsed = json::Parse(message);
-  const bool valid = parsed && parsed->IsObject();
-  if (!valid) {
+  if (!parsed || !parsed->IsObject()) {
     Say(config, "Bug report: the report request was not valid JSON");
-    session.Close();
     return NotSent(IncidentOutcome::kServiceError);
   }
+  std::string code;
   const std::optional<json::Value> answer = session.CallRaw(message, seq, &code);
-  session.Close();
   if (!answer || code != "ok") {
     Say(config, "Bug report: not accepted (" + code + ")");
     return NotSent(IncidentOutcomeOf(code));
@@ -655,21 +1010,97 @@ IncidentReceipt FileIncident(const IncidentServiceConfig& config, const fs::path
     Say(config, "Bug report: the service sent no valid report id");
     return NotSent(IncidentOutcome::kServiceError);
   }
-  const std::string receipt = StringOf(answer->Find("receipt"));
-  if (!IsIncidentReceipt(receipt)) {
+  const std::string credential = StringOf(answer->Find("receipt"));
+  if (!IsIncidentReceipt(credential)) {
     Say(config, "Bug report: the service sent no valid receipt");
     return NotSent(IncidentOutcome::kServiceError);
   }
+  IncidentReceipt receipt{IncidentOutcome::kSent, ticket, credential, Int64Of(answer->Find("submitted_at"))};
+  receipt.replayed = BoolOf(answer->Find("replayed"), false);
   Say(config, "Bug report: sent as " + ticket);
-  return {IncidentOutcome::kSent, ticket, receipt, Int64Of(answer->Find("submitted_at"))};
+  if (options.on_filed) options.on_filed(ticket, credential, receipt.submitted_at);
+  if (package.dump) {
+    if (!service.dump) {
+      receipt.dump = DumpUpload::kNotSupported;
+    } else if (StringOf(answer->Find("dump_status")) == "stored") {
+      receipt.dump = DumpUpload::kStored;
+    } else {
+      receipt.dump = UploadDump(config, user_dir, options, session, service, package.log_path, *package.dump, ticket, credential);
+    }
+  }
+  session.Close();
+  return receipt;
+}
+
+DumpUpload SendCrashDump(const IncidentServiceConfig& config, const fs::path& user_dir, const IncidentPackage& package,
+                         const TrackedReport& report, const IncidentCallOptions& options) {
+  if (!package.dump || report.ticket.empty()) return DumpUpload::kNotRequested;
+  ServiceSession session;
+  ServiceCapabilities service;
+  const IncidentOutcome opened = OpenSession(config, user_dir, options, session, service);
+  if (opened == IncidentOutcome::kCancelled) return DumpUpload::kCancelled;
+  if (opened != IncidentOutcome::kSent) return DumpUpload::kFailed;
+  if (!service.dump) return DumpUpload::kNotSupported;
+  const DumpUpload result = UploadDump(config, user_dir, options, session, service, package.log_path, *package.dump, report.ticket,
+                                       report.receipt);
+  session.Close();
+  return result;
+}
+
+IncidentReceipt FileIncidentDurably(const IncidentServiceConfig& config, const fs::path& user_dir, const PendingReportStore& store,
+                                    const IncidentPackage& package, const IncidentCallOptions& options) {
+  PendingReport pending = PendingOf(package);
+  store.Save(pending);
+  IncidentCallOptions durable = options;
+  durable.on_filed = [&](const std::string& ticket, const std::string& receipt, int64_t submitted_at) {
+    pending.ticket = ticket;
+    pending.receipt = receipt;
+    pending.submitted_at = submitted_at;
+    store.Save(pending);
+    if (options.on_filed) options.on_filed(ticket, receipt, submitted_at);
+  };
+  const IncidentReceipt receipt = FileIncident(config, user_dir, package, durable);
+  switch (receipt.outcome) {
+    case IncidentOutcome::kSent:
+      if (receipt.dump != DumpUpload::kFailed && receipt.dump != DumpUpload::kCancelled) store.Clear();
+      break;
+    case IncidentOutcome::kUnreachable:
+    case IncidentOutcome::kCancelled:
+    case IncidentOutcome::kServiceError:
+    case IncidentOutcome::kRecentLimit:
+    case IncidentOutcome::kDailyLimit:
+      break;
+    case IncidentOutcome::kRefused:
+    case IncidentOutcome::kNotSupported:
+      store.Clear();
+      break;
+  }
+  return receipt;
+}
+
+DumpUpload SendCrashDumpDurably(const IncidentServiceConfig& config, const fs::path& user_dir, const PendingReportStore& store,
+                                const IncidentPackage& package, const TrackedReport& report, const IncidentCallOptions& options) {
+  const DumpUpload result = SendCrashDump(config, user_dir, package, report, options);
+  if (result != DumpUpload::kFailed && result != DumpUpload::kCancelled) store.Clear();
+  return result;
+}
+
+std::optional<ServiceCapabilities> ProbeServiceCapabilities(const IncidentServiceConfig& config, const fs::path& user_dir,
+                                                            const IncidentCallOptions& options) {
+  ServiceSession session;
+  ServiceCapabilities service;
+  if (OpenSession(config, user_dir, options, session, service) != IncidentOutcome::kSent) return std::nullopt;
+  session.Close();
+  return service;
 }
 
 std::optional<std::vector<ReportStatus>> FetchReportStatuses(const IncidentServiceConfig& config,
-                                                             const std::vector<TrackedReport>& reports) {
+                                                             const std::vector<TrackedReport>& reports,
+                                                             const IncidentCallOptions& options) {
   if (config.url.empty()) return std::nullopt;
   ServiceSession session;
   std::string error, code;
-  if (!session.Connect(config.url, &error)) return std::nullopt;
+  if (!session.Connect(config.url, &error, options.cancel)) return std::nullopt;
   const int seq = session.TakeSeq();
   const std::optional<json::Value> answer = session.CallRaw(IncidentStatusMessage(seq, reports), seq, &code);
   session.Close();
@@ -679,11 +1110,12 @@ std::optional<std::vector<ReportStatus>> FetchReportStatuses(const IncidentServi
   return StatusesOf(*answer);
 }
 
-std::optional<IncidentPackage> FetchSentReport(const IncidentServiceConfig& config, const TrackedReport& report) {
+std::optional<IncidentPackage> FetchSentReport(const IncidentServiceConfig& config, const TrackedReport& report,
+                                               const IncidentCallOptions& options) {
   if (config.url.empty()) return std::nullopt;
   ServiceSession session;
   std::string error, code;
-  if (!session.Connect(config.url, &error)) return std::nullopt;
+  if (!session.Connect(config.url, &error, options.cancel)) return std::nullopt;
   const int seq = session.TakeSeq();
   const std::optional<json::Value> answer = session.CallRaw(IncidentReadMessage(seq, report), seq, &code);
   session.Close();

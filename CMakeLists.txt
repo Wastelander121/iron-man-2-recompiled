@@ -338,6 +338,29 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E false)
     endif()
 
+    # The Bug Report client: package, privacy filter, crash dumps, My reports, task ownership, and the exchange with the
+    # report service. The service tests talk to the Worker's own protocol code on the loopback interface (tools/test.ps1).
+    if(IM2_TRG_TEST_INCLUDE)
+        add_executable(iron_man_2_bug_report_feedback_tests tests/bug_report_feedback_tests.cpp)
+        target_include_directories(iron_man_2_bug_report_feedback_tests PRIVATE src tests)
+        target_compile_definitions(iron_man_2_bug_report_feedback_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
+        target_link_libraries(iron_man_2_bug_report_feedback_tests PRIVATE iron_man_2_launcher Threads::Threads)
+        if(MSVC)
+            target_compile_options(iron_man_2_bug_report_feedback_tests PRIVATE /utf-8)
+        endif()
+        if(WIN32)
+            target_link_libraries(iron_man_2_bug_report_feedback_tests PRIVATE ws2_32 dxgi d3d12)
+        endif()
+        add_test(NAME iron_man_2_bug_report_feedback_tests COMMAND iron_man_2_bug_report_feedback_tests)
+        set_tests_properties(iron_man_2_bug_report_feedback_tests PROPERTIES LABELS "bug-report-feedback" TIMEOUT 180)
+        set(_bug_report_feedback_tests iron_man_2_bug_report_feedback_tests)
+    else()
+        add_custom_target(iron_man_2_bug_report_feedback_tests
+            COMMAND "${CMAKE_COMMAND}" -E echo "TRG Launcher headers not found; set IM2_TRG_LAUNCHER_DIR"
+            COMMAND "${CMAKE_COMMAND}" -E false)
+        set(_bug_report_feedback_tests iron_man_2_bug_report_feedback_tests)
+    endif()
+
     # UI pacing, first-present show, graphics failure reporting, placement, F11 and lifecycle; headless.
     add_executable(iron_man_2_launcher_robustness_tests tests/launcher_robustness_tests.cpp)
     target_include_directories(iron_man_2_launcher_robustness_tests PRIVATE src tests
@@ -466,7 +489,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core rex::runtime)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -497,4 +520,5 @@ if(BUILD_TESTING)
         iron_man_2_skip_intro_fixture_tests)
     im2_add_test_group(iron_man_2_launcher_robustness_group iron_man_2_launcher_robustness_tests)
     im2_add_test_group(iron_man_2_updater_hardening_group ${_updater_hardening_tests})
+    im2_add_test_group(iron_man_2_bug_report_feedback_group ${_bug_report_feedback_tests})
 endif()

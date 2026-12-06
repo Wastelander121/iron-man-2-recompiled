@@ -92,6 +92,7 @@ add_library(iron_man_2_launcher STATIC
     src/graphics_adapters.cpp
     src/guest_functions.cpp
     src/imgui_gamepad.cpp
+    src/incident_dump.cpp
     src/incident_json.cpp
     src/incident_page.cpp
     src/incident_report.cpp
@@ -104,6 +105,7 @@ add_library(iron_man_2_launcher STATIC
     src/localization/ui_text.cpp
     src/modal_dialog.cpp
     src/my_reports.cpp
+    src/pending_report.cpp
     src/online/websocket.cpp
     src/online/websocket_frame.cpp
     src/page_icons.cpp

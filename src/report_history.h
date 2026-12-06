@@ -19,6 +19,10 @@ struct ReportStatus {
   int64_t updated_at = 0;
   std::string fixed_version;
   std::string player_message;
+  // When the message last changed; 0 from a service that does not say.
+  int64_t message_updated_at = 0;
+  // The answer to an open test request: "pending", "fixed" or "not_fixed"; empty when no test is asked for.
+  std::string test_feedback;
 };
 
 struct TrackedReport {
@@ -35,6 +39,9 @@ struct TrackedReport {
   int64_t status_updated_at = 0;
   std::string fixed_version;
   std::string player_message;
+  int64_t message_updated_at = 0;
+  // "", "pending", "fixed" or "not_fixed", for the request made at status_updated_at.
+  std::string test_feedback;
   bool unseen = false;
   // The developer message appeared or changed and the report has not been opened since.
   bool message_unseen = false;
@@ -44,10 +51,15 @@ struct TrackedReport {
 
 // English, for Tr; nullptr for a status this launcher does not know.
 const char* ReportStatusText(std::string_view status);
+// A test is asked for and the player has not answered it.
+bool AwaitsTestAnswer(const TrackedReport& report);
 // "Investigating", or "Fixed in version 0.9.3"; translated.
 std::string ReportStatusLine(const TrackedReport& report);
 // The start of the description on one line.
 std::string ReportPreview(std::string_view description);
+
+// Writes `text` to a new file and moves it over `file`, owner-only, so an interrupted write leaves what was there.
+bool WriteFileAtomically(const std::filesystem::path& file, const std::string& text);
 
 class ReportHistory {
  public:
@@ -59,6 +71,7 @@ class ReportHistory {
   bool Save() const;
 
   const std::vector<TrackedReport>& reports() const { return reports_; }
+  bool Contains(std::string_view ticket) const;
   bool HasUnseen() const;
   bool HasUnseenMessage() const;
   // The report to show first: one with an unseen developer message before one with only a status change, the most
@@ -72,6 +85,8 @@ class ReportHistory {
   // nothing changed.
   bool Apply(const std::vector<ReportStatus>& statuses, const std::vector<std::string>& asked = {});
   bool MarkSeen(std::string_view ticket);
+  // Records the player's own answer to the test request made at `revision`; false when that request is no longer the open one.
+  bool ApplyAnswer(std::string_view ticket, int64_t revision, std::string_view result);
   bool Remove(std::string_view ticket);
 
  private:
