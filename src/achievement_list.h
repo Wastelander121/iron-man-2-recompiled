@@ -5,14 +5,14 @@
 #include <string>
 #include <vector>
 
-#include <rex/system/achievement_store.h>
+#include <rex/title.h>
 
 #include "overlay_rules.h"
 
 namespace iron_man_2 {
 
 struct AchievementEntry {
-  rex::system::AchievementInfo info;
+  rex::Achievement info;
   bool unlocked = false;
 };
 

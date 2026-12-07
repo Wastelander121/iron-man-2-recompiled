@@ -1,0 +1,60 @@
+diff --git a/src/gpu/xenos/pipeline/shader/translator.cpp b/src/gpu/xenos/pipeline/shader/translator.cpp
+index a5649f30afa33f5222c044734cf07a49490e24d2..3cb7bc039a2e87da28b170546174b608741299c2 100644
+--- a/src/gpu/xenos/pipeline/shader/translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/translator.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdarg>
+ #include <cstring>
+ #include <set>
+@@ -319,6 +320,23 @@ void Shader::GatherExecInformation(const ParsedExecInstruction& instr,
+   }
+ }
+ 
++namespace {
++
++// Each attribute is addressed with its own stride, so a mixed stride is not fatal but unexpected.
++void WarnMixedStrideVertexFetch(const Shader& shader, const ParsedVertexFetchInstruction& fetch_instr,
++                                u32 fetch_constant, u32 binding_stride) {
++  static std::atomic<bool> warned{false};
++  if (warned.exchange(true, std::memory_order_relaxed)) {
++    return;
++  }
++  REXGPU_WARN(
++      "Vertex fetch constant {} used with stride {}, binding already has stride {} (shader "
++      "hash={:016X})",
++      fetch_constant, fetch_instr.attributes.stride, binding_stride, shader.GetUcodeDataHash());
++}
++
++}  // namespace
++
+ void Shader::GatherVertexFetchInformation(const VertexFetchInstruction& op,
+                                           VertexFetchInstruction& previous_vfetch_full,
+                                           string::StringBuffer& ucode_disasm_buffer) {
+@@ -344,17 +362,20 @@ void Shader::GatherVertexFetchInformation(const VertexFetchInstruction& op,
+ 
+   using VertexBinding = Shader::VertexBinding;
+   VertexBinding::Attribute* attrib = nullptr;
++  // Stride 0 (one element for every vertex) is legal; the binding stride is the first one seen.
+   for (auto& vertex_binding : vertex_bindings_) {
+     if (vertex_binding.fetch_constant == op.GetFetchConstantIndex()) {
+-      REX_ASSERT(!fetch_instr.attributes.stride ||
+-                 vertex_binding.stride_words == fetch_instr.attributes.stride);
++      if (fetch_instr.attributes.stride &&
++          vertex_binding.stride_words != fetch_instr.attributes.stride) {
++        WarnMixedStrideVertexFetch(*this, fetch_instr, vertex_binding.fetch_constant,
++                                   vertex_binding.stride_words);
++      }
+       vertex_binding.attributes.push_back({});
+       attrib = &vertex_binding.attributes.back();
+       break;
+     }
+   }
+   if (!attrib) {
+-    REX_ASSERT(fetch_instr.attributes.stride != 0);
+     VertexBinding vertex_binding;
+     vertex_binding.binding_index = static_cast<int>(vertex_bindings_.size());
+     vertex_binding.fetch_constant = op.GetFetchConstantIndex();

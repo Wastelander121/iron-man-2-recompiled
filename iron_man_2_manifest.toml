@@ -1,6 +1,6 @@
 [project]
 name = "iron_man_2"
-sdk_version = "0.10.0"
+sdk_version = "0.13.0"
 game_root = "game/xex"
 
 [entrypoint]

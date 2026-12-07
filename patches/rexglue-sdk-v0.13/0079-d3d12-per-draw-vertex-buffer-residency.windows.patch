@@ -1,0 +1,85 @@
+Adapted from TheSimpsonsGameRecomp 7deb273b and the same change in the Marvel Ultimate Alliance ReXGlue patch 0106 (the D3D12 half). The vertex buffer residency cache was keyed on guest address and size and kept across draws and frames, so a fetch constant rebound at the same address and size skipped RequestRange, which is the only thing that consults the valid-page table and re-uploads vertex data the CPU rewrote in place: a buffer rebuilt every frame at a fixed address was uploaded once and never again (stale vertices, flicker). Residency is deduplicated within one draw only, as in Xenia. This also removes the invalidation calls of 0053, 0055 and 0044, which only cleared the bits.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 8b3afc17ad99bd81bf20feed3be3e19e50749321..8333bcf34632a9406b14e9b21ede382f9288a573 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -169,7 +169,6 @@ void D3D12CommandProcessor::InsertDebugMarker(const char* format, ...) {
+ 
+ void D3D12CommandProcessor::ClearCaches() {
+   CommandProcessor::ClearCaches();
+-  InvalidateAllVertexBufferResidency();
+   cache_clear_requested_ = true;
+ }
+ 
+@@ -861,7 +860,6 @@ bool D3D12CommandProcessor::SetupContext() {
+   if (!CommandProcessor::SetupContext()) {
+     REXGPU_FAIL(false, "Failed to initialize base command processor context");
+   }
+-  InvalidateAllVertexBufferResidency();
+   UpdateDebugMarkersEnabled();
+ 
+   const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
+@@ -1591,7 +1589,6 @@ void D3D12CommandProcessor::ShutdownContext() {
+   window_title_state_.store(0, std::memory_order_release);
+   AwaitAllQueueOperationsCompletion();
+   StopAsyncSubmission();
+-  InvalidateAllVertexBufferResidency();
+   ShutdownOcclusionQueryResources();
+ 
+   gpu::d3d12::objects::ReleaseAndNull(readback_buffer_);
+@@ -1765,8 +1762,6 @@ void D3D12CommandProcessor::WriteRegister(u32 index, u32 value) {
+             (index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0)) / 6);
+       }
+     }
+-    InvalidateVertexBufferResidency(
+-        (index - std::to_underlying(xenos::Register::SHADER_CONSTANT_FETCH_00_0)) / 2);
+   }
+ }
+ 
+@@ -1857,7 +1852,6 @@ void D3D12CommandProcessor::WriteRegistersFromMem(u32 start_index, u32* base, u3
+         texture_cache_->TextureFetchConstantsWritten(first_fetch_dword / 6, last_fetch_dword / 6);
+       }
+     }
+-    InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
+     return;
+   }
+ 
+@@ -1875,8 +1869,6 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
+ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+                                       u32 frontbuffer_height) {
+   REX_PROFILE_SCOPE("gpu");
+-  vertex_buffers_in_sync_[0] = 0;
+-  vertex_buffers_in_sync_[1] = 0;
+ 
+   if (!graphics_system_)
+     return;
+@@ -2459,6 +2451,10 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   }
+   // Must not call anything that can change the descriptor heap from now on.
+ 
++  // Ensure vertex buffers are resident (deduplicated within one draw only). Nothing is remembered
++  // between draws: the guest may rewrite the vertex data in place without writing the fetch
++  // constant, which only SharedMemory::RequestRange (invalidated by the CPU write) notices.
++  u64 vertex_buffers_resident[2] = {};
+   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->GetConstantRegisterMap();
+   for (u32 i = 0; i < rex::CountOf(constant_map_vertex.vertex_fetch_bitmap); ++i) {
+     u32 vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+@@ -2467,7 +2463,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+       vfetch_bits_remaining &= ~(static_cast<u32>(1) << j);
+       u32 vfetch_index = i * 32 + j;
+       u64 vfetch_bit = static_cast<u64>(1) << (vfetch_index & 63);
+-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
++      if (vertex_buffers_resident[vfetch_index >> 6] & vfetch_bit) {
+         continue;
+       }
+       xenos::VertexFetch vfetch_constant = regs.GetVertexFetch(vfetch_index);
+@@ -2495,7 +2491,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+                     "shared memory",
+                     vfetch_constant.address << 2, vfetch_constant.size << 2);
+       }
+-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
++      vertex_buffers_resident[vfetch_index >> 6] |= vfetch_bit;
+     }
+   }
+ 

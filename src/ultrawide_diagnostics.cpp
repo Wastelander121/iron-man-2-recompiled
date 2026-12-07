@@ -1,16 +1,12 @@
 #include "ultrawide_diagnostics.h"
+#include "app_settings.h"
 
 #include <cstring>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/memory/utils.h>
-#include <rex/ppc.h>
-
-REXCVAR_DEFINE_BOOL(iron_man_2_ultrawide_diagnostics, false, "Iron Man 2",
-                    "Log the guest's back buffer, render target objects, projections and 2D canvas once per distinct "
-                    "call, for the True Ultrawide investigation; rendering is unchanged");
+#include <rex/ppc/hook.h>
+#include <rex/logging/log_category.h>
+#include <rex/memory/endian.h>
+#include <rex/ppc/context.h>
 
 namespace iron_man_2 {
 namespace {
@@ -34,7 +30,7 @@ float LoadFloat(const uint8_t* base, uint32_t address) {
 // Logging only reads registers and guest memory; a different image is reported once and left alone.
 template <typename Words>
 bool Logging(const uint8_t* base, const Words& fingerprint, const char* function) {
-  if (!REXCVAR_GET(iron_man_2_ultrawide_diagnostics)) {
+  if (!Settings().ultrawide_diagnostics.Get()) {
     return false;
   }
   const bool matches = MatchesFingerprint(fingerprint, [base](uint32_t address) { return Load32(base, address); });
@@ -48,7 +44,7 @@ bool Logging(const uint8_t* base, const Words& fingerprint, const char* function
 }  // namespace
 
 void LogUltrawideDiagnosticsState() {
-  if (REXCVAR_GET(iron_man_2_ultrawide_diagnostics)) {
+  if (Settings().ultrawide_diagnostics.Get()) {
     REXLOG_INFO("Ultrawide diagnostics: on (guest back buffer, render targets, projections and 2D canvas)");
   }
 }

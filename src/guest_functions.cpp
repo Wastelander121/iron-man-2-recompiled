@@ -13,10 +13,9 @@
 #include <windows.h>
 #endif
 
-#include <rex/ppc.h>
-#include <rex/ppc/func.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/thread_state.h>
+#include <rex/ppc/context.h>
+#include <rex/kernel/thread_state.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include "crash_report.h"
 
@@ -38,11 +37,11 @@ void DescribeIndirectTarget(CrashPpcState* out) {
   }
   uint32_t previous = 0;
   uint32_t next = 0;
-  for (const PPCFuncMapping* mapping = g_mappings; mapping->guest != 0 || mapping->host != nullptr; ++mapping) {
+  for (const PPCFuncMapping* mapping = g_mappings; mapping->address != 0 || mapping->host != nullptr; ++mapping) {
     if (mapping->host == nullptr) {
       continue;
     }
-    const uint32_t guest = static_cast<uint32_t>(mapping->guest);
+    const uint32_t guest = static_cast<uint32_t>(mapping->address);
     if (guest == target) {
       out->last_indirect_registered = true;
       return;
@@ -65,11 +64,11 @@ void CapturePpcState(CrashPpcState* out) {
   if (out == nullptr) {
     return;
   }
-  auto* thread_state = rex::runtime::ThreadState::Get();
+  auto* thread_state = rex::kernel::ThreadState::Get();
   if (thread_state == nullptr) {
     return;
   }
-  PPCContext* ctx = thread_state->context();
+  PPCContext* ctx = thread_state->GetContext();
   if (ctx == nullptr) {
     return;
   }
@@ -84,9 +83,9 @@ void CapturePpcState(CrashPpcState* out) {
   }
   out->lr = static_cast<uint32_t>(ctx->lr);
   out->ctr = ctx->ctr.u32;
-  out->cr = (ctx->cr0.raw() << 28) | (ctx->cr1.raw() << 24) | (ctx->cr2.raw() << 20) |
-            (ctx->cr3.raw() << 16) | (ctx->cr4.raw() << 12) | (ctx->cr5.raw() << 8) |
-            (ctx->cr6.raw() << 4) | ctx->cr7.raw();
+  out->cr = (ctx->cr0.GetRaw() << 28) | (ctx->cr1.GetRaw() << 24) | (ctx->cr2.GetRaw() << 20) |
+            (ctx->cr3.GetRaw() << 16) | (ctx->cr4.GetRaw() << 12) | (ctx->cr5.GetRaw() << 8) |
+            (ctx->cr6.GetRaw() << 4) | ctx->cr7.GetRaw();
   out->xer = (uint32_t(ctx->xer.so) << 31) | (uint32_t(ctx->xer.ov) << 30) |
              (uint32_t(ctx->xer.ca) << 29);
   out->fpscr = ctx->fpscr.csr;
@@ -108,7 +107,7 @@ void ResolveGuestFunction(uint64_t host_address, CrashGuestRef* out) {
 #endif
   const PPCFuncMapping* match = nullptr;
   bool ambiguous = false;
-  for (const PPCFuncMapping* mapping = g_mappings; mapping->guest != 0 || mapping->host != nullptr; ++mapping) {
+  for (const PPCFuncMapping* mapping = g_mappings; mapping->address != 0 || mapping->host != nullptr; ++mapping) {
     if (mapping->host == nullptr || reinterpret_cast<uint64_t>(mapping->host) != function_start) {
       continue;
     }
@@ -121,7 +120,7 @@ void ResolveGuestFunction(uint64_t host_address, CrashGuestRef* out) {
   if (match == nullptr || ambiguous) {
     return;
   }
-  NameGuestFunction(static_cast<uint32_t>(match->guest), out);
+  NameGuestFunction(static_cast<uint32_t>(match->address), out);
 }
 
 }  // namespace

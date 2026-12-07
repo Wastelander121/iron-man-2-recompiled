@@ -10,8 +10,11 @@
 #include <system_error>
 #include <thread>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "settings_fixture.h"
+#include <rex/logging/log_category.h>
+#include <rex/logging/logger.h>
+
+#include "log_filter.h"
 
 #include "crash_report.h"
 #include "hang_report.h"
@@ -59,12 +62,11 @@ std::string LineValue(const std::string& text, const std::string& key, size_t fr
 // The same startup order as LauncherHost::OnPostInitLogging.
 void StartSession(const std::filesystem::path& log, bool detailed, bool discard) {
   const std::string name = isolation::Utf8(log);
-  rex::cvar::SetFlagFromCommandLine("log_file", name);
-  rex::InitLogging(name.c_str());
+  iron_man_2::AttachSessionLog(std::filesystem::path(name));
   iron_man_2::InstallCrashReporting(name.c_str());
   iron_man_2::BeginSession();
-  rex::cvar::SetFlagByName("detailed_logging", detailed ? "true" : "false");
-  rex::cvar::SetFlagByName("iron_man_2_discard_normal_logs", discard ? "true" : "false");
+  im2_test::SetFlag("detailed_logging", detailed ? "true" : "false");
+  im2_test::SetFlag("iron_man_2_discard_normal_logs", discard ? "true" : "false");
   iron_man_2::ApplyDetailedLogging();
 }
 

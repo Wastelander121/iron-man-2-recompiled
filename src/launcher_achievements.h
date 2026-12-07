@@ -2,38 +2,40 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <memory>
+#include <functional>
 #include <vector>
 
 #include <imgui.h>
 
-#include "achievement_list.h"
+#include <rex/filesystem/xdbf.h>
 
-namespace rex::ui {
-class ImmediateDrawer;
-}  // namespace rex::ui
+#include "achievement_icons.h"
+#include "achievement_list.h"
 
 namespace iron_man_2 {
 
-// The achievements as ReXGlue's store holds them, read for the launcher. The store needs the game's XDBF, so a
-// runtime without graphics, audio or input loads default.xex just long enough to read it; it must be destroyed
-// before the game's own runtime is built.
+// Builds the entries of an XDBF reader in `requested_language`, filling `icons`. `unlocked` answers per achievement id.
+std::vector<AchievementEntry> ReadAchievementEntries(const rex::filesystem::IXDBFTitleData& xdbf,
+                                                     uint32_t requested_language,
+                                                     const std::function<bool(uint32_t)>& unlocked,
+                                                     AchievementIconCache* icons, uint32_t* resolved_language,
+                                                     int* icons_available);
+
+// The achievements as the game's XDBF holds them and the player's unlock file records them, read for the launcher
+// without starting a runtime. Create and destroy it, and call Icon, on the UI thread inside a dialog's Draw.
 class LauncherAchievements {
  public:
   // `language` is the XLanguage the strings are read in (LanguageSetting::xbox_language).
-  LauncherAchievements(const std::filesystem::path& game_dir, const std::filesystem::path& user_dir,
-                       uint32_t language, rex::ui::ImmediateDrawer* immediate_drawer);
+  LauncherAchievements(const std::filesystem::path& game_dir, const std::filesystem::path& user_dir, uint32_t language);
   ~LauncherAchievements();
 
   bool ok() const { return ok_; }
   uint32_t language() const { return language_; }
   const std::vector<AchievementEntry>& entries() const { return entries_; }
-  ImTextureID Icon(const rex::system::AchievementInfo& info);
+  ImTextureID Icon(const rex::Achievement& info);
 
  private:
-  struct Runtime;
-
-  std::unique_ptr<Runtime> runtime_;
+  AchievementIconCache icons_;
   std::vector<AchievementEntry> entries_;
   uint32_t language_ = 0;
   bool ok_ = false;

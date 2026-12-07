@@ -2,6 +2,8 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <string>
 
 #include "user_data.h"
 
@@ -9,8 +11,8 @@ struct ImFont;
 struct ImFontAtlas;
 
 namespace rex::ui {
-class ImGuiDrawer;
-class ImmediateDrawer;
+class IDialog;
+class IUISystem;
 }  // namespace rex::ui
 
 namespace iron_man_2 {
@@ -23,7 +25,6 @@ struct LauncherPaths {
   std::filesystem::path settings_file;
   std::filesystem::path logs_dir;
   UserDataOutcome user_data_outcome = UserDataOutcome::kPortable;
-  rex::ui::ImmediateDrawer* immediate_drawer = nullptr;  // for the achievement icons
   std::string runtime_fingerprint;
 };
 
@@ -41,7 +42,7 @@ struct LauncherCallbacks {
 void LoadLauncherFonts(ImFontAtlas* atlas, float density);
 
 // Re-rasterizes the launcher fonts in place when the window moves to a display with another scale.
-void UpdateLauncherFonts(rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate_drawer, float density);
+void UpdateLauncherFonts(float density);
 
 // The launcher's UI fonts, also used by the in-game overlays. Null when the system has none.
 ImFont* LauncherRegularFont();
@@ -68,9 +69,18 @@ bool ShiftHeldAfterWindowOpened();
 // is Windowed, at the launcher's size, on the primary display.
 void PrepareLauncherWindow();
 
-// Creates the launcher dialog; it deletes itself when closed.
-void ShowLauncher(rex::ui::ImGuiDrawer* drawer, LauncherPaths paths, GameSettings& settings,
-                  LauncherCallbacks callbacks);
+// Creates the launcher dialog. Add it with IUISystem::AddDialog(std::move(dialog)) on the UI thread: the UI system
+// owns it and destroys it after its last frame. The window state comes from window_host.h, so AttachWindowHost must
+// have run.
+std::unique_ptr<rex::ui::IDialog> CreateLauncher(rex::ui::IUISystem& ui, LauncherPaths paths, GameSettings& settings,
+                                                 LauncherCallbacks callbacks);
+
+// Window state notifications from the host so the launcher can throttle minimized work and classify resize stalls.
+void NotifyLauncherWindowMinimized(bool minimized);
+void NotifyLauncherWindowResized();
+
+// Saves the launcher window's placement now, for a window closing before its last move has settled.
+void FlushLauncherPlacement();
 
 // A disc image or folder dropped on the window starts the install from it. No effect once the launcher is closed.
 void LauncherFileDropped(const std::filesystem::path& path);

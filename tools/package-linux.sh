@@ -5,7 +5,8 @@
 #   tools/package-linux.sh [--build-dir DIR] [--out-dir DIR] [--work-dir DIR]
 #
 # The build comes first and is not done here: cmake --preset linux-amd64-release and the iron_man_2 target, with the patched
-# ReXGlue runtime and GPU plugin from tools/build-patched-rexruntime.sh staged next to the program. This script puts the
+# ReXGlue runtime libraries (the modular v0.13.1 modules, the Vulkan GPU plugin among them) from
+# tools/build-patched-rexruntime.sh staged next to the program. This script puts the
 # build into an AppDir, applies the release policy (tools/check-appdir.sh), builds the pinned AppImage runtime
 # (tools/build-appimage-runtime.sh) and writes the AppImage and its .sha256. The game's files are never packaged.
 # The icon files named below must exist: packaging/icons/app-icon-256.png.
@@ -17,6 +18,12 @@ OUT_DIR="$ROOT/dist"
 WORK="${IM2_WORK:-$HOME/im2-linux-package}"
 MAX_GLIBC=2.31
 EXE=iron_man_2
+# shellcheck source=rexglue-stack.sh
+. "$ROOT/tools/rexglue-stack.sh"
+STACK="$(rexglue_stack_name "$ROOT")" || exit 1
+# The Release runtime libraries that sit next to the program, and the ones in the AppImage.
+mapfile -t RUNTIME_LIBS < <(rexglue_staged_names "$ROOT/patches/$STACK/baseline.env" Release)
+[ "${#RUNTIME_LIBS[@]}" -gt 0 ] || { echo "ERROR: patches/$STACK/baseline.env lists no runtime libraries" >&2; exit 1; }
 APPIMAGETOOL_VERSION=1.9.1
 APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
 
@@ -71,7 +78,7 @@ echo "glibc $HOST_GLIBC"
   echo "WARNING: this AppImage will need glibc $HOST_GLIBC; release builds use Ubuntu 20.04 (glibc $MAX_GLIBC)" >&2
 
 echo "== Build"
-for f in "$EXE" librexruntime.so librexgpu-xenos.so "$EXE.toml"; do
+for f in "$EXE" "${RUNTIME_LIBS[@]}" "$EXE.toml"; do
   [ -f "$BIN/$f" ] || fail "the build folder is missing $f ($BIN)"
 done
 SDK="$ROOT/tools/rexglue/linux-amd64"
@@ -84,7 +91,8 @@ APPDIR="$WORK/AppDir"
 DOC="$APPDIR/usr/share/doc/$EXE"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$DOC"
-cp "$BIN/$EXE" "$BIN/librexruntime.so" "$BIN/librexgpu-xenos.so" "$BIN/$EXE.toml" "$APPDIR/usr/bin/"
+for f in "${RUNTIME_LIBS[@]}"; do cp -L "$BIN/$f" "$APPDIR/usr/bin/$f"; done
+cp "$BIN/$EXE" "$BIN/$EXE.toml" "$APPDIR/usr/bin/"
 if [ -d "$BIN/assets" ]; then
   cp -r "$BIN/assets" "$APPDIR/usr/bin/assets"
 fi
@@ -118,7 +126,7 @@ cp "$ICON" "$APPDIR/$ICON_NAME.png"
 cp "$ICON" "$APPDIR/.DirIcon"
 cp "$ICON" "$ICON_DIR/$EXE.png"
 chmod 755 "$APPDIR/AppRun" "$APPDIR/usr/bin/$EXE"
-chmod 644 "$APPDIR/"*.desktop "$APPDIR/"*.png "$APPDIR/.DirIcon" "$APPDIR/usr/bin/"*.so "$APPDIR/usr/bin/$EXE.toml" \
+chmod 644 "$APPDIR/"*.desktop "$APPDIR/"*.png "$APPDIR/.DirIcon" "$APPDIR/usr/bin/"*.so* "$APPDIR/usr/bin/$EXE.toml" \
   "$APPDIR/usr/lib/"* "$DOC/"* "$ICON_DIR/$EXE.png"
 bash "$ROOT/tools/build-patched-rexruntime.sh" --check "$SDK" --staged "$APPDIR/usr/bin" ||
   fail "the AppDir does not hold the patched ReXGlue libraries"
@@ -150,8 +158,7 @@ trap 'rm -f "$TMP_OUT" "$TMP_SHA" "$BAK_OUT" "$BAK_SHA"' EXIT
 ARCH=x86_64 "$TOOL" --appimage-extract-and-run --no-appstream --runtime-file "$RUNTIME" "$APPDIR" "$TMP_OUT" >/dev/null
 chmod 755 "$TMP_OUT"
 bash "$ROOT/tools/build-appimage-runtime.sh" --check-image "$TMP_OUT"
-printf '%s  %s
-' "$(sha256sum "$TMP_OUT" | cut -d' ' -f1)" "$NAME.AppImage" > "$TMP_SHA"
+printf '%s  %s\n' "$(sha256sum "$TMP_OUT" | cut -d' ' -f1)" "$NAME.AppImage" > "$TMP_SHA"
 
 # The AppImage and its .sha256 are replaced together: the previous pair comes back if either step fails.
 [ ! -f "$OUT" ] || cp -p "$OUT" "$BAK_OUT"

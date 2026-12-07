@@ -1,0 +1,21 @@
+The register range predicates, constant store and copy loops, page and tile bitmap operations, draw state memos,
+deferred writeback bookkeeping and the bounded submission queue move into headers that the command processor, shared
+memory and render target cache use and the headless tests include. An empty guest range no longer overlaps anything.
+
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index 22f1581d078992fe079d4bd88c14b2fbb66258a5..6a8338d48984e0da8d48c0a81a3c60094b944af6 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -364,10 +364,11 @@ void RenderTargetCache::BeginFrame() {
+ }
+ 
+ namespace {
++// An empty range overlaps nothing.
+ bool GuestRangesOverlap(u32 start_a, u32 length_a, u32 start_b, u32 length_b) {
+   start_a &= 0x1FFFFFFF;
+   start_b &= 0x1FFFFFFF;
+-  return start_a < start_b + length_b && start_b < start_a + length_a;
++  return length_a && length_b && start_a < start_b + length_b && start_b < start_a + length_a;
+ }
+ }  // namespace
+ 

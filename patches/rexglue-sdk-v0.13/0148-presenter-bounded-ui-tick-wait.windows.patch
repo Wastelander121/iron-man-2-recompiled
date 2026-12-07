@@ -1,0 +1,21 @@
+WaitForVBlank on the DXGI UI tick thread may block for good when the output stops producing vblanks (display sleep,
+topology change), so the UI thread waits for the tick at most 32 ms and paints without it.
+
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index a095f088d3d761235ece9febdfd9dd2a72976c57..165c76d356dc906d2f3d7f8156f5ebac64e07669 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -793,7 +793,12 @@ void Presenter::WaitForUITickFromUIThread() {
+           std::min(last_vblank_before_wait + static_cast<u64>(1), dxgi_ui_tick_last_vblank_);
+       return;
+     }
+-    dxgi_ui_tick_signal_condition_.wait(dxgi_ui_tick_lock);
++    // WaitForVBlank on the tick thread may block for good when the output stops producing vblanks
++    // (display sleep, topology change), so painting goes on without the tick after a while.
++    if (dxgi_ui_tick_signal_condition_.wait_for(dxgi_ui_tick_lock, std::chrono::milliseconds(32)) ==
++        std::cv_status::timeout) {
++      return;
++    }
+   }
+ #endif  // REX_PLATFORM_WIN32
+ }

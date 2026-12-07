@@ -1,0 +1,21 @@
+Derive title-specific profile setting types from the setting ID.
+
+diff --git a/src/xam/xam_user.cpp b/src/xam/xam_user.cpp
+index 03b66e96358fb0baba617738d7a3eba18316520b..bdeed794d883073e8ec99a25ebc96b9b8a42eb7a 100644
+--- a/src/xam/xam_user.cpp
++++ b/src/xam/xam_user.cpp
+@@ -294,6 +294,14 @@ u32 XamUserWriteProfileSettings_entry([[maybe_unused]] u32 title_id, u32 user_in
+     const rex::xam::X_USER_PROFILE_SETTING& setting = settings[n];
+ 
+     auto setting_type = static_cast<rex::xam::UserProfile::Setting::Type>(setting.data.type);
++    const bool title_specific = (static_cast<u32>(setting.setting_id) & 0x3F00) == 0x3F00;
++    if (title_specific ||
++        (setting.data.type > static_cast<u8>(rex::xam::UserProfile::Setting::Type::kDateTime) &&
++         setting_type != rex::xam::UserProfile::Setting::Type::kUnset)) {
++      // The setting id holds the data type in its top nibble; the title never sets the type byte.
++      setting_type = static_cast<rex::xam::UserProfile::Setting::Type>(
++          (static_cast<u32>(setting.setting_id) >> 28) & 0xF);
++    }
+     if (setting_type == rex::xam::UserProfile::Setting::Type::kUnset) {
+       continue;
+     }

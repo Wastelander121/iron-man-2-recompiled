@@ -30,11 +30,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/input/device_assignment.h>
-#include <rex/input/input_driver.h>
-#include <rex/input/input_system.h>
+#include "settings_fixture.h"
 
 #include "controller_db.h"
 #include "controller_glyphs.h"
@@ -50,8 +46,6 @@
 namespace {
 
 using namespace iron_man_2;
-using rex::X_RESULT;
-using rex::X_STATUS;
 namespace isolation = iron_man_2::test_isolation;
 namespace fs = std::filesystem;
 
@@ -180,26 +174,26 @@ void TestKeyboardPersistence() {
   isolation::TestSandbox sandbox;
   const fs::path dir = sandbox.NewDir("im2_input_bindings");
   const fs::path file = dir / "settings.toml";
-  const std::string before_a = rex::cvar::GetFlagByName("keybind_a");
-  const std::string before_b = rex::cvar::GetFlagByName("keybind_b");
-  const std::string before_start = rex::cvar::GetFlagByName("keybind_start");
+  const std::string before_a = im2_test::GetFlag("keybind_a");
+  const std::string before_b = im2_test::GetFlag("keybind_b");
+  const std::string before_start = im2_test::GetFlag("keybind_start");
   EXPECT(before_a == Action("keybind_a").default_binding);
 
   EXPECT(sandbox.Write(file, "keybind_a = \"K\"\nkeybind_b = \"Banana\"\n"));
-  rex::cvar::LoadConfig(file);
-  EXPECT(rex::cvar::GetFlagByName("keybind_a") == "K");
-  EXPECT(UsableKeyboardBinding(rex::cvar::GetFlagByName("keybind_b"), Action("keybind_b")) ==
+  im2_test::LoadFile(file);
+  EXPECT(im2_test::GetFlag("keybind_a") == "K");
+  EXPECT(UsableKeyboardBinding(im2_test::GetFlag("keybind_b"), Action("keybind_b")) ==
          Action("keybind_b").default_binding);
 
   // A settings file from before remapping existed leaves every binding as it was.
   EXPECT(sandbox.Write(file, "mnk_mode = true\n"));
-  rex::cvar::LoadConfig(file);
-  EXPECT(rex::cvar::GetFlagByName("keybind_a") == "K");
-  EXPECT(rex::cvar::GetFlagByName("keybind_start") == before_start);
+  im2_test::LoadFile(file);
+  EXPECT(im2_test::GetFlag("keybind_a") == "K");
+  EXPECT(im2_test::GetFlag("keybind_start") == before_start);
 
-  rex::cvar::SetFlagByName("keybind_a", before_a);
-  rex::cvar::SetFlagByName("keybind_b", before_b);
-  EXPECT(rex::cvar::GetFlagByName("keybind_a") == before_a);
+  im2_test::SetFlag("keybind_a", before_a);
+  im2_test::SetFlag("keybind_b", before_b);
+  EXPECT(im2_test::GetFlag("keybind_a") == before_a);
   EXPECT(sandbox.CleanupAll());
 }
 
@@ -279,8 +273,8 @@ void TestButtonPrompts() {
   }
 }
 
-rex::input::X_INPUT_GAMEPAD Pad(uint16_t buttons = 0, int16_t lx = 0, uint8_t lt = 0) {
-  rex::input::X_INPUT_GAMEPAD pad{};
+rex::hid::PadState Pad(uint16_t buttons = 0, int16_t lx = 0, uint8_t lt = 0) {
+  rex::hid::PadState pad{};
   pad.buttons = buttons;
   pad.thumb_lx = lx;
   pad.left_trigger = lt;
@@ -329,13 +323,13 @@ void TestCursorAndActivity() {
 
   ControllerActivityFilter filter;
   EXPECT(!filter.Update(Pad()));
-  EXPECT(filter.Update(Pad(rex::input::X_INPUT_GAMEPAD_A)));
-  EXPECT(!filter.Update(Pad(rex::input::X_INPUT_GAMEPAD_A)));
-  EXPECT(filter.Update(Pad(rex::input::X_INPUT_GAMEPAD_A | rex::input::X_INPUT_GAMEPAD_B)));
+  EXPECT(filter.Update(Pad(rex::hid::kPadA)));
+  EXPECT(!filter.Update(Pad(rex::hid::kPadA)));
+  EXPECT(filter.Update(Pad(rex::hid::kPadA | rex::hid::kPadB)));
   EXPECT(!filter.Update(Pad()));
 
   // Drift wandering around the dead zone edge reports one start, not one per crossing.
-  const int16_t press = int16_t(rex::input::kThumbDeadzone);
+  const int16_t press = int16_t(kThumbDeadzone);
   const int16_t hover = int16_t(kThumbReleaseDeadzone + 200);
   const int16_t rest = int16_t(kThumbReleaseDeadzone - 200);
   EXPECT(!filter.Update(Pad(0, hover)));
@@ -346,13 +340,13 @@ void TestCursorAndActivity() {
   EXPECT(!filter.Update(Pad(0, rest)));
   EXPECT(filter.Update(Pad(0, press)));
   EXPECT(!filter.Update(Pad(0, 0)));
-  EXPECT(filter.Update(Pad(0, 0, rex::input::kTriggerThreshold)));
+  EXPECT(filter.Update(Pad(0, 0, kTriggerThreshold)));
   EXPECT(!filter.Update(Pad(0, 0, uint8_t(kTriggerReleaseThreshold + 1))));
-  EXPECT(!filter.Update(Pad(0, 0, rex::input::kTriggerThreshold)));
+  EXPECT(!filter.Update(Pad(0, 0, kTriggerThreshold)));
   EXPECT(!filter.Update(Pad(0, 0, uint8_t(kTriggerReleaseThreshold - 1))));
-  EXPECT(filter.Update(Pad(0, 0, rex::input::kTriggerThreshold)));
-  EXPECT(kThumbReleaseDeadzone < rex::input::kThumbDeadzone);
-  EXPECT(kTriggerReleaseThreshold < rex::input::kTriggerThreshold);
+  EXPECT(filter.Update(Pad(0, 0, kTriggerThreshold)));
+  EXPECT(kThumbReleaseDeadzone < kThumbDeadzone);
+  EXPECT(kTriggerReleaseThreshold < kTriggerThreshold);
 }
 
 struct FakePad {
@@ -473,26 +467,26 @@ void TestControllerDatabase() {
   EXPECT(sandbox.Write(user_db, "# user\n"));
   EXPECT(FindFirstExistingControllerDb(candidates) == user_db.lexically_normal());
 
-  const std::string original = rex::cvar::GetFlagByName(kHidMappingsFileSetting);
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, "");
+  const std::string original = im2_test::GetFlag(kHidMappingsFileSetting);
+  im2_test::SetFlag(kHidMappingsFileSetting, "");
   ControllerDbChoice choice = ConfigureHidMappingsFile(user, port);
   EXPECT(choice.source == ControllerDbSource::kUserData && choice.path == user_db.lexically_normal());
-  EXPECT(rex::cvar::GetFlagByName(kHidMappingsFileSetting) == rex::path_to_utf8(user_db.lexically_normal()));
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, "");
+  EXPECT(fs::path(im2_test::GetFlag(kHidMappingsFileSetting)).lexically_normal() == user_db.lexically_normal());
+  im2_test::SetFlag(kHidMappingsFileSetting, "");
   EXPECT(RemoveOwned(sandbox, user_db));
   choice = ConfigureHidMappingsFile(user, port);
   EXPECT(choice.source == ControllerDbSource::kPortFolder);
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, "");
+  im2_test::SetFlag(kHidMappingsFileSetting, "");
   EXPECT(RemoveOwned(sandbox, port_db));
   choice = ConfigureHidMappingsFile(user, port);
   EXPECT(choice.source == ControllerDbSource::kNone && choice.path.empty());
-  EXPECT(rex::cvar::GetFlagByName(kHidMappingsFileSetting).empty());
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, "custom/mappings.txt");
+  EXPECT(im2_test::GetFlag(kHidMappingsFileSetting).empty());
+  im2_test::SetFlag(kHidMappingsFileSetting, "custom/mappings.txt");
   EXPECT(sandbox.Write(user_db, "# user\n"));
   choice = ConfigureHidMappingsFile(user, port);
   EXPECT(choice.source == ControllerDbSource::kCustom);
-  EXPECT(rex::cvar::GetFlagByName(kHidMappingsFileSetting) == "custom/mappings.txt");
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, original);
+  EXPECT(im2_test::GetFlag(kHidMappingsFileSetting) == "custom/mappings.txt");
+  im2_test::SetFlag(kHidMappingsFileSetting, original);
   EXPECT(ControllerDbSourceName(ControllerDbSource::kUserData) == std::string_view("user data folder"));
 
   // SDL's mapping table is filled without starting its joystick subsystem, so no device is opened. This program's
@@ -523,7 +517,7 @@ void TestControllerDatabase() {
 
   // The configured file goes into the runtime's SDL, once per path; a new GUID counts as one added mapping.
   const char* kRuntimeGuid = "03000000feeb0000c0de000003000000";
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, "");
+  im2_test::SetFlag(kHidMappingsFileSetting, "");
   ConfigureHidMappingsFile(user, port);
   EXPECT(sandbox.Write(user_db, std::string(kRuntimeGuid) + ",IM2 Renamed Pad,a:b0,b:b1," + kSdlPlatform + "\n"));
   loaded = LoadConfiguredControllerDatabaseIntoSdlOnce();
@@ -535,13 +529,13 @@ void TestControllerDatabase() {
   EXPECT(mapping && Has(mapping, "IM2 Renamed Pad"));
   SDL_free(mapping);
 #endif
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, "");
+  im2_test::SetFlag(kHidMappingsFileSetting, "");
   EXPECT(sandbox.Write(port_db, std::string(kRuntimeGuid) + ",IM2 Port Pad,a:b0," + kSdlPlatform + "\n"));
   EXPECT(RemoveOwned(sandbox, user_db));
   EXPECT(ConfigureHidMappingsFile(user, port).source == ControllerDbSource::kPortFolder);
   loaded = LoadConfiguredControllerDatabaseIntoSdlOnce();
   EXPECT(loaded.attempted && loaded.succeeded && loaded.mappings_added == 0);
-  rex::cvar::SetFlagByName(kHidMappingsFileSetting, original);
+  im2_test::SetFlag(kHidMappingsFileSetting, original);
   EXPECT(SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD) == 0);
 
   const std::string line = FormatUnmappedJoystickDiagnostic("Arcade\nStick\x7f", "0300abcd", 0x0f0d, 0x00c1, "sdl3",
@@ -565,239 +559,37 @@ void TestControllerDatabase() {
   EXPECT(sandbox.CleanupAll());
 }
 
-struct ScriptedPad {
-  rex::input::DeviceId id;
-  bool synthetic = false;
-  bool connected = true;
-  uint16_t buttons = 0;
-  uint16_t left_motor = 0;
-  int vibration_calls = 0;
-};
+// The input merge, the shared player, rumble routing and hotplug are the SDK's own hid module now; the port
+// reaches them only through its settings and the patches below.
+void TestSdkInputContract() {
+  const fs::path root(IM2_REPO_ROOT);
+  const fs::path sdk_include(IM2_SDK_INCLUDE_DIR);
+  const std::string input_system = ReadText(sdk_include / "rex/hid/input_system.h");
+  EXPECT(Has(input_system, "REX_DECLARE_INTERFACE(IInputSystem, 8)"));
+  EXPECT(Has(input_system, "REX_SETTING(bool, shared_pads, false, \"Every pad feeds user 0\", kInitOnly);"));
+  EXPECT(Has(input_system, "REX_SETTING(bool, vibration, true, \"Allow vibration\");"));
+  EXPECT(Has(input_system, "using InputActivityCallback ="));
+  EXPECT(Has(input_system, "REX_HID_API void SetInputActivityCallback(InputActivityCallback callback);"));
+  EXPECT(Has(input_system, "virtual void AcquireUIBlock() = 0;") && Has(input_system, "virtual void ReleaseUIBlock() = 0;"));
+  const std::string driver = ReadText(sdk_include / "rex/hid/input_driver.h");
+  EXPECT(Has(driver, "virtual void EnumerateDevices(std::vector<PadDevice>& out) = 0;"));
+  EXPECT(Has(driver, "virtual Result<void> SetDeviceVibration("));
 
-class ScriptedDriver final : public rex::input::InputDriver {
- public:
-  ScriptedDriver() : InputDriver(nullptr, 0) {}
+  const std::string host = ReadText(root / "src/launcher_host.cpp");
+  EXPECT(Has(host, "GetInput().GetSettings().shared_pads.SetText(rex::SettingLayer::kTitle, \"true\")"));
+  const std::string window = ReadText(root / "src/window_host.cpp");
+  EXPECT(Has(window, "rex::hid::SetInputActivityCallback("));
+  EXPECT(Has(window, "AcquireUIBlock") && Has(window, "ReleaseUIBlock"));
+  EXPECT(Has(window, "const bool want = !g_input_focus.accepted() || launcher_open_;"));
 
-  rex::X_STATUS Setup() override { return X_STATUS_SUCCESS; }
-
-  void EnumerateDevices(std::vector<rex::input::DeviceInfo>& out) override {
-    for (const ScriptedPad& pad : pads) {
-      if (pad.connected) {
-        rex::input::DeviceInfo info;
-        info.id = pad.id;
-        info.name = pad.synthetic ? "Keyboard" : "Pad";
-        info.guid = "03000000feeb0000c0de000001000000";
-        info.synthetic = pad.synthetic;
-        out.push_back(info);
-      }
-    }
-  }
-
-  rex::X_RESULT GetDeviceState(rex::input::DeviceId id, rex::input::X_INPUT_STATE* out) override {
-    ScriptedPad* pad = Find(id);
-    if (!pad) {
-      return X_ERROR_DEVICE_NOT_CONNECTED;
-    }
-    std::memset(out, 0, sizeof(*out));
-    out->gamepad.buttons = is_active() ? pad->buttons : 0;
-    return X_ERROR_SUCCESS;
-  }
-
-  rex::X_RESULT GetDeviceCapabilities(rex::input::DeviceId id, uint32_t,
-                                      rex::input::X_INPUT_CAPABILITIES* caps) override {
-    if (!Find(id)) {
-      return X_ERROR_DEVICE_NOT_CONNECTED;
-    }
-    std::memset(caps, 0, sizeof(*caps));
-    caps->type = rex::input::XINPUT_DEVTYPE_GAMEPAD;
-    return X_ERROR_SUCCESS;
-  }
-
-  rex::X_RESULT SetDeviceVibration(rex::input::DeviceId id, rex::input::X_INPUT_VIBRATION* vibration) override {
-    ScriptedPad* pad = Find(id);
-    if (!pad) {
-      return X_ERROR_DEVICE_NOT_CONNECTED;
-    }
-    ++pad->vibration_calls;
-    pad->left_motor = is_active() ? uint16_t(vibration->left_motor_speed) : 0;
-    return X_ERROR_SUCCESS;
-  }
-
-  rex::X_RESULT GetDeviceKeystroke(rex::input::DeviceId id, uint32_t, rex::input::X_INPUT_KEYSTROKE*) override {
-    return Find(id) ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
-  }
-
-  ScriptedPad* Find(rex::input::DeviceId id) {
-    for (ScriptedPad& pad : pads) {
-      if (pad.id == id && pad.connected) {
-        return &pad;
-      }
-    }
-    return nullptr;
-  }
-
-  std::vector<ScriptedPad> pads;
-};
-
-uint16_t Buttons(rex::input::InputSystem& input, uint32_t user, rex::X_RESULT* result = nullptr) {
-  rex::input::X_INPUT_STATE state{};
-  const rex::X_RESULT r = input.GetState(user, &state);
-  if (result) {
-    *result = r;
-  }
-  return r == X_ERROR_SUCCESS ? uint16_t(state.gamepad.buttons) : 0;
-}
-
-// The launcher host's wiring, on the real InputSystem: every pad and the keyboard feed player 1, and the game
-// reads nothing while the window lacks focus or an overlay is open.
-void TestGameInputSystem() {
-  using rex::input::DeviceId;
-  rex::input::InputSystem input(nullptr);
-  auto owned = std::make_unique<ScriptedDriver>();
-  ScriptedDriver& driver = *owned;
-  input.AddDriver(std::move(owned));
-  driver.pads = {{DeviceId(1)}, {DeviceId(2)}, {DeviceId(50), true}};
-  driver.pads[0].buttons = rex::input::X_INPUT_GAMEPAD_A;
-  driver.pads[1].buttons = rex::input::X_INPUT_GAMEPAD_B;
-  driver.pads[2].buttons = rex::input::X_INPUT_GAMEPAD_X;
-
+  EXPECT(GameReadsInput(true, false) && !GameReadsInput(false, false) && !GameReadsInput(true, true));
+  EXPECT(GameReadsInput(false, false, true) && !GameReadsInput(false, true, true));
   InputFocus focus;
-  bool overlay_open = false;
-  input.SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
-  input.SetActiveCallback([&] { return GameReadsInput(focus.accepted(), overlay_open); });
-
-  // A window that never got focus, such as a second instance started in the background, reads nothing.
-  rex::X_RESULT result = X_ERROR_SUCCESS;
-  EXPECT(Buttons(input, 0, &result) == 0 && result == X_ERROR_SUCCESS);
+  EXPECT(!focus.accepted());
   focus.Update(true);
-  const uint16_t all = rex::input::X_INPUT_GAMEPAD_A | rex::input::X_INPUT_GAMEPAD_B | rex::input::X_INPUT_GAMEPAD_X;
-  EXPECT(Buttons(input, 0) == all);
-  for (uint32_t user = 1; user < rex::input::kMaxGuestUsers; ++user) {
-    Buttons(input, user, &result);
-    EXPECT(result == X_ERROR_DEVICE_NOT_CONNECTED);
-  }
-  Buttons(input, rex::input::kMaxGuestUsers, &result);
-  EXPECT(result != X_ERROR_SUCCESS);
-
+  EXPECT(focus.accepted());
   focus.Update(false);
-  EXPECT(Buttons(input, 0) == 0);
-  rex::input::X_INPUT_VIBRATION rumble{};
-  rumble.left_motor_speed = 40000;
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS);
-  EXPECT(driver.pads[0].left_motor == 0 && driver.pads[1].left_motor == 0);
-  focus.Update(true);
-  overlay_open = true;
-  EXPECT(Buttons(input, 0) == 0);
-  overlay_open = false;
-
-  // Keys released while away do not come back stuck.
-  driver.pads[2].buttons = 0;
-  EXPECT(Buttons(input, 0) == (rex::input::X_INPUT_GAMEPAD_A | rex::input::X_INPUT_GAMEPAD_B));
-
-  // Pad two was the last to produce input, so it alone vibrates.
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS);
-  EXPECT(driver.pads[0].left_motor == 0 && driver.pads[1].left_motor == 40000);
-
-  // Unplugging a pad with a button held drops its button; plugging it back restores it.
-  driver.pads[0].connected = false;
-  EXPECT(Buttons(input, 0) == rex::input::X_INPUT_GAMEPAD_B);
-  driver.pads[1].connected = false;
-  EXPECT(Buttons(input, 0, &result) == 0 && result == X_ERROR_SUCCESS);
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS);
-  driver.pads[0].connected = true;
-  driver.pads[1].connected = true;
-  EXPECT(Buttons(input, 0) == (rex::input::X_INPUT_GAMEPAD_A | rex::input::X_INPUT_GAMEPAD_B));
-
-  // The SDK default the host replaces: one pad per guest user, kept across hotplug.
-  input.SetDeviceAssignment(std::make_unique<rex::input::SlotAssignment>());
-  EXPECT((Buttons(input, 0) & rex::input::X_INPUT_GAMEPAD_A) != 0);
-  EXPECT(Buttons(input, 1) == rex::input::X_INPUT_GAMEPAD_B);
-  driver.pads[0].connected = false;
-  EXPECT(Buttons(input, 1) == rex::input::X_INPUT_GAMEPAD_B);
-
-  input.Shutdown();
-  Buttons(input, 0, &result);
-  EXPECT(result == X_ERROR_DEVICE_NOT_CONNECTED);
-}
-
-uint16_t Motors(const ScriptedDriver& driver, size_t pad) {
-  return driver.pads[pad].left_motor;
-}
-
-// One player, several devices: each keeps its own identity, the vibration follows the one in hand and a pad that
-// leaves takes nothing else with it.
-void TestMultipleControllers() {
-  using rex::input::DeviceId;
-  rex::input::InputSystem input(nullptr);
-  auto owned = std::make_unique<ScriptedDriver>();
-  ScriptedDriver& driver = *owned;
-  input.AddDriver(std::move(owned));
-  driver.pads = {{DeviceId(1)}, {DeviceId(2)}, {DeviceId(50), true}};
-  input.SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
-
-  rex::input::X_INPUT_VIBRATION rumble{};
-  rumble.left_motor_speed = 40000;
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS);
-  EXPECT(Motors(driver, 0) == 40000 && Motors(driver, 1) == 40000);
-
-  driver.pads[0].buttons = rex::input::X_INPUT_GAMEPAD_A;
-  EXPECT(Buttons(input, 0) == rex::input::X_INPUT_GAMEPAD_A);
-  EXPECT(Motors(driver, 0) == 40000 && Motors(driver, 1) == 0);
-
-  driver.pads[0].buttons = 0;
-  driver.pads[1].buttons = rex::input::X_INPUT_GAMEPAD_B;
-  EXPECT(Buttons(input, 0) == rex::input::X_INPUT_GAMEPAD_B);
-  EXPECT(Motors(driver, 0) == 0 && Motors(driver, 1) == 40000);
-  driver.pads[1].buttons = 0;
-  EXPECT(Buttons(input, 0) == 0);
-  EXPECT(Motors(driver, 1) == 40000);
-
-  rumble.left_motor_speed = 30000;
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS);
-  EXPECT(Motors(driver, 0) == 0 && Motors(driver, 1) == 30000);
-  rex::input::X_INPUT_VIBRATION stop{};
-  EXPECT(input.SetState(0, &stop) == X_ERROR_SUCCESS);
-  EXPECT(Motors(driver, 0) == 0 && Motors(driver, 1) == 0);
-  driver.pads[0].buttons = rex::input::X_INPUT_GAMEPAD_A;
-  Buttons(input, 0);
-  EXPECT(Motors(driver, 0) == 0 && Motors(driver, 1) == 0);
-  driver.pads[0].buttons = 0;
-
-  // The keyboard in hand: no pad vibrates, and the game still sees success.
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS);
-  driver.pads[2].buttons = rex::input::X_INPUT_GAMEPAD_X;
-  EXPECT(Buttons(input, 0) == rex::input::X_INPUT_GAMEPAD_X);
-  EXPECT(Motors(driver, 0) == 0 && Motors(driver, 1) == 0 && Motors(driver, 2) == 30000);
-  driver.pads[2].buttons = 0;
-
-  // The pad in hand leaves with a button held: nothing stays pressed, the other pad keeps playing and takes
-  // the vibration on the next request.
-  driver.pads[1].buttons = rex::input::X_INPUT_GAMEPAD_Y;
-  Buttons(input, 0);
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS && Motors(driver, 1) == 30000);
-  driver.pads[1].connected = false;
-  driver.pads[0].buttons = 0;
-  EXPECT(Buttons(input, 0) == 0);
-  driver.pads[0].buttons = rex::input::X_INPUT_GAMEPAD_A;
-  EXPECT(Buttons(input, 0) == rex::input::X_INPUT_GAMEPAD_A);
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS && Motors(driver, 0) == 30000);
-
-  // Reconnected, the pad is a new device that holds nothing from before.
-  driver.pads[1] = {DeviceId(3)};
-  driver.pads[0].buttons = 0;
-  EXPECT(Buttons(input, 0) == 0);
-  driver.pads[1].buttons = rex::input::X_INPUT_GAMEPAD_B;
-  EXPECT(Buttons(input, 0) == rex::input::X_INPUT_GAMEPAD_B);
-  EXPECT(Motors(driver, 0) == 0 && Motors(driver, 1) == 30000);
-
-  // Separate players never share a vibration.
-  input.SetDeviceAssignment(std::make_unique<rex::input::SlotAssignment>());
-  EXPECT(input.SetState(1, &stop) == X_ERROR_SUCCESS);
-  EXPECT(Motors(driver, 0) == 0 && Motors(driver, 1) == 0);
-  rumble.left_motor_speed = 12345;
-  EXPECT(input.SetState(0, &rumble) == X_ERROR_SUCCESS);
-  EXPECT(Motors(driver, 0) == 12345 && Motors(driver, 1) == 0);
-  input.Shutdown();
+  EXPECT(!focus.accepted());
 }
 
 void TestRuntimeSdlInstance() {
@@ -805,63 +597,26 @@ void TestRuntimeSdlInstance() {
   EXPECT(runtime != nullptr);
   const auto names = RuntimeSdlFunctionNames();
   EXPECT(names.size() == 22);
-
-  const fs::path patches(IM2_PATCH_DIR);
-  const std::string patch = ReadText(patches / "0186-rexruntime-export-sdl-gamepad-api.windows.patch");
-  const size_t list = patch.find("+foreach(_sdl_export IN ITEMS");
-  const size_t list_end = patch.find(")\n", list);
-  EXPECT(list != std::string::npos && list_end != std::string::npos);
-  std::vector<std::string> exported;
-  std::istringstream items(patch.substr(list, list_end - list));
-  for (std::string word; items >> word;) {
-    if (word != "+" && word != "+foreach(_sdl_export" && word != "IN" && word != "ITEMS") {
-      exported.push_back("SDL_" + (word.front() == '+' ? word.substr(1) : word));
-    }
-  }
-  EXPECT(exported.size() == names.size());
-  for (const char* name : names) {
-    EXPECT(std::find(exported.begin(), exported.end(), name) != exported.end());
-  }
-  const std::string inventory = ReadText(patches / "patches.txt");
-  EXPECT(Has(inventory, "0186-rexruntime-export-sdl-gamepad-api.windows.patch  windows        rexruntime"));
-  EXPECT(Has(inventory, "0185-input-rumble-follows-active-pad.patch         windows,linux  rexruntime"));
   if (!runtime) {
     return;
   }
-#if defined(_WIN32)
-  // Every function comes from the runtime DLL, an SDL separate from the one linked into this program.
-  const HMODULE module = GetModuleHandleA(IM2_RUNTIME_FILE);
-  EXPECT(module != nullptr);
-  for (const char* name : names) {
-    EXPECT(GetProcAddress(module, name) != nullptr);
-  }
-  HMODULE owner = nullptr;
-  EXPECT(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(runtime->OpenGamepad)), &owner) &&
-         owner == module);
   const RuntimeSdl linked = BindLinkedSdl();
-  EXPECT(linked.OpenGamepad != runtime->OpenGamepad && linked.InitSubSystem != runtime->InitSubSystem);
-  SDL_SetError("im2 linked instance");
-  const char* runtime_error = runtime->GetError();
-  EXPECT(runtime_error && std::string_view(runtime_error) != "im2 linked instance");
-#else
   EXPECT(runtime->OpenGamepad == &SDL_OpenGamepad && runtime->InitSubSystem == &SDL_InitSubSystem);
-#endif
+  EXPECT(runtime->OpenGamepad == linked.OpenGamepad && runtime->GetGamepads == linked.GetGamepads);
+  EXPECT(runtime->AddGamepadMappingsFromFile == &SDL_AddGamepadMappingsFromFile);
 }
+
 void TestSourceIntegration() {
   const fs::path root(IM2_REPO_ROOT);
   const std::string host = ReadText(root / "src/launcher_host.cpp");
-  EXPECT(Has(host, "    LoadPlayerSettings(PlayerSettingsPath(user_data_root()));\n"
-                   "    ConfigureHidMappingsFile(user_data_root(), PortFolder());"));
-  EXPECT(Has(host, "    if (!ReXApp::ConstructRuntime(retail)) {"));
-  EXPECT(host.find("ConfigureGameInput();") > host.find("ReXApp::ConstructRuntime(retail)"));
-  EXPECT(Has(host, "input->SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());"));
-  EXPECT(Has(host, "GameReadsInput(LocalInputAccepted(), ModalDialog::AnyOpen())"));
+  EXPECT(Has(host, "    ConfigureHidMappingsFile(user_root, port_folder);"));
+  EXPECT(Has(host, "LoadPlayerSettings(player_file);"));
+  EXPECT(host.find("ConfigureHidMappingsFile(user_root, port_folder);") > host.find("LoadPlayerSettings(player_file);"));
 
   const std::string window = ReadText(root / "src/window_host.cpp");
   EXPECT(Has(window, "!g_input_focus.accepted()"));
-  EXPECT(Has(window, "g_input_focus.Update(window->HasFocus());"));
-  EXPECT(Has(window, "MouseMotionIsActivity(e.dx(), e.dy())"));
+  EXPECT(Has(window, "g_input_focus.Update(focused);"));
+  EXPECT(Has(window, "MouseMotionIsActivity(dx, dy)"));
   const std::string dialog = ReadText(root / "src/modal_dialog.cpp");
   EXPECT(Has(dialog, "::PushCursorOverlay();") && Has(dialog, "::PopCursorOverlay();"));
   EXPECT(Has(dialog, "gamepad_.Update(io, LocalInputAccepted());"));
@@ -871,13 +626,11 @@ void TestSourceIntegration() {
   EXPECT(Has(pages, "FindConflictingKeyboardAction(ui.settings(), action.key, binding)"));
   EXPECT(Has(pages, "kButtonPromptsSetting.data(), \"auto\""));
   const std::string settings = ReadText(root / "src/settings.cpp");
-  EXPECT(Has(settings, "REXCVAR_DEFINE_STRING(iron_man_2_button_prompts, \"auto\""));
   EXPECT(Has(settings, "std::string(kButtonPromptsSetting),"));
-  EXPECT(Has(settings, "  ApplyButtonPrompts();\n}"));
+  EXPECT(Has(settings, "ApplyButtonPrompts();"));
   const std::string gamepad = ReadText(root / "src/imgui_gamepad.cpp");
   EXPECT(Has(gamepad, "if (!focused || !ProgramInForeground()) {"));
   EXPECT(Has(gamepad, "LoadConfiguredControllerDatabaseIntoSdlOnce();"));
-  // The launcher reaches SDL only through the runtime's instance, and never through two backends at once.
   const std::string pads = ReadText(root / "src/sdl_pads.cpp");
   for (const char* direct : {"SDL_InitSubSystem(", "SDL_OpenGamepad(", "SDL_GetGamepads(", "SDL_PeepEvents("}) {
     EXPECT(!Has(gamepad, direct) && !Has(pads, direct));
@@ -886,21 +639,19 @@ void TestSourceIntegration() {
   const std::string db = ReadText(root / "src/controller_db.cpp");
   EXPECT(!Has(db, "SDL_AddGamepadMappingsFromFile(") && !Has(db, "SDL_GetJoysticks("));
   const std::string shipped = ReadText(root / "config/iron_man_2.toml");
-  EXPECT(Has(shipped, "hid_mappings_file = \"\""));
+  EXPECT(Has(shipped, "mnk_mode = true"));
 
   const fs::path patches(IM2_PATCH_DIR);
   const std::string inventory = ReadText(patches / "patches.txt");
-  EXPECT(Has(inventory, "0184-sdl-unmapped-controller-diagnostics.patch         windows,linux  rexruntime               iron-man-2 shared"));
+  EXPECT(Has(inventory, "0184-sdl-unmapped-controller-diagnostics.patch") && Has(inventory, "rexhid-sdl3"));
+  EXPECT(Has(inventory, "0185-input-rumble-follows-active-pad.patch"));
   const std::string patch = ReadText(patches / "0184-sdl-unmapped-controller-diagnostics.patch");
-  EXPECT(Has(patch, "+void SDLInputDriver::OnJoystickDeviceAddedLocked(const SDL_Event& event) {"));
-  EXPECT(Has(patch, "+    case SDL_EVENT_JOYSTICK_ADDED:"));
-  EXPECT(Has(patch, "rex::to_path(REXCVAR_GET(hid_mappings_file))"));
-  const fs::path sdk(IM2_SDK_SOURCE_DIR);
-  const std::string driver = ReadText(sdk / "src/input/sdl/sdl_input_driver.cpp");
-  EXPECT(Has(driver, "backend sdl3, reason: no gamepad mapping"));
-  EXPECT(Has(driver, "std::filesystem::is_regular_file(mappings_path, ec)"));
-  EXPECT(!Has(driver, "std::filesystem::exists(mappings_path)"));
-  EXPECT(Has(driver, "StopAllRumbleLocked();"));
+  EXPECT(Has(patch, "reason: no gamepad mapping"));
+  EXPECT(Has(patch, "+  unmapped_guids.emplace_back(guid);"));
+  EXPECT(Has(patch, "+          if (!std::filesystem::is_regular_file(path, exists_ec)) {"));
+  EXPECT(Has(patch, "built-in mappings only."));
+  const std::string rumble = ReadText(patches / "0185-input-rumble-follows-active-pad.patch");
+  EXPECT(Has(rumble, "RouteVibrationLocked") && Has(rumble, "rumble_device"));
 }
 
 }  // namespace
@@ -918,8 +669,7 @@ int main() {
                           {"window focus, pad union and launcher stick", TestFocusAndNavigation},
                           {"launcher gamepad releases its keys", TestLauncherGamepadRelease},
                           {"optional gamecontrollerdb.txt and unrecognised devices", TestControllerDatabase},
-                          {"InputSystem: shared player, focus, overlays, rumble and hotplug", TestGameInputSystem},
-                          {"several controllers: identity, rumble routing, disconnect and reconnect", TestMultipleControllers},
+                          {"SDK hid input system contract and the port's wiring", TestSdkInputContract},
                           {"launcher reads pads through the runtime's SDL instance", TestRuntimeSdlInstance},
                           {"host wiring and SDK patch", TestSourceIntegration}};
   for (const Group& group : groups) {

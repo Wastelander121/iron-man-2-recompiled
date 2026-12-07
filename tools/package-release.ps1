@@ -46,7 +46,7 @@ if ($VerifyOnly) {
     return
 }
 
-if (-not $SdkDir) { $SdkDir = Join-Path $Root 'tools\rexglue' }
+if (-not $SdkDir) { $SdkDir = Join-Path $Root 'tools\rexglue\win-amd64' }
 $Build = if ([IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $Root $BuildDir }
 $Dist = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Root $OutDir }
 $Dist = Get-NormalizedPath $Dist
@@ -60,8 +60,10 @@ Write-Host "Iron Man 2 Recompiled $Version - Windows release package (local only
 $runtimeProblems = @(Test-PatchedRuntime $SdkDir) + @(Test-StagedRuntime $SdkDir $Build 'Release')
 if ($runtimeProblems.Count) { Write-Problems $runtimeProblems; throw 'The Release build does not hold the current patched ReXGlue runtime' }
 
-$updater = Join-Path $Build 'trg-updater.exe'
-foreach ($leaf in @('iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexgpu-xenos.dll')) {
+# The program, the update helper, the runtime stamp and every Release module of the active stack (release-check.ps1).
+$RuntimeFiles = @($script:ReleaseRuntimeModules)
+$BuildFiles = @('iron_man_2.exe', 'trg-updater.exe', $RuntimeStampName) + $RuntimeFiles
+foreach ($leaf in $BuildFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $Build $leaf) -PathType Leaf)) { throw "The Release build output is missing $leaf" }
 }
 
@@ -69,15 +71,18 @@ foreach ($leaf in @('iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexg
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath (Assert-RemovableReleaseFolder $Stage $Dist) -Recurse -Force }
 [IO.Directory]::CreateDirectory((Join-Path $Stage 'licenses')) | Out-Null
 
-foreach ($leaf in @('iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexgpu-xenos.dll')) {
+foreach ($leaf in $BuildFiles) {
     Copy-Item -LiteralPath (Join-Path $Build $leaf) -Destination $Stage
 }
 $assets = Join-Path $Build 'assets'
 if (Test-Path -LiteralPath $assets -PathType Container) {
     Copy-Item -LiteralPath $assets -Destination $Stage -Recurse
 }
-foreach ($leaf in @('rexruntime.dll', 'rexgpu-xenos.dll')) {
+foreach ($leaf in $RuntimeFiles) {
     if ((Get-FileSha256 (Join-Path $Stage $leaf)) -ne (Get-FileSha256 (Join-Path $SdkDir "bin\$leaf"))) { throw "$leaf is not the installed patched file" }
+}
+if ((Get-FileSha256 (Join-Path $Stage $RuntimeStampName)) -ne (Get-FileSha256 (Join-Path $SdkDir $RuntimeStampName))) {
+    throw "$RuntimeStampName is not the installed runtime stamp"
 }
 $licenseFile = Join-Path $Root 'LICENSE'
 if (Test-Path -LiteralPath $licenseFile -PathType Leaf) { Copy-Item -LiteralPath $licenseFile -Destination $Stage }
@@ -90,7 +95,7 @@ $readme = ([IO.File]::ReadAllText((Join-Path $Packaging 'windows\README.txt'))).
 [IO.File]::WriteAllText((Join-Path $Stage 'README.txt'), $readme, (New-Object System.Text.UTF8Encoding $false))
 
 $helperText = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $Stage 'trg-updater.exe')))
-$helper = @(foreach ($dependency in 'rexruntime.dll', 'rexgpu-xenos.dll') {
+$helper = @(foreach ($dependency in $RuntimeFiles + $script:ReleaseRetiredFiles) {
     if ($helperText.IndexOf($dependency, [StringComparison]::OrdinalIgnoreCase) -ge 0) { "trg-updater.exe refers to $dependency" }
 })
 if ($helper.Count) { Write-Problems $helper; throw 'trg-updater.exe must run without the runtime libraries of the installation' }

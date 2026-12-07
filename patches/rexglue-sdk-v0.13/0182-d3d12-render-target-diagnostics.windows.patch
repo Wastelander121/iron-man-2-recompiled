@@ -1,0 +1,16 @@
+Direct3D 12 resolves feed the render target diagnostics of 0181.
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index dd0bb7ed899b3c28b8a99d1a78f8c5e3ac55135e..e93c3cdf966d1b4fd8d2a5db3ccab3da7166a110 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -1167,6 +1167,9 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+                                   fixed_16_truncated_to_minus_1_to_1, resolve_info)) {
+     return false;
+   }
++  if (RenderTargetDiagnosticsEnabled()) {
++    LogResolveDiagnostics(resolve_info);
++  }
+ 
+   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
+     return true;

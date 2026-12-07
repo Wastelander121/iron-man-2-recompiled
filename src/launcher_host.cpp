@@ -1,41 +1,46 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
-#include <rex/rex_app.h>
-#include <rex/ui/imgui_drawer.h>
-#include <rex/ui/keybinds.h>
+#include <rex/app/title_app.h>
+#include <rex/hid/input_system.h>
+#include <rex/kernel/title_paths.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/logging/log_category.h>
+#include <rex/logging/logger.h>
+#include <rex/path_settings.h>
+#include <rex/platform/file.h>
+#include <rex/ppc/image.h>
 #include <rex/ui/ui_event.h>
-#include <rex/ui/windowed_app_context.h>
+#include <rex/ui/ui_system.h>
 #include <rex/version.h>
 
 #if IM2_HAS_GUEST
-#include <rex/input/device_assignment.h>
-#include <rex/input/input_system.h>
-#include <rex/ppc/func.h>
-#include <rex/runtime.h>
-#include <rex/system/interfaces/input.h>
+#include <rex/ppc/recompiled_code.h>
 
 #include "guest_functions.h"
 
-extern const rex::PPCImageInfo PPCImageConfig;
+extern const rex::ppc::PPCImage kPPCImageConfig;
 #endif
 
-#include "achievement_toast.h"
+#include "achievement_toast_settings.h"
 #include "achievements_overlay.h"
 #include "active_log.h"
+#include "app_settings.h"
 #include "controller_db.h"
 #include "diagnostics.h"
+#include "display_configuration.h"
 #include "frame_counter.h"
 #include "game_files.h"
 #include "game_manifest.h"
@@ -43,19 +48,17 @@ extern const rex::PPCImageInfo PPCImageConfig;
 #include "graphics_detection.h"
 #include "graphics_failure.h"
 #include "hang_watchdog.h"
-#include "input_focus.h"
 #include "input_summary.h"
 #include "internal_render_scale.h"
 #include "launcher.h"
-#include "launcher_frame_rate.h"
 #include "log_filter.h"
 #include "log_path.h"
 #include "modal_dialog.h"
 #include "platform.h"
 #include "port_version.h"
-#include "retained_resources.h"
 #include "session_lifecycle.h"
 #include "session_log.h"
+#include "setting_access.h"
 #include "settings.h"
 #include "sha256.h"
 #include "skip_intro.h"
@@ -69,8 +72,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
+constexpr std::chrono::seconds kShutdownWatchdog{15};
+
 std::string RuntimeFingerprint() {
-  const auto stamp = rex::filesystem::GetExecutableFolder() / "rexruntime-patch.txt";
+  const auto stamp = rex::platform::GetExecutableFolder() / "rexruntime-patch.txt";
   std::ifstream file(stamp);
   std::string line;
   constexpr std::string_view key = "inputs_sha256=";
@@ -87,9 +92,9 @@ std::string RuntimeFingerprint() {
   return "unavailable";
 }
 
-rex::PPCImageInfo GuestImage() {
+rex::ppc::PPCImage GuestImage() {
 #if IM2_HAS_GUEST
-  return PPCImageConfig;
+  return kPPCImageConfig;
 #else
   return {};
 #endif
@@ -97,12 +102,12 @@ rex::PPCImageInfo GuestImage() {
 
 bool HasVerifiedGuest([[maybe_unused]] std::string_view fingerprint) {
 #if IM2_HAS_GUEST
-  const auto* mapping = PPCImageConfig.func_mappings;
-  if (!mapping || PPCImageConfig.image_base != manifest::kImageBase || fingerprint != IM2_RUNTIME_FINGERPRINT) {
+  const auto* mapping = kPPCImageConfig.func_mappings;
+  if (!mapping || kPPCImageConfig.image_base != manifest::kImageBase || fingerprint != IM2_RUNTIME_FINGERPRINT) {
     return false;
   }
-  for (; mapping->guest != 0; ++mapping) {
-    if (mapping->guest == manifest::kEntryPoint && mapping->host) {
+  for (; mapping->address != 0; ++mapping) {
+    if (mapping->address == manifest::kEntryPoint && mapping->host) {
       return true;
     }
   }
@@ -110,58 +115,159 @@ bool HasVerifiedGuest([[maybe_unused]] std::string_view fingerprint) {
   return false;
 }
 
-class LauncherHost final : public rex::ReXApp {
+// F7 toggles the achievements list while the title runs.
+class KeyToggle final : public rex::ui::IUIEventListener {
  public:
-  static std::unique_ptr<rex::ui::WindowedApp> Create(rex::ui::WindowedAppContext& ctx) {
-    layer_policy_changes_ = ApplyVulkanLayerPolicy();
-    SetApplicationId();
-    return std::unique_ptr<LauncherHost>(new LauncherHost(ctx));
+  KeyToggle(rex::ui::IUISystem& ui, rex::VirtualKey key, std::function<void()> toggle)
+      : ui_(ui), key_(key), toggle_(std::move(toggle)), guard_(ui.AddEventListener(*this)) {}
+
+  void OnUIEvent(const rex::ui::UIEvent&) override {}
+
+  void OnInputEvent(rex::InputEvent& e) override {
+    if (e.type == rex::InputEvent::Type::kKeyDown && e.key == key_ && !e.repeat) {
+      e.handled = true;
+      ui_.PostTask([this] { toggle_(); });
+    }
   }
 
  private:
+  rex::ui::IUISystem& ui_;
+  rex::VirtualKey key_;
+  std::function<void()> toggle_;
+  rex::ScopeGuard guard_;
+};
+
+class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventListener {
+ public:
+  static int Main(const rex::CLIArgList& args) {
+    layer_policy_changes_ = ApplyVulkanLayerPolicy();
+    SetApplicationId();
+    InitializeProcessUptime();
+    ConsumeParentSessionFromEnvironment();
+    LauncherHost app(args);
+    if (app.Init(args)) {
+      app.RunSession();
+    }
+    return app.Shutdown();
+  }
+
+ private:
+  enum class LauncherChoice { kNone, kPlay, kRestart, kQuit };
+
   static inline std::string layer_policy_changes_;
 
-  explicit LauncherHost(rex::ui::WindowedAppContext& ctx) : ReXApp(ctx, "iron_man_2", GuestImage()) {}
+  explicit LauncherHost(const rex::CLIArgList& args) : TitleApp("iron_man_2", GuestImage()), args_(args) {}
 
-  void OnConfigurePaths(rex::PathConfig& paths) override {
-    EnterStartupPhase(StartupPhase::kPathConfig);
-    const fs::path port_folder = PortFolder();
-    shipped_config_ = paths.config_path;
-    paths.game_data_root = paths.game_data_root.empty() ? port_folder / "game" : fs::absolute(paths.game_data_root);
-    user_data_ = SelectUserData({port_folder, paths.user_data_root, !REXCVAR_GET(user_data_root).empty()});
-    paths.user_data_root = user_data_.root;
-    if (REXCVAR_GET(cache_root).empty()) {
-      paths.cache_root = user_data_.root / "cache";
+  // The launcher runs first, before the title is loaded, and chooses what the process does next.
+  void RunSession() {
+    if (show_launcher_) {
+      OpenLauncher();
+      while (launcher_choice_ == LauncherChoice::kNone && RunFrame()) {
+      }
+      RunFrame();
+      launcher_open_ = false;
+      SetGameInputGate(false);
+      switch (launcher_choice_) {
+        case LauncherChoice::kPlay:
+          settings_.Apply();
+          ApplyLanguage();
+          ApplyDetailedLogging();
+          break;
+        case LauncherChoice::kRestart:
+          return;
+        default:
+          RequestExit(ExitClassification::kLauncherQuit);
+          return;
+      }
     }
-    const bool appimage = port_folder != rex::filesystem::GetExecutableFolder();
-    logs_dir_ = LogsFolder(port_folder, paths.user_data_root, {}, appimage);
-    if (const auto inherited = TakeInheritedSessionLog({port_folder / "logs", paths.user_data_root / "logs"})) {
-      rex::cvar::SetFlagFromCommandLine("log_file", Utf8(*inherited));
-    } else if (REXCVAR_GET(log_file).empty()) {
-      auto file = NextLogFile(logs_dir_, "iron_man_2");
-      if (file.empty() && logs_dir_ != paths.user_data_root / "logs") {
-        logs_dir_ = paths.user_data_root / "logs";
-        file = NextLogFile(logs_dir_, "iron_man_2");
-      }
-      if (!file.empty()) {
-        rex::cvar::SetFlagFromCommandLine("log_file", Utf8(file));
-      }
+    if (!guest_ready_ || !HasVerifiedGuest(RuntimeFingerprint())) {
+      ReportStartupFailure(StartupPhase::kRuntimeFingerprintCheck, "Guest verification failed before boot");
+      return;
+    }
+    const auto check = CheckGameFiles(GameRoot());
+    if (check.state != GameFiles::kReady) {
+      ReportStartupFailure(StartupPhase::kGameDataValidation, "Game files failed verification: " + check.detail);
+      return;
+    }
+    EnterStartupPhase(StartupPhase::kRuntimeSetup);
+    if (LaunchTitle()) {
+      Run();
     }
   }
 
-  void OnPostInitLogging() override {
-#if defined(_WIN32)
-    // The Graphics card is applied before the window exists; the cards are found while the settings load.
-    GraphicsAdapters().Start();
-#endif
-    InitializeProcessUptime();
+ protected:
+  rex::Result<void> OnConfigure(rex::SettingsRegistry& registry) override {
+    EnterStartupPhase(StartupPhase::kPathConfig);
+    RegisterSettingAliases(registry);
+    REX_TRY_VOID(registry.Register(Settings()));
+    settings_registered_ = true;
+
+    const fs::path port_folder = PortFolder();
+    REX_TRY_VOID(root.SetText(rex::SettingLayer::kTitle, Utf8(port_folder)));
+    shipped_config_ = port_folder / "iron_man_2.toml";
+    const std::string explicit_root =
+        std::string(args_.Get("user_data_root").value_or(args_.Get("app.user_root").value_or("")));
+    user_data_ = SelectUserData({port_folder, explicit_root.empty() ? fs::path() : PathFromUtf8(explicit_root),
+                                 !explicit_root.empty()});
+    const fs::path user_root = user_data_.root;
+    REX_TRY_VOID(REX_PATHS().user_root.SetText(rex::SettingLayer::kTitle, Utf8(user_root)));
+    REX_TRY_VOID(REX_PATHS().cache_root.SetText(rex::SettingLayer::kTitle, Utf8(user_root / "cache")));
+    const fs::path player_file = PlayerSettingsPath(user_root);
+    REX_TRY_VOID(REX_PATHS().config_file.SetText(rex::SettingLayer::kTitle, Utf8(player_file)));
+    REX_TRY_VOID(GetTitleRuntime().GetTitlePaths().game_root.SetText(rex::SettingLayer::kTitle,
+                                                                       Utf8(port_folder / "game")));
+    REX_TRY_VOID(GetInput().GetSettings().shared_pads.SetText(rex::SettingLayer::kTitle, "true"));
+    REX_TRY_VOID(GetUI().GetSettings().title.SetText(rex::SettingLayer::kTitle, kWindowTitle));
+    // The session log is the app's own file, written through the project's filter.
+    REX_TRY_VOID(REX_LOGGER().file.SetText(rex::SettingLayer::kTitle, "false"));
+
+    if (fs::exists(shipped_config_)) {
+      MigrateSettingNamesInFile(shipped_config_);
+      (void)registry.Load(shipped_config_, rex::SettingLayer::kTitle);
+    }
+    EnterStartupPhase(StartupPhase::kSettingsLoad);
+    LoadPlayerSettings(player_file);
+    ConfigureHidMappingsFile(user_root, port_folder);
+
+    derived_settings_ = rex::Bind([this](const auto&...) { ApplyDerivedSettings(); }, Settings().language,
+                                  Settings().graphics_adapter, Settings().resolution_scale, Settings().upscaler,
+                                  Settings().upscaler_sharpness);
+
+    ApplyDetailedLogging();
+    AttachLog(user_root);
     InstallCrashReports();
     BeginSession();
-    EnterStartupPhase(StartupPhase::kSettingsLoad);
-    LoadPlayerSettings(PlayerSettingsPath(user_data_root()));
-    ConfigureHidMappingsFile(user_data_root(), PortFolder());
-    ApplyLanguage();
-    ApplyDetailedLogging();
+    ApplyDerivedSettings();
+
+    logs_dir_ = LogsFolder(port_folder, user_root, ActiveLogFile(), port_folder != rex::platform::GetExecutableFolder());
+    const fs::path game_root = GameRoot();
+    guest_ready_ = HasVerifiedGuest(RuntimeFingerprint());
+    show_launcher_ = !guest_ready_ || ShouldShowLauncher(game_root);
+    if (show_launcher_) {
+      PrepareLauncherWindow();
+    } else {
+      RequestPreShowStartupCloak(false);
+      FitGameWindow(MonitorForSetting(SettingInt("ui.monitor", 1)));
+    }
+    settings_.Capture(player_file, shipped_config_);
+    settings_.MarkWindowCreated();
+    return rex::Ok();
+  }
+
+  rex::Result<void> OnInit() override {
+    EnterStartupPhase(StartupPhase::kLoggingInit);
+    rex::ui::IUISystem& ui = GetUI();
+    if (!ui.HasWindow()) {
+      ReportStartupFailure(StartupPhase::kGraphicsInit, "No usable graphical display session");
+      RunLauncherWithoutGraphics(DescribeGraphicsFailureInfo());
+      error_shown_ = true;
+      return std::unexpected(rex::Error(rex::ErrorCategory::kRuntime, "No usable graphical display session"));
+    }
+#if defined(_WIN32)
+    GraphicsAdapters().Start();
+#endif
+    StartDisplayConfigurationWatch();
+    InstallSessionLogCleanup();
     const auto message = DescribeUserData(user_data_);
     if (message.warning) {
       REXLOG_WARN("{}", message.text);
@@ -177,281 +283,324 @@ class LauncherHost final : public rex::ReXApp {
     if (!layer_policy_changes_.empty()) {
       REXLOG_INFO("Vulkan layers kept out of this process: {}", layer_policy_changes_);
     }
-    REXLOG_INFO("Supported XEX: {} ({} bytes), Title ID {:08X}, Media ID {:08X}, SHA-256 {}",
-                manifest::kXexName, manifest::kXexSize, manifest::kTitleId, manifest::kMediaId,
-                ToHex(manifest::kXexSha256));
+    REXLOG_INFO("Supported XEX: {} ({} bytes), Title ID {:08X}, Media ID {:08X}, SHA-256 {}", manifest::kXexName,
+                manifest::kXexSize, manifest::kTitleId, manifest::kMediaId, ToHex(manifest::kXexSha256));
     EnterStartupPhase(StartupPhase::kRuntimeFingerprintCheck);
     const auto fingerprint = RuntimeFingerprint();
-    guest_ready_ = HasVerifiedGuest(fingerprint);
     REXLOG_INFO("Runtime fingerprint: {}", fingerprint);
 #if IM2_HAS_GUEST
     if (guest_ready_) {
-      InstallGuestFunctionTable(PPCImageConfig.func_mappings);
+      InstallGuestFunctionTable(kPPCImageConfig.func_mappings);
       REXLOG_INFO("Verified guest image {:08X}, entry {:08X}", manifest::kImageBase, manifest::kEntryPoint);
     } else {
       REXLOG_ERROR("The compiled guest does not match the staged runtime or entry point. Play is unavailable.");
     }
 #endif
-    ApplyGraphicsAdapter(PlayerSettingsPath(user_data_root()));
-    ApplyUpscaler();
-    ApplyInternalRenderPath();
-  }
-
-  void OnPreSetup(rex::RuntimeConfig&) override {
-    rex::cvar::SetFlagByName(kShowAfterFirstPresentCvar, "true");
-    settings_.Capture(PlayerSettingsPath(user_data_root()), shipped_config_);
-    show_launcher_ = !guest_ready_ || ShouldShowLauncher(game_data_root());
-    if (show_launcher_) {
-      PrepareLauncherWindow();
-    }
-    settings_.MarkWindowCreated();
-    if (!show_launcher_) {
-      FitGameWindow(MonitorForSetting(REXCVAR_GET(monitor)));
-    }
-  }
-
-  bool SetupPresentation() override {
-    EnterStartupPhase(StartupPhase::kGraphicsInit);
-    if (ReXApp::SetupPresentation() && imgui_drawer()) {
-      return true;
-    }
-    const GraphicsFailure failure = DescribeGraphicsFailure(GraphicsFailureFactsNow());
-    ReportStartupFailure(StartupPhase::kGraphicsInit, failure.component + ": " + failure.reason);
-    for (const std::string& action : failure.actions) {
-      REXLOG_ERROR("Graphics recovery: {}", action);
-    }
-    const auto check = CheckGameFiles(game_data_root());
-    GraphicsFallbackInfo info{Utf8(game_data_root()), check.detail, check.state == GameFiles::kReady,
-                              failure.component, GraphicsFailureText(failure)};
-    if (!rex::cvar::GetFlagByName(kGraphicsAdapterSetting).empty()) {
-      info.reset_graphics_card = [file = PlayerSettingsPath(user_data_root())] { return ResetGraphicsCardChoice(file); };
-    }
-    RunLauncherWithoutGraphics(info);
-    return false;
-  }
-
-  GraphicsFailureFacts GraphicsFailureFactsNow() const {
-    GraphicsFailureFacts facts;
-    facts.backend = GraphicsBackendName();
-    facts.gpu_plugin = rex::cvar::GetFlagByName("gpu_plugin");
-    facts.config_file = Utf8(shipped_config_.filename());
-    std::error_code ec;
-    facts.config_found = !shipped_config_.empty() && fs::is_regular_file(shipped_config_, ec);
-    if (facts.config_found) {
-      std::ifstream config(shipped_config_, std::ios::binary);
-      const std::string text((std::istreambuf_iterator<char>(config)), std::istreambuf_iterator<char>());
-      facts.config_names_plugin = text.find("gpu_plugin") != std::string::npos;
-    }
-    facts.saved_card = rex::cvar::GetFlagByName(kGraphicsAdapterSetting);
-    const std::vector<GraphicsAdapter> adapters = CachedGraphicsAdapters();
-    facts.usable_cards = int(adapters.size());
-    if (const auto choice = ResolveGraphicsAdapter(facts.saved_card, adapters)) {
-      facts.selected_card = GraphicsAdapterLabel(choice->adapter, adapters);
-    }
-    facts.settings_file = Utf8(PlayerSettingsPath(user_data_root()));
-    facts.log_file = Utf8(ActiveLogFile());
-    return facts;
-  }
-
-  void OnConfigureFonts(ImFontAtlas* atlas) override {
-    LoadLauncherFonts(atlas, window() ? float(window()->GetDpi()) / float(window()->GetMediumDpi()) : 1.0f);
-  }
-
-  void OnDpiScaleChanged(float scale) override {
-    UpdateLauncherFonts(imgui_drawer(), immediate_drawer(), scale);
-  }
-
-  void OnCreateDialogs(rex::ui::ImGuiDrawer*) override {
-    for (const char* bind : {"bind_debug_overlay", "bind_console", "bind_settings"}) {
-      rex::ui::UnregisterBind(bind);
-    }
-  }
-
-  std::unique_ptr<rex::ui::AchievementNotificationDialog> CreateAchievementNotificationDialog() override {
-    if (!imgui_drawer() || !immediate_drawer() || !runtime()) {
-      return nullptr;
-    }
-    return std::make_unique<AchievementToast>(imgui_drawer(), immediate_drawer(), runtime());
-  }
-
-  // F7 (bind_achievements) toggles the list. The overlay deletes itself when it closes, so this class owns it
-  // rather than ReXApp.
-  std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override {
-    if (achievements_) {
-      achievements_->RequestClose();
-    } else {
-      OpenAchievements();
-    }
-    return nullptr;
-  }
-
-  void OpenAchievements() {
-    if (achievements_ || ModalDialog::AnyOpen() || !runtime() || !runtime()->kernel_state() || !imgui_drawer() ||
-        !immediate_drawer()) {
-      return;
-    }
-    achievements_ = new AchievementsOverlay(imgui_drawer(), immediate_drawer(), runtime(), &achievements(),
-                                            [this] { achievements_ = nullptr; });
-  }
-
-  void CloseAchievements() {
-    // Between frames, so also a closing overlay goes now: its icons must not outlive the immediate drawer.
-    delete achievements_;
-  }
-
-  std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& paths,
-                                                 std::function<void(rex::PathConfig)> resume) override {
-    window()->SetTitle(kWindowTitle);
-    ApplyWindowIcon();
-    ApplyResolutionLimit(PlayerSettingsPath(user_data_root()));
+    const fs::path player_file = PlayerSettingsPath(UserRoot());
+    ApplyResolutionLimit(player_file);
     settings_.CaptureLateRegistered();
-    AttachWindowHost(window(), app_context(), [this] { return imgui_drawer()->GetIO().WantCaptureMouse; });
-    CreateCursorSync(imgui_drawer());
-    const auto display = MonitorForSetting(REXCVAR_GET(monitor));
-    const auto drawable = CurrentDrawableSize(window());
+    ApplyWindowIcon();
+    ApplyButtonPrompts();
+
+    void* handle = WindowNativeHandle(ui);
+    ResetSetting("iron_man_2.skip_launcher");
+    if (!show_launcher_ && ShiftHeldAfterWindowOpened()) {
+      show_launcher_ = true;
+    }
+    if (!show_launcher_) {
+      SetWindowStartupCloak(handle, false);
+    }
+    listener_guard_ = ui.AddEventListener(*this);
+    LoadLauncherFonts(&ui.GetFonts(), WindowContentScale(ui));
+    AttachWindowHost(ui, GetInput(), [this] { ToggleWindowMode(); });
+    ModalDialog::AttachEscapeKey(ui);
+    CreateFrameCounter(ui);
+    const auto display = MonitorForSetting(ui.GetSettings().monitor.Get());
+    const auto drawable = CurrentDrawableSize(ui);
     StartupWindowInfo startup;
-    startup.configured_width = int(window()->GetDesiredLogicalWidth());
-    startup.configured_height = int(window()->GetDesiredLogicalHeight());
+    startup.configured_width = ui.GetSettings().window_width.Get();
+    startup.configured_height = ui.GetSettings().window_height.Get();
     startup.output_width = drawable.width;
     startup.output_height = drawable.height;
-    startup.fullscreen = window()->IsFullscreen();
+    startup.fullscreen = WindowIsFullscreen(ui);
     startup.controller = ControllerSummary();
-    LogStartupDiagnostics(settings_, display, REXCVAR_GET(monitor), paths.game_data_root, startup);
-    if (!show_launcher_ && !ShiftHeldAfterWindowOpened()) {
-      settings_.Apply();
-      return paths;
-    }
-    EnterStartupPhase(StartupPhase::kLauncherUi);
-    LauncherCallbacks callbacks;
-    if (guest_ready_) {
-      callbacks.play = [this, resume, paths] {
-        app_context().CallInUIThreadDeferred([this, resume, paths] {
-          settings_.Apply();
-          ApplyDetailedLogging();
-          resume(paths);
-        });
-      };
-      callbacks.window_changed = [this] { return settings_.WindowChanged(); };
-      callbacks.restart = [this] {
-        if (!RelaunchSession([] { return RelaunchSelf(L"--iron_man_2_skip_launcher=true"); })) {
-          return false;
-        }
-        app_context().CallInUIThreadDeferred([] {
-          PrepareHardExit();
-          std::_Exit(0);
-        });
-        return true;
-      };
-    }
-    callbacks.quit = [this] {
-      RequestExit(ExitClassification::kLauncherQuit);
-      app_context().CallInUIThreadDeferred([this] { app_context().QuitFromUIThread(); });
-    };
-    callbacks.window_handle = [this] { return window()->GetNativeWindowHandle(); };
-    callbacks.window_fullscreen = [this] { return window()->IsFullscreen(); };
-    callbacks.set_window_fullscreen = [this](bool fullscreen) { window()->SetFullscreen(fullscreen); };
-    const auto logs = LogsFolder(PortFolder(), user_data_root(), ActiveLogFile(), logs_dir_ == user_data_root() / "logs");
-    ShowLauncher(imgui_drawer(), {paths.game_data_root, paths.user_data_root, PlayerSettingsPath(paths.user_data_root),
-                                  logs, user_data_.outcome, immediate_drawer(), RuntimeFingerprint()},
-                 settings_, std::move(callbacks));
-    return std::nullopt;
+    LogStartupDiagnostics(settings_, display, ui.GetSettings().monitor.Get(), GameRoot(), startup);
+    CheckWindowDisplay(handle, ui.GetSettings().monitor.Get());
+    StartHangWatchdog(handle, RuntimeFingerprint());
+    EnterStartupPhase(StartupPhase::kRunning);
+    return rex::Ok();
   }
 
-  void OnFileDrop(rex::ui::FileDropEvent& e) override { LauncherFileDropped(e.filename()); }
-
-  bool ConstructRuntime(const rex::PathConfig& paths) override {
-    EnterStartupPhase(StartupPhase::kGameDataValidation);
-    if (!guest_ready_ || !HasVerifiedGuest(RuntimeFingerprint())) {
-      ReportStartupFailure(StartupPhase::kRuntimeFingerprintCheck, "Guest verification failed before boot");
-      return false;
-    }
-    const auto check = CheckGameFiles(paths.game_data_root);
-    if (check.state != GameFiles::kReady) {
-      ReportStartupFailure(StartupPhase::kGameDataValidation, "Game files failed verification: " + check.detail);
-      return false;
-    }
-    auto retail = paths;
-    retail.update_data_root.clear();
-    EnterStartupPhase(StartupPhase::kRuntimeSetup);
-    if (!ReXApp::ConstructRuntime(retail)) {
-      ReportStartupFailure(StartupPhase::kRuntimeSetup, "Runtime setup failed");
-      return false;
-    }
-#if IM2_HAS_GUEST
-    ConfigureGameInput();
-#endif
-    return true;
-  }
-
-#if IM2_HAS_GUEST
-  // The game plays as user 0 only, so every pad and the keyboard feed it. Input is read only while this window
-  // has focus and no overlay is open, so a second instance in the background stays idle.
-  void ConfigureGameInput() {
-    auto* input = static_cast<rex::input::InputSystem*>(runtime()->input_system());
-    if (!input) {
-      return;
-    }
-    input->SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
-    input->SetActiveCallback([] { return GameReadsInput(LocalInputAccepted(), ModalDialog::AnyOpen()); });
-    REXLOG_INFO("Input: all controllers and the keyboard feed player 1; input follows window focus");
-  }
-#endif
-
-  void OnPreLaunchModule() override {
-    REXLOG_INFO("{}", DescribeInternalRenderResolution(
-                          SupportedResolutionScale(std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str())),
-                          std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str())));
+  rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime&) override {
+    TeardownTitleUi();
+    REXLOG_INFO("{}", DescribeInternalRenderResolution(SupportedResolutionScale(SettingInt("resolution_scale", 1)),
+                                                       SettingInt(kInternalRenderScaleSetting, 100)));
     LogSkipIntroState();
     LogUltrawideDiagnosticsState();
+    ApplyAchievementToastSettings(Settings().achievement_notifications.Get());
     EnterStartupPhase(StartupPhase::kGuestExecution);
+    achievements_key_ =
+        std::make_unique<KeyToggle>(GetUI(), rex::VirtualKey::kF7, [this] { ToggleAchievements(); });
+    REX_LOGGER().Flush();
+    return rex::Ok();
   }
 
-  void OnPostLaunchModule(rex::system::XThread*) override {
-    EnterStartupPhase(StartupPhase::kRunning);
-    CreateFrameCounter(imgui_drawer());
-    ModalDialog::AttachEscapeKey(window());
-    StartHangWatchdog(window()->GetNativeWindowHandle(), RuntimeFingerprint());
-  }
-
-  void OnGuestThreadExit(rex::system::XThread*) override { RequestExit(ExitClassification::kNormalGuestExit); }
-
-  void OnClosing(rex::ui::UIEvent&) override {
-    if (runtime()) {
-      CloseSessionForWindowClose();
-      std::_Exit(0);
-    }
-    RequestExit(ExitClassification::kWindowClose);
-    app_context().QuitFromUIThread();
+  void OnTitleExit(rex::kernel::TitleExitReason reason) override {
+    RequestExit(ExitClassification::kNormalGuestExit);
+    TitleApp::OnTitleExit(reason);
   }
 
   void OnShutdown() override {
-#if IM2_HAS_GUEST
-    if (runtime() && runtime()->input_system()) {
-      runtime()->input_system()->Shutdown();
-    }
-#endif
+    TeardownTitleUi();
     // Joined and released here, on the UI thread between frames, rather than in static destruction.
     GraphicsAdapters().Shutdown();
-    LauncherResources().ReleaseNow();
+    StopDisplayConfigurationWatch();
     ModalDialog::DetachEscapeKey();
-    CloseAchievements();
     DetachWindowHost();
+    launcher_guard_ = {};
+    listener_guard_ = {};
     EndSession();
     if (IsNormalExit(GlobalLifecycle().exit_classification())) {
       REXLOG_INFO("{}", FormatCleanExit(ProcessUptimeText()));
     }
   }
 
+  // A graphics driver that cannot start fails while the providers come up, before OnInit: the player gets the graphics
+  // error screen with the game files status.
+  void ReportError(std::string_view message) override {
+    if (error_shown_) {
+      return;
+    }
+    if (GetPhase() == rex::app::AppPhase::kProviders) {
+      error_shown_ = true;
+      EnterStartupPhase(StartupPhase::kGraphicsInit);
+      const GraphicsFailure failure = DescribeGraphicsFailure(GraphicsFailureFactsNow());
+      ReportStartupFailure(StartupPhase::kGraphicsInit, failure.component + ": " + failure.reason + " (" +
+                                                           std::string(message) + ")");
+      for (const std::string& action : failure.actions) {
+        REXLOG_ERROR("Graphics recovery: {}", action);
+      }
+      REX_LOGGER().Flush();
+      RunLauncherWithoutGraphics(DescribeGraphicsFailureInfo());
+      return;
+    }
+    TitleApp::ReportError(message);
+  }
+
+  void OnRelease() override {
+    FinalizeSessionLog();
+    derived_settings_ = {};
+    if (settings_registered_) {
+      REX_SETTINGS().Unregister(Settings());
+      settings_registered_ = false;
+    }
+    TitleApp::OnRelease();
+  }
+
+  void OnInputEvent(rex::InputEvent&) override {}
+
+  void OnUIEvent(const rex::ui::UIEvent& event) override {
+    using Type = rex::ui::UIEvent::Type;
+    switch (event.GetType()) {
+      case Type::kDPIChanged:
+        UpdateLauncherFonts(WindowContentScale(GetUI()));
+        break;
+      case Type::kClosing:
+        if (launcher_open_) {
+          FlushLauncherPlacement();
+        }
+        if (GetTitleRuntime().IsLoaded()) {
+          CloseSessionForWindowClose();
+          std::_Exit(0);
+        }
+        RequestExit(ExitClassification::kWindowClose);
+        BeginShutdown();
+        break;
+      default:
+        break;
+    }
+  }
+
+ private:
+  void OpenLauncher() {
+    EnterStartupPhase(StartupPhase::kLauncherUi);
+    REXLOG_INFO("Launcher shown");
+    launcher_open_ = true;
+    SetGameInputGate(true);
+    const fs::path user_root = UserRoot();
+    LauncherCallbacks callbacks;
+    if (guest_ready_) {
+      callbacks.play = [this] { launcher_choice_ = LauncherChoice::kPlay; };
+      callbacks.window_changed = [this] { return settings_.WindowChanged(); };
+      callbacks.restart = [this] {
+        if (!RelaunchSession([] { return RelaunchSelf(L"--iron_man_2_skip_launcher=true"); })) {
+          return false;
+        }
+        launcher_choice_ = LauncherChoice::kRestart;
+        return true;
+      };
+    }
+    callbacks.quit = [this] { launcher_choice_ = LauncherChoice::kQuit; };
+    callbacks.window_handle = [this] { return WindowNativeHandle(GetUI()); };
+    callbacks.window_fullscreen = [this] { return WindowIsFullscreen(GetUI()); };
+    callbacks.set_window_fullscreen = [](bool fullscreen) { SetWindowFullscreen(fullscreen); };
+    GetUI().AddDialog(CreateLauncher(GetUI(),
+                                     {GameRoot(), user_root, PlayerSettingsPath(user_root), logs_dir_,
+                                      user_data_.outcome, RuntimeFingerprint()},
+                                     settings_, std::move(callbacks)));
+  }
+
+  // Shutdown runs in the SDK's order. The watchdog only ends the process when a guest thread cannot be stopped.
+  void BeginShutdown() {
+    if (shutdown_started_.exchange(true)) {
+      return;
+    }
+    REXLOG_INFO("Shutdown requested.");
+    std::thread([] {
+      std::this_thread::sleep_for(kShutdownWatchdog);
+      REXLOG_ERROR("Shutdown did not finish within {} s; exiting.", kShutdownWatchdog.count());
+      FinalizeSessionLog();
+      REX_LOGGER().Flush();
+      std::_Exit(1);
+    }).detach();
+    rex::app::RequestShutdown(0);
+  }
+
+  // The player's choices become the settings the runtime starts from. Runs while the app configures, before any device
+  // exists, so the graphics adapter, render target path and upscaler are in place.
+  void ApplyDerivedSettings() {
+    ApplyResolutionScale();
+    ApplyLanguage();
+    ApplyGraphicsAdapter(PlayerSettingsPath(UserRoot()));
+    ApplyInternalRenderPath();
+    ApplyUpscaler();
+  }
+
+  void AttachLog(const fs::path& user_root) {
+    const fs::path port_folder = PortFolder();
+    fs::path logs = LogsFolder(port_folder, user_root, {}, port_folder != rex::platform::GetExecutableFolder());
+    fs::path file;
+    if (const auto inherited = TakeInheritedSessionLog({port_folder / "logs", user_root / "logs"})) {
+      file = *inherited;
+    } else {
+      file = NextLogFile(logs, "iron_man_2");
+      if (file.empty() && logs != user_root / "logs") {
+        logs = user_root / "logs";
+        file = NextLogFile(logs, "iron_man_2");
+      }
+    }
+    if (!file.empty()) {
+      AttachSessionLog(file);
+    }
+  }
+
+  fs::path UserRoot() { return REX_PATHS().user_root.Get(); }
+
+  fs::path GameRoot() {
+    if (const auto given = args_.Get("game_data_root")) {
+      return fs::absolute(PathFromUtf8(std::string(*given)));
+    }
+    if (const auto given = args_.Get("title.game_root")) {
+      return fs::absolute(PathFromUtf8(std::string(*given)));
+    }
+    return GetTitleRuntime().GetTitlePaths().game_root.Get();
+  }
+
+  GraphicsFailureFacts GraphicsFailureFactsNow() {
+    GraphicsFailureFacts facts;
+    facts.backend = GraphicsBackendName();
+    facts.gpu_plugin = SettingText("gpu");
+    facts.config_file = Utf8(shipped_config_.filename());
+    std::error_code ec;
+    facts.config_found = !shipped_config_.empty() && fs::is_regular_file(shipped_config_, ec);
+    if (facts.config_found) {
+      std::ifstream config(shipped_config_, std::ios::binary);
+      const std::string text((std::istreambuf_iterator<char>(config)), std::istreambuf_iterator<char>());
+      facts.config_names_plugin = text.find("gpu") != std::string::npos;
+    }
+    facts.saved_card = Settings().graphics_adapter.Get();
+    const std::vector<GraphicsAdapter> adapters = CachedGraphicsAdapters();
+    facts.usable_cards = int(adapters.size());
+    if (const auto choice = ResolveGraphicsAdapter(facts.saved_card, adapters)) {
+      facts.selected_card = GraphicsAdapterLabel(choice->adapter, adapters);
+    }
+    facts.settings_file = Utf8(PlayerSettingsPath(UserRoot()));
+    facts.log_file = Utf8(ActiveLogFile());
+    return facts;
+  }
+
+  GraphicsFallbackInfo DescribeGraphicsFailureInfo() {
+    const GraphicsFailure failure = DescribeGraphicsFailure(GraphicsFailureFactsNow());
+    const auto check = CheckGameFiles(GameRoot());
+    GraphicsFallbackInfo info{Utf8(GameRoot()), check.detail, check.state == GameFiles::kReady, failure.component,
+                              GraphicsFailureText(failure)};
+    if (!Settings().graphics_adapter.Get().empty()) {
+      info.reset_graphics_card = [file = PlayerSettingsPath(UserRoot())] { return ResetGraphicsCardChoice(file); };
+    }
+    return info;
+  }
+
+  // F11 changes the window at once and keeps the choice for the next start.
+  void ToggleWindowMode() {
+    const bool fullscreen = !WindowIsFullscreen(GetUI());
+    SetWindowFullscreen(fullscreen);
+  }
+
+  void ToggleAchievements() {
+    if (launcher_open_ || !GetTitleRuntime().IsLoaded()) {
+      return;
+    }
+    if (achievements_open_) {
+      if (achievements_) {
+        achievements_->RequestClose();
+      }
+      return;
+    }
+    OpenAchievements();
+  }
+
+  // The overlay is owned by the UI system and closes itself; `closed` runs as it goes.
+  void OpenAchievements() {
+    if (ModalDialog::AnyOpen() || !GetTitleRuntime().IsLoaded()) {
+      return;
+    }
+    auto overlay = std::make_unique<AchievementsOverlay>(GetUI(), GetTitleRuntime(), [this] {
+      achievements_ = nullptr;
+      achievements_open_ = false;
+    });
+    achievements_ = overlay.get();
+    achievements_open_ = true;
+    GetUI().AddDialog(std::move(overlay));
+  }
+
+  void TeardownTitleUi() {
+    if (achievements_) {
+      achievements_->RequestClose();
+    }
+    achievements_key_.reset();
+  }
+
+  rex::CLIArgList args_;
+  GameSettings settings_;
   fs::path shipped_config_;
   fs::path logs_dir_;
   UserDataSelection user_data_;
-  GameSettings settings_;
+  rex::ScopeGuard derived_settings_;
+  rex::ScopeGuard listener_guard_;
+  rex::ScopeGuard launcher_guard_;
+  std::unique_ptr<KeyToggle> achievements_key_;
   AchievementsOverlay* achievements_ = nullptr;
+  std::atomic<bool> shutdown_started_{false};
+  LauncherChoice launcher_choice_ = LauncherChoice::kNone;
+  bool achievements_open_ = false;
   bool guest_ready_ = false;
   bool show_launcher_ = true;
+  bool launcher_open_ = false;
+  bool settings_registered_ = false;
+  bool error_shown_ = false;
 };
 
 }  // namespace
 }  // namespace iron_man_2
 
-REX_DEFINE_APP(iron_man_2, iron_man_2::LauncherHost::Create)
+REX_DETAIL_ENTRY_POINTS(iron_man_2::LauncherHost::Main)

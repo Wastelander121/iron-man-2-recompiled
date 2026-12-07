@@ -1,0 +1,47 @@
+D3D12 half of 0172: the command processor uses the shared constant helpers and sampler memo, the stencil tile bits use
+the wrapping byte runs, and asynchronous submission goes through the bounded submission queue, so EndSubmission waits
+once 16 submissions are queued instead of growing the queue, and device loss releases every waiter.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 851e86ea924726abf9b7da314f01e7224bf64f77..fe2c1f234ea318ea7065fcf103669a6529743286 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -3645,7 +3645,15 @@ void D3D12CommandProcessor::EnqueueAsyncSubmission(ID3D12CommandAllocator* comma
+   }
+   commands->SwapStream(deferred_command_list_);
+   {
+-    std::lock_guard<std::mutex> lock(async_submission_mutex_);
++    std::unique_lock<std::mutex> lock(async_submission_mutex_);
++    async_submission_idle_cv_.wait(lock, [this]() {
++      return async_submission_stop_ ||
++             async_submission_queue_.size() < kMaxQueuedAsyncSubmissions || IsDeviceLost();
++    });
++    // Refused only once the device is lost, when the submission would not be executed anyway.
++    if (async_submission_stop_ || async_submission_queue_.size() >= kMaxQueuedAsyncSubmissions) {
++      return;
++    }
+     async_submission_queue_.push_back({std::move(commands), command_allocator, submission});
+   }
+   async_submission_work_cv_.notify_one();
+@@ -3674,6 +3682,8 @@ void D3D12CommandProcessor::AsyncSubmissionThread() {
+     async_submission_queue_.pop_front();
+     async_submission_busy_ = true;
+     lock.unlock();
++    // A slot is free: EndSubmission blocked on a full queue continues while this job executes.
++    async_submission_idle_cv_.notify_all();
+ 
+     if (!IsDeviceLost()) {
+       HRESULT hr = job.command_allocator->Reset();
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index b3323022d1ff2e46fd3e84523eaab10b461e9839..af4cd2daca89c8ab19b6f0b89cf84bcd888f9f63 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -470,6 +470,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   void AsyncSubmissionThread();
+   void EnqueueAsyncSubmission(ID3D12CommandAllocator* command_allocator, u64 submission);
+   void AwaitAsyncSubmissions();
++  // More queued submissions stall EndSubmission until the thread catches up.
++  static constexpr size_t kMaxQueuedAsyncSubmissions = 16;
+   bool async_submission_enabled_ = false;
+   std::unique_ptr<rex::platform::Thread> async_submission_thread_;
+   std::mutex async_submission_mutex_;

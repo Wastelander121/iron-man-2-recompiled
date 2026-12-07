@@ -1,0 +1,80 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index a4e6686ea2d754372ce5693164e320c0e423cdb0..3f7362ca62d94da615aaade3ad3320cffb4e7588 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -618,7 +618,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
+   auto* sample_counts = GetPhysicalForWrite<xenos::DepthSampleCounts>(
+       physical_memory_, sample_count_addr, sizeof(xenos::DepthSampleCounts));
+   if (!sample_counts) {
+-    DisableHostOcclusionQueries();
++    AbandonActiveOcclusionQuery();
+     return true;
+   }
+ 
+@@ -644,20 +644,20 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
+   bool is_end = is_end_via_z_pass || is_end_via_z_fail;
+ 
+   if (!is_end) {
+-    if (active_occlusion_query_.valid &&
+-        active_occlusion_query_.sample_count_address != sample_count_addr) {
+-      DisableHostOcclusionQueries();
+-      return write_fallback_result();
+-    }
++    // Direct3D 9 snapshots the counters into separate begin and end blocks and subtracts them, so
++    // the begin block reads as zero (as in the fallback result) and only the end block carries the
++    // host result, written once its submission completes. A BEGIN that never got its END is
++    // abandoned.
++    AbandonActiveOcclusionQuery();
++    WriteSampleCounts(*sample_counts, 0);
+     if (!BeginGuestOcclusionQuery(sample_count_addr)) {
+       return write_fallback_result();
+     }
+     return true;
+   }
+ 
+-  if (!active_occlusion_query_.valid ||
+-      active_occlusion_query_.sample_count_address != sample_count_addr) {
+-    DisableHostOcclusionQueries();
++  // END has its own block, so it pairs with the active query whatever its address.
++  if (!active_occlusion_query_.valid) {
+     return write_fallback_result();
+   }
+ 
+@@ -4596,6 +4596,16 @@ void VulkanCommandProcessor::ShutdownOcclusionQueryResources() {
+   occlusion_query_readback_memory_size_ = 0;
+ }
+ 
++void VulkanCommandProcessor::AbandonActiveOcclusionQuery() {
++  // An active query's submission is open: EndSubmission ends and drops it.
++  if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE && submission_open_) {
++    EndRenderPass();
++    deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_,
++                                           active_occlusion_query_.host_index);
++  }
++  active_occlusion_query_ = {};
++}
++
+ void VulkanCommandProcessor::DisableHostOcclusionQueries() {
+   if (active_occlusion_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+     if (BeginSubmission(true)) {
+@@ -4617,7 +4627,7 @@ bool VulkanCommandProcessor::BeginGuestOcclusionQuery(u32 sample_count_address)
+   if (active_occlusion_query_.valid) {
+     REXGPU_WARN(
+         "VulkanCommandProcessor: Occlusion query begin issued while another query is active");
+-    DisableHostOcclusionQueries();
++    AbandonActiveOcclusionQuery();
+     return false;
+   }
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index c1f8fac0cf5ca6298fded2ac55a4a3129dfedd49..b7208e2defb07a86c22897990e67447923b26342 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -483,6 +483,7 @@ class VulkanCommandProcessor : public CommandProcessor {
+   // Writes the results of the ended queries whose submissions have completed to the guest, and,
+   // if wait is true, awaits the rest.
+   void CompleteOcclusionQueries(bool wait);
++  void AbandonActiveOcclusionQuery();
+   void DisableHostOcclusionQueries();
+   u64 NormalizeOcclusionSamples(u64 samples) const;
+   void WriteGuestOcclusionResult(u32 sample_count_address, u64 samples);

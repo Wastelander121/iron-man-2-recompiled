@@ -1,4 +1,21 @@
-$RuntimePatchDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'patches\rexglue-sdk'
+# patches\rexglue-sdk-stack.env selects the active patch stack and its baseline.env; a tree without it uses rexglue-sdk.
+function Get-RexglueStackName([string]$Root) {
+    $selector = Join-Path $Root 'patches\rexglue-sdk-stack.env'
+    if (-not (Test-Path -LiteralPath $selector -PathType Leaf)) { return 'rexglue-sdk' }
+    $name = $null
+    foreach ($line in [IO.File]::ReadAllLines($selector)) {
+        if ($line -match '^\s*ACTIVE_SDK_STACK\s*=\s*(.*?)\s*$') { $name = $Matches[1] }
+    }
+    if ($name -notmatch '^rexglue-sdk(-v[0-9]+(\.[0-9]+)*)?$') {
+        throw 'patches\rexglue-sdk-stack.env must set ACTIVE_SDK_STACK to rexglue-sdk or rexglue-sdk-vX.Y'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root "patches\$name\baseline.env") -PathType Leaf)) {
+        throw "patches\$name\baseline.env (selected by patches\rexglue-sdk-stack.env) does not exist"
+    }
+    return $name
+}
+
+$RuntimePatchDir = Join-Path (Split-Path $PSScriptRoot -Parent) "patches\$(Get-RexglueStackName (Split-Path $PSScriptRoot -Parent))"
 $RuntimeStampName = 'rexruntime-patch.txt'
 $RuntimeFiles = @('bin/rexruntime.dll', 'bin/rexruntimerd.dll', 'lib/rexruntime.lib', 'lib/rexruntimerd.lib',
                   'bin/rexgpu-xenos.dll', 'bin/rexgpu-xenosrd.dll', 'bin/rexglue.exe')
@@ -19,8 +36,10 @@ function Invoke-Native([string]$What, [scriptblock]$Command) {
 }
 
 # Release profile-guided optimization of the GPU plugin (patch 0056): used when the project's profile exists.
+# A profile belongs to the SDK it was collected from: the modular stack reads its own file, never the v0.10 one.
 function Get-RuntimePgo {
-    $profileFile = Join-Path (Split-Path $PSScriptRoot -Parent) 'patches\rexglue-sdk-pgo\rexgpu-xenos.profdata'
+    $name = if (Test-RuntimeModular) { "rexgpu-xenos-$((Read-RuntimeBaseline).SDK_VERSION).profdata" } else { 'rexgpu-xenos.profdata' }
+    $profileFile = Join-Path (Split-Path $PSScriptRoot -Parent) "patches\rexglue-sdk-pgo\$name"
     if (Test-Path -LiteralPath $profileFile -PathType Leaf) {
         return @{ Mode = "use $(Get-FileSha256 $profileFile)"; Profile = $profileFile }
     }
@@ -55,6 +74,78 @@ function Read-RuntimeBaseline {
     return $values
 }
 
+function Test-RuntimeModular { return (Read-RuntimeBaseline)['SDK_RUNTIME_LAYOUT'] -eq 'modular' }
+
+function Get-RuntimeBaselineList([string]$Key) {
+    $value = (Read-RuntimeBaseline)[$Key]
+    if (-not $value) { return @() }
+    return @($value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function Get-RuntimeConfigSuffix([string]$Config) {
+    $suffix = @{ Debug = 'd'; RelWithDebInfo = 'rd'; Release = '' }[$Config]
+    if ($null -eq $suffix) { throw "Unsupported runtime configuration: $Config" }
+    return $suffix
+}
+
+# The modular runtime of one configuration: Leaf is the path in the SDK folder; IsRuntime is set for modules a patched
+# install must not take from the stock release.
+function Get-RuntimeModularFiles([string]$Config) {
+    $suffix = Get-RuntimeConfigSuffix $Config
+    $omits = @(if ($Config -eq 'Release') { Get-RuntimeBaselineList 'SDK_RELEASE_OMITS' })
+    $patched = @(Get-RuntimeBaselineList 'SDK_WINDOWS_PATCHED_MODULES')
+    foreach ($module in @(Get-RuntimeBaselineList 'SDK_WINDOWS_MODULES')) {
+        if ($omits -contains $module) { continue }
+        [pscustomobject]@{ Config = $Config; Leaf = "bin/$module$suffix.dll"; IsRuntime = ($patched -contains $module) }
+    }
+    foreach ($module in @(Get-RuntimeBaselineList 'SDK_WINDOWS_IMPORT_LIBS') + @(Get-RuntimeBaselineList 'SDK_WINDOWS_PATCHED_IMPORT_LIBS')) {
+        if ($omits -contains $module) { continue }
+        [pscustomobject]@{ Config = $Config; Leaf = "lib/$module$suffix.lib"; IsRuntime = $false }
+    }
+    foreach ($static in @(Get-RuntimeBaselineList 'SDK_WINDOWS_STATIC_LIBS')) {
+        [pscustomobject]@{ Config = $Config; Leaf = "lib/$static$suffix.lib"; IsRuntime = $false }
+    }
+}
+
+# The SDK headers the patches add or change: a patched install carries them so the project compiles against what the
+# runtime was built with.
+function Get-RuntimeHeaderLeaves {
+    if (-not (Test-RuntimeModular)) { return @() }
+    $leaves = @{}
+    foreach ($patch in Get-RuntimePatchFiles) {
+        foreach ($match in (Select-String -LiteralPath $patch.FullName -Pattern '^diff --git a/(include/rex/\S+) b/')) {
+            $leaves[$match.Matches[0].Groups[1].Value] = $true
+        }
+    }
+    $names = [string[]]@($leaves.Keys)
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    return $names
+}
+
+# Every file of the patched runtime, for all build configurations, with the code generator that runs beside Release.
+function Get-RuntimeFileLeaves {
+    if (-not (Test-RuntimeModular)) { return $RuntimeFiles }
+    $leaves = @()
+    foreach ($config in $RuntimeBuildConfigs) { $leaves += @(Get-RuntimeModularFiles $config | ForEach-Object { $_.Leaf }) }
+    return $leaves + @('bin/rexglue.exe')
+}
+
+# Files and patched headers, in the order the stamp lists them.
+function Get-RuntimeStampLeaves { return @(Get-RuntimeFileLeaves) + @(Get-RuntimeHeaderLeaves) }
+
+function Get-RuntimeTargets([string]$Config) {
+    if (-not (Test-RuntimeModular)) {
+        if ($Config -eq 'Release') { return $RuntimeBuildTargets + $RuntimeReleaseOnlyTargets }
+        return $RuntimeBuildTargets
+    }
+    $omits = @(if ($Config -eq 'Release') { Get-RuntimeBaselineList 'SDK_RELEASE_OMITS' })
+    $targets = @(Get-RuntimeBaselineList 'SDK_WINDOWS_MODULES' | Where-Object { $omits -notcontains $_ } |
+        ForEach-Object { if ($_ -eq 'SDL3') { 'SDL3-shared' } else { $_ } })
+    $targets += @(Get-RuntimeBaselineList 'SDK_WINDOWS_STATIC_LIBS')
+    if ($Config -eq 'Release') { $targets += $RuntimeReleaseOnlyTargets }
+    return $targets
+}
+
 # Hashes through .NET directly: the Get-FileHash cmdlet costs several milliseconds a call, and this runs for every patch and staged file.
 function Get-FileSha256([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path)
@@ -81,14 +172,14 @@ function Get-RuntimePatchFiles([string]$Platform = $RuntimePlatform) {
     $files = @{}
     $numbers = @{}
     foreach ($file in Get-ChildItem -LiteralPath $RuntimePatchDir -Filter '*.patch' -File) {
-        if ($file.Name -notmatch $RuntimePatchNamePattern) { throw "patches\rexglue-sdk\$($file.Name) is not named NNNN-name[.windows|.linux].patch" }
+        if ($file.Name -notmatch $RuntimePatchNamePattern) { throw "$RuntimePatchDir\$($file.Name) is not named NNNN-name[.windows|.linux].patch" }
         $number = $Matches['number']
-        if ($numbers.ContainsKey($number)) { throw "patches\rexglue-sdk\$($file.Name) and $($numbers[$number]) share the number $number" }
+        if ($numbers.ContainsKey($number)) { throw "$RuntimePatchDir\$($file.Name) and $($numbers[$number]) share the number $number" }
         $numbers[$number] = $file.Name
         if ($Matches['platform'] -and $Matches['platform'] -ne $Platform) { continue }
         $files[$file.Name] = $file
     }
-    if (-not $files.Count) { throw 'No patches in patches\rexglue-sdk' }
+    if (-not $files.Count) { throw "No patches in $RuntimePatchDir" }
     $names = [string[]]@($files.Keys)
     [Array]::Sort($names, [StringComparer]::Ordinal)
     return @($names | ForEach-Object { $files[$_] })
@@ -118,11 +209,25 @@ function Get-RuntimeInputsSha256 {
                "platform=$RuntimePlatform", "compiler=$(Get-RuntimeCompiler)",
                "build_flags=$RuntimeBuildFlags", "linker_flags=$RuntimeLinkerFlags", "tracy=off", "build_pgo=$((Get-RuntimePgo).Mode)", "build_targets=$($RuntimeBuildTargets -join ',')",
                "release_only_targets=$($RuntimeReleaseOnlyTargets -join ',')", "build_configs=$($RuntimeBuildConfigs -join ',')")
+    if (Test-RuntimeModular) {
+        $targets = ($RuntimeBuildConfigs | ForEach-Object { "${_}:$((Get-RuntimeTargets $_) -join '+')" }) -join ';'
+        $lines += @("layout=modular", "sdk_tree=$($baseline.SDK_GIT_TREE)", "cmake_options=REXGLUE_BUILD_TESTS=OFF",
+                    "layout_files=$((Get-RuntimeFileLeaves) -join ',')", "layout_headers=$((Get-RuntimeHeaderLeaves) -join ',')",
+                    "modular_targets=$targets")
+    }
     $lines += @(Get-RuntimePatchFiles | ForEach-Object { "patch $($_.Name) $(Get-FileSha256 $_.FullName)" })
     return Get-TextSha256 ($lines -join "`n")
 }
 
 function Get-OfficialRuntimeHashes($Baseline) {
+    if ($Baseline['SDK_RUNTIME_LAYOUT'] -eq 'modular') {
+        $hashes = @{}
+        foreach ($leaf in Get-RuntimeFileLeaves) {
+            $value = $Baseline["SHA256_$leaf"]
+            if ($value) { $hashes[$leaf] = $value.ToLowerInvariant() }
+        }
+        return $hashes
+    }
     return @{
         'bin/rexruntime.dll'     = $Baseline.OFFICIAL_WIN_RUNTIME_SHA256
         'bin/rexruntimerd.dll'   = $Baseline.OFFICIAL_WIN_RUNTIME_RD_SHA256
@@ -140,7 +245,7 @@ function Write-RuntimeStamp([string]$SdkDir, [string]$InputsSha256, $Hashes) {
     $lines = @("sdk_version=$($baseline.SDK_VERSION)", "sdk_commit=$($baseline.SDK_COMMIT)", "inputs_sha256=$InputsSha256",
                "compiler=$(Get-RuntimeCompiler)", "patch_sha256=$(Get-RuntimePatchSetSha256)",
                "patches=$((Get-RuntimePatchFiles | ForEach-Object { $_.Name }) -join ',')")
-    foreach ($leaf in $RuntimeFiles) { $lines += "$($Hashes[$leaf])  $leaf" }
+    foreach ($leaf in Get-RuntimeStampLeaves) { $lines += "$($Hashes[$leaf])  $leaf" }
     $path = Confirm-LocalPath $SdkDir (Join-Path $SdkDir $RuntimeStampName)
     $text = ($lines -join "`n") + "`n"
     if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or [IO.File]::ReadAllText($path) -cne $text) {
@@ -176,9 +281,17 @@ function Get-RuntimeInputsChange($StampValues) {
     return $changes -join '; '
 }
 
+# The tree the patches apply to: the pinned tree when the baseline records one (a local checkout may lack the commit
+# object), otherwise HEAD.
+function Get-SdkSourceBase {
+    $tree = (Read-RuntimeBaseline)['SDK_GIT_TREE']
+    if ($tree) { return $tree }
+    return 'HEAD'
+}
+
 function Get-SdkSourceChanges([string]$Src) {
     $safe = $Src.Replace('\', '/')
-    $names = @(& git -c "safe.directory=$safe" -C $Src --no-optional-locks diff --no-renames --name-only HEAD -- @SdkSourceRoots)
+    $names = @(& git -c "safe.directory=$safe" -C $Src --no-optional-locks diff --no-renames --name-only (Get-SdkSourceBase) -- @SdkSourceRoots)
     if ($LASTEXITCODE) { throw 'Could not inspect ReXGlue source changes.' }
     return $names
 }
@@ -212,7 +325,7 @@ function Update-SdkSource([string]$Src, $Patches = (Get-RuntimePatchFiles)) {
     try {
         $archive = Join-Path $scratch 'sdk.tar'
         $tree = (New-Item -ItemType Directory -Path (Join-Path $scratch 'source')).FullName
-        Invoke-Native 'Archive the pinned SDK source' { git -c "safe.directory=$safe" -C $Src archive --format=tar -o $archive HEAD @SdkSourceRoots }
+        Invoke-Native 'Archive the pinned SDK source' { git -c "safe.directory=$safe" -C $Src archive --format=tar -o $archive (Get-SdkSourceBase) @SdkSourceRoots }
         Invoke-Native 'Extract the pinned SDK source' { & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $tree }
         $touched = @{}
         foreach ($patch in $Patches) {
@@ -253,11 +366,29 @@ function Get-SdkSourceFileHash([string]$Path) {
     return 'missing'
 }
 
+# The SDK folder must hold the baseline's package, not an older install: every file that names a version agrees with it.
+function Get-RuntimeSdkIdentityProblems([string]$SdkDir, $Baseline) {
+    $expected = if ($Baseline['SDK_PACKAGE_VERSION']) { $Baseline['SDK_PACKAGE_VERSION'] } else { $Baseline['SDK_VERSION'] }
+    $sources = [ordered]@{
+        'lib\cmake\rexglue\rexglueConfigVersion.cmake' = 'set\(PACKAGE_VERSION "([^"]+)"\)'
+        'lib\cmake\rexglue\rexglueConfig.cmake'        = 'set\(REXGLUE_VERSION_STRING "([^"]+)"\)'
+        'include\rex\version.h'                        = '#define REXGLUE_VERSION_STRING "([^"]+)"'
+    }
+    foreach ($name in $sources.Keys) {
+        $path = Join-Path $SdkDir $name
+        $match = if (Test-Path -LiteralPath $path -PathType Leaf) { Select-String -LiteralPath $path -Pattern $sources[$name] | Select-Object -First 1 }
+        if (-not $match) { "$name does not state a ReXGlue version (missing or not an SDK $expected file)"; continue }
+        $found = $match.Matches[0].Groups[1].Value
+        if ($found -ne $expected) { "wrong ReXGlue install: $name states $found; patches\$(Split-Path $RuntimePatchDir -Leaf) needs $expected" }
+    }
+}
+
 # Returns the problems found; an empty list means $SdkDir holds the project's patched runtime and GPU plugin,
 # built from the current baseline and patches.
 function Test-PatchedRuntime([string]$SdkDir) {
     $problems = New-Object System.Collections.Generic.List[string]
     $baseline = Read-RuntimeBaseline
+    if (Test-RuntimeModular) { foreach ($problem in @(Get-RuntimeSdkIdentityProblems $SdkDir $baseline)) { $problems.Add($problem) } }
     $stamp = Read-RuntimeStamp $SdkDir
     if (-not $stamp) {
         $problems.Add("$RuntimeStampName is missing in $SdkDir")
@@ -267,7 +398,13 @@ function Test-PatchedRuntime([string]$SdkDir) {
     if ($stamp.Values['sdk_commit'] -ne $baseline.SDK_COMMIT) { $problems.Add("runtime was not built from ReXGlue $($baseline.SDK_TAG) ($($baseline.SDK_COMMIT))") }
     if ($stamp.Values['inputs_sha256'] -ne (Get-RuntimeInputsSha256)) { $problems.Add("runtime was built from other inputs than the current ones ($(Get-RuntimeInputsChange $stamp.Values))") }
     $official = Get-OfficialRuntimeHashes $baseline
-    foreach ($leaf in $RuntimeFiles) {
+    $leaves = @(Get-RuntimeStampLeaves)
+    if (Test-RuntimeModular) {
+        foreach ($leaf in @($stamp.Hashes.Keys | Sort-Object)) {
+            if ($leaves -notcontains $leaf) { $problems.Add("$RuntimeStampName lists $leaf, which is not part of this runtime") }
+        }
+    }
+    foreach ($leaf in $leaves) {
         $path = Join-Path $SdkDir $leaf
         if (-not $stamp.Hashes.ContainsKey($leaf)) { $problems.Add("$leaf is not in $RuntimeStampName"); continue }
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $problems.Add("missing: $leaf"); continue }
@@ -304,6 +441,9 @@ function Update-PatchedRuntime([string]$SdkDir, [int]$Jobs = 0, [string]$Builder
 function Get-RuntimeDllNames([string]$Config) {
     $suffix = @{ RelWithDebInfo = 'rd'; Release = '' }[$Config]
     if ($null -eq $suffix) { throw "Unsupported runtime configuration: $Config" }
+    if (Test-RuntimeModular) {
+        return @(Get-RuntimeModularFiles $Config | Where-Object { $_.Leaf -like 'bin/*.dll' } | ForEach-Object { Split-Path $_.Leaf -Leaf })
+    }
     return @("rexruntime$suffix.dll", "rexgpu-xenos$suffix.dll")
 }
 
@@ -311,9 +451,11 @@ function Get-RuntimeDllNames([string]$Config) {
 # folder must never carry the development DLLs, nor the reverse.
 function Get-MixedRuntimeProblems([string]$BuildDir, [string]$Config) {
     $own = @(Get-RuntimeDllNames $Config)
+    $modular = Test-RuntimeModular
     foreach ($other in 'Debug', 'RelWithDebInfo', 'Release') {
         $suffix = @{ Debug = 'd'; RelWithDebInfo = 'rd'; Release = '' }[$other]
-        foreach ($base in 'rexruntime', 'rexgpu-xenos') {
+        $bases = if ($modular) { @(Get-RuntimeBaselineList 'SDK_WINDOWS_MODULES') } else { @('rexruntime', 'rexgpu-xenos') }
+        foreach ($base in $bases) {
             $name = "$base$suffix.dll"
             if ($own -contains $name) { continue }
             if (Test-Path -LiteralPath (Join-Path $BuildDir $name) -PathType Leaf) {

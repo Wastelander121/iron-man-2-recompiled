@@ -25,8 +25,11 @@
 #include <dbghelp.h>
 // clang-format on
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include "settings_fixture.h"
+#include <rex/logging/log_category.h>
+#include <rex/logging/logger.h>
+
+#include "log_filter.h"
 
 #include "crash_dump.h"
 #include "crash_report.h"
@@ -59,7 +62,7 @@ isolation::TestSandbox g_sandbox;
 
 void RaiseAccessViolation() {
   REXLOG_WARN("Faulting worker: {}", GetCurrentThreadId());
-  rex::FlushLogging();
+  REX_LOGGER().Flush();
   const ULONG_PTR parameters[2] = {1, kFaultAddress};
   RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, parameters);
 }
@@ -70,8 +73,7 @@ int Child(const std::string& mode, const std::filesystem::path& dir) {
     return 90;
   }
   const std::string log = isolation::Utf8(dir / "iron_man_2_001.log");
-  rex::cvar::SetFlagFromCommandLine("log_file", log);
-  rex::InitLogging(log.c_str());
+  iron_man_2::AttachSessionLog(std::filesystem::path(log));
   iron_man_2::InstallCrashReporting(log.c_str());
   iron_man_2::BeginSession();
   iron_man_2::EnterStartupPhase(StartupPhase::kRunning);

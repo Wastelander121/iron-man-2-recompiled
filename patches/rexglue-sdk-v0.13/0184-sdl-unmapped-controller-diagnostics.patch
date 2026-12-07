@@ -1,0 +1,88 @@
+A joystick SDL has no gamepad mapping for is never opened, so it did nothing and left no trace. Its
+first connection now logs its name, GUID, VID:PID when SDL knows them, the backend and the reason,
+once per GUID, so a player can add the missing gamecontrollerdb.txt line. The hid_mappings_file
+setting is read as UTF-8, a missing or unreadable file no longer throws or logs the user's folder,
+and SDL's built-in mappings keep working in every case.
+
+diff --git a/src/hid/sdl3/sdl3_input_driver.cpp b/src/hid/sdl3/sdl3_input_driver.cpp
+index 3efe901489a58161705736594a23c2606b04bba9..eea3fd9e542bec396d66a7923b89438c1292fbd7 100644
+--- a/src/hid/sdl3/sdl3_input_driver.cpp
++++ b/src/hid/sdl3/sdl3_input_driver.cpp
+@@ -15,6 +15,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cctype>
++#include <format>
+ #include <mutex>
+ #include <string>
+ #include <system_error>
+@@ -41,6 +42,7 @@ namespace {
+ 
+ constexpr u32 kRumbleDurationMs = 0xFFFF;
+ constexpr size_t kMaxEventsBeforeFlush = 64;
++constexpr size_t kMaxUnmappedGuids = 32;
+ 
+ constexpr u8 kSubtypeGamepad = 0x01;
+ constexpr u8 kSubtypeWheel = 0x02;
+@@ -180,6 +182,7 @@ struct SDL3InputDriver::State {
+   std::mutex mutex;
+   std::vector<Controller> controllers;
+   u64 next_id = 1;
++  std::vector<std::string> unmapped_guids;
+ 
+   std::atomic<bool> events_up{false};
+   std::atomic<bool> gamepad_up{false};
+@@ -266,12 +269,25 @@ void SDL3InputDriver::State::OnJoystickAddedLocked(const SDL_Event& event) {
+   REXHID_DEBUG("SDL JoystickAdded: \"{}\", VendorID(0x{:04X}), ProductID(0x{:04X}), mapped({})",
+                name ? name : "?", SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id),
+                is_gamepad);
+-  if (!is_gamepad) {
+-    REXHID_WARN(
+-        "SDL JoystickAdded: \"{}\" has no gamepad mapping, so it will not be usable. Add "
+-        "one to the file named by hid.sdl.mappings_file.",
+-        name ? name : "?");
++  if (is_gamepad) {
++    return;
++  }
++  // Logged once per GUID: reconnecting the same model stays quiet.
++  char guid[33] = {};
++  SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, static_cast<int>(sizeof(guid)));
++  if (unmapped_guids.size() >= kMaxUnmappedGuids ||
++      std::find(unmapped_guids.begin(), unmapped_guids.end(), guid) != unmapped_guids.end()) {
++    return;
+   }
++  unmapped_guids.emplace_back(guid);
++  const u16 vendor = SDL_GetJoystickVendorForID(id);
++  const u16 product = SDL_GetJoystickProductForID(id);
++  const std::string ids =
++      vendor || product ? std::format(", vid:pid {:04x}:{:04x}", vendor, product) : std::string();
++  REXHID_WARN(
++      "SDL: unrecognised controller \"{}\" (guid {}{}, backend sdl3, reason: no gamepad mapping); "
++      "add its mapping to the file named by hid.sdl.mappings_file and restart",
++      name ? name : "", guid, ids);
+ }
+ 
+ void SDL3InputDriver::State::OnGamepadAddedLocked(const SDL_Event& event) {
+@@ -452,15 +468,17 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
+               mappings.is_relative() ? rex::platform::GetExecutableFolder() / mappings : mappings;
+           // SDL reads file names as UTF-8.
+           const std::string file_name = rex::string::PathToUTF8(path);
++          // The folder is left out of the log, as it can hold the user's name.
++          const std::string log_name = rex::string::PathToUTF8(path.filename());
+           std::error_code exists_ec;
+-          if (!std::filesystem::exists(path, exists_ec)) {
+-            REXHID_WARN("SDL GameControllerDB: file '{}' does not exist{}.", file_name,
+-                        exists_ec ? ", " + exists_ec.message() : std::string());
++          if (!std::filesystem::is_regular_file(path, exists_ec)) {
++            REXHID_WARN("SDL GameControllerDB: file '{}' does not exist; built-in mappings only.",
++                        log_name);
+           } else {
+             const int count = SDL_AddGamepadMappingsFromFile(file_name.c_str());
+             if (count < 0) {
+-              REXHID_ERROR("SDL GameControllerDB: error loading file '{}': {}.", file_name,
+-                           SDL_GetError());
++              REXHID_WARN("SDL GameControllerDB: could not load '{}': {}; built-in mappings only.",
++                          log_name, SDL_GetError());
+             } else {
+               REXHID_INFO("SDL GameControllerDB: loaded {} mappings.", count);
+             }

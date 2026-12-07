@@ -1,0 +1,18 @@
+D3D12 render target cache: drop direct_resolve_success_count_ and direct_resolve_fallback_count_.
+
+0011 removed the only increments of both counters in Resolve; nothing reads them. The Vulkan counterpart in 0017
+removes the same two members. direct_resolve_attempt_count_ is still incremented by TryResolveCopyDirectly.
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index c32207270e9c7ca24a6a3b65b2172902bc6ca60c..f7eab5bbea8209b9b23369605c7518d9d5b0ff26 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -810,8 +810,6 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+                      DirectResolvePipelineKey::Hasher>
+       direct_resolve_pipelines_;
+   u64 direct_resolve_attempt_count_ = 0;
+-  u64 direct_resolve_success_count_ = 0;
+-  u64 direct_resolve_fallback_count_ = 0;
+ 
+   /** Parameter 0 is 2 root constants (red, green). */
+   ID3D12RootSignature* uint32_rtv_clear_root_signature_ = nullptr;

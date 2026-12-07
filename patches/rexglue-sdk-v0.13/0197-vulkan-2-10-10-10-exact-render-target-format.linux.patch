@@ -1,0 +1,49 @@
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_settings.h b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+index d4ef9a5ece191feaa55adf38b1b1022c8b741b9d..eb5c9339e85513eab8722b0dc96156bbca74e7b4 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_settings.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_settings.h
+@@ -55,6 +55,10 @@ class VulkanSettings : public SettingOwner {
+   REX_SETTING(std::string, render_target_path, "",
+               "Render target implementation path, empty uses host framebuffers",
+               Allowed("", "fbo", "fsi"), kInitOnly);
++  REX_SETTING(bool, exact_2_10_10_10, true,
++              "Store 2_10_10_10 color render targets as 10:10:10:2, like the Direct3D 12 driver, "
++              "instead of 8 bits per channel, which loses the 10-bit color and 2-bit alpha",
++              kInitOnly);
+   REX_SETTING(bool, sparse_shared_memory, true, "Use sparse shared memory", kRequiresRestart);
+   REX_SETTING(bool, cube_map_edge_filtering_off, false,
+               "Sample cube maps without edge filtering across faces");
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index b6cd208ef115ec9091b16a1671cbd2eaa5e071bf..700c77986ae81bb10a73870aa3756b98181f9c7b 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -187,6 +187,7 @@ bool VulkanRenderTargetCache::Initialize(u32 shared_memory_binding_count) {
+       device_properties.fragmentStoresAndAtomics && device_properties.sampleRateShading &&
+       device_properties.standardSampleLocations &&
+       shared_memory_binding_count < device_properties.maxPerStageDescriptorStorageBuffers;
++  exact_2_10_10_10_ = command_processor_.GetVulkanSettings().exact_2_10_10_10.Get();
+   if (command_processor_.GetVulkanSettings().render_target_path.Get() == "fsi") {
+     path_ = Path::kPixelShaderInterlock;
+   } else {
+@@ -1660,7 +1661,8 @@ VkFormat VulkanRenderTargetCache::GetColorVulkanFormat(
+                                              : VK_FORMAT_R8G8B8A8_UNORM;
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
+-      return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
++      return exact_2_10_10_10_ ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
++                               : VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+       return VK_FORMAT_R16G16B16A16_SFLOAT;
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.h b/src/gpu/xenos/vulkan/render_target_cache.h
+index 8c9c90c5848655cae65ac35fb22f8a07719eba7c..fa69e46c04c538ac7a1cef91844735af9140f9e3 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -950,6 +950,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   std::vector<std::pair<u64, size_t>> deferred_resolve_descriptor_sets_;
+ 
+   bool gamma_render_target_as_unorm16_ = false;
++  bool exact_2_10_10_10_ = true;
+ 
+   bool depth_unorm24_vulkan_format_supported_ = false;
+   bool depth_float24_round_ = false;

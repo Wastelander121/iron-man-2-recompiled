@@ -42,6 +42,7 @@
 #include <trg/download.h>
 
 #include "port_version.h"
+#include "runtime_package_fixture.h"
 #include "test_isolation.h"
 #include "update_config.h"
 #include "updater/sha256.h"
@@ -699,6 +700,159 @@ void TestPackageContent() {
 #endif
 }
 
+// The Release modules as baseline.env of the active stack lists them, read the way cmake/Sdk.cmake reads it.
+std::vector<std::string> BaselineReleaseModules() {
+  const auto value = [](const std::filesystem::path& file, const std::string& key) {
+    std::ifstream in(file, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+      }
+      if (line.starts_with(key + "=")) {
+        return line.substr(key.size() + 1);
+      }
+    }
+    return std::string();
+  };
+  const auto split = [](const std::string& text) {
+    std::vector<std::string> items;
+    size_t start = 0;
+    while (start <= text.size() && !text.empty()) {
+      const size_t comma = std::min(text.find(',', start), text.size());
+      if (comma > start) {
+        items.push_back(text.substr(start, comma - start));
+      }
+      start = comma + 1;
+    }
+    return items;
+  };
+  const std::filesystem::path patches = std::filesystem::path(IM2_REPO_ROOT) / "patches";
+  const std::string stack = value(patches / "rexglue-sdk-stack.env", "ACTIVE_SDK_STACK");
+  const std::filesystem::path baseline = patches / stack / "baseline.env";
+  const std::vector<std::string> omits = split(value(baseline, "SDK_RELEASE_OMITS"));
+  std::vector<std::string> modules;
+  for (const std::string& module : split(value(baseline, "SDK_WINDOWS_MODULES"))) {
+    if (std::find(omits.begin(), omits.end(), module) == omits.end()) {
+      modules.push_back(module + ".dll");
+    }
+  }
+  return modules;
+}
+
+// The Windows package rules. Linux ships an AppImage instead, but the rules are the same code and are checked there
+// too.
+void UseModularPackageRules(UpdateConfig& config) {
+#ifdef _WIN32
+  const UpdateConfig production = iron_man_2::MakeUpdateConfig(config.install_dir);
+  config.required_staged_files = production.required_staged_files;
+  config.retired_files = production.retired_files;
+  config.validate_staging = production.validate_staging;
+#else
+  const std::vector<std::string> modules = iron_man_2::ReleaseRuntimeModules();
+  config.required_staged_files = {std::string(iron_man_2::kProgramName), "trg-updater.exe",
+                                  std::string(iron_man_2::kRuntimeStampName)};
+  config.required_staged_files.insert(config.required_staged_files.end(), modules.begin(), modules.end());
+  config.retired_files = iron_man_2::RetiredRuntimeFiles();
+  config.validate_staging = [modules](const std::filesystem::path& root) {
+    return iron_man_2::RuntimePackageProblem(root, modules, iron_man_2::RetiredRuntimeFiles());
+  };
+#endif
+}
+
+void TestModularPackage() {
+  std::printf("modular runtime package: modules, stamp, program and the old layout\n");
+  namespace fixture = runtime_package_fixture;
+  const std::vector<std::string> modules = iron_man_2::ReleaseRuntimeModules();
+  CHECK(modules == BaselineReleaseModules());
+  CHECK(std::find(modules.begin(), modules.end(), "rexgpu-xenos-vulkan.dll") != modules.end());
+  const fixture::Files valid = fixture::Package(modules);
+
+  struct Result {
+    UpdateSnapshot snapshot;
+    std::string manifest;
+  };
+  const auto attempt = [](const fixture::Files& files, const std::function<void(UpdateConfig&)>& rules) {
+    Fixture server;
+    server.package = MakeZip(files);
+    UpdateConfig config = server.Config();
+    rules(config);
+    Result result;
+    {
+      UpdateController controller(config);
+      server.ServeRelease(true);
+      server.server.Script("/package", {Body(server.package)});
+      CHECK(CheckAndSettle(controller).state == UpdateState::kAvailable);
+      const int workspaces = Workspaces();
+      result.snapshot = DownloadAndSettle(controller);
+      if (result.snapshot.state == UpdateState::kReadyToRestart) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(std::filesystem::temp_directory_path(), ec), end;
+             !ec && it != end; it.increment(ec)) {
+          if (std::filesystem::exists(it->path() / "manifest.txt")) {
+            result.manifest = ReadText(it->path() / "manifest.txt");
+          }
+        }
+        controller.Cancel();
+      } else {
+        CHECK(Workspaces() == workspaces);
+      }
+    }
+    // Nothing reaches the installation before the helper runs.
+    CHECK(std::filesystem::is_empty(server.install));
+    return result;
+  };
+  const auto refused = [&](const char* label, const fixture::Files& files, const std::string& reason) {
+    const Result result = attempt(files, UseModularPackageRules);
+    ExpectFailedWithRetry(result.snapshot);
+    if (result.snapshot.error.find(reason) == std::string::npos) {
+      std::printf("  %s: expected \"%s\", got \"%s\"\n", label, reason.c_str(), result.snapshot.error.c_str());
+      CHECK(false);
+    }
+  };
+
+  const Result accepted = attempt(valid, UseModularPackageRules);
+  CHECK(accepted.snapshot.state == UpdateState::kReadyToRestart);
+  CHECK(accepted.manifest.starts_with(std::string(kManifestFormat) + "\n"));
+  for (const auto& [path, content] : valid) {
+    CHECK(accepted.manifest.find(Sha256Hex(content) + " " + path + "\n") != std::string::npos);
+  }
+  for (const std::string& name : iron_man_2::RetiredRuntimeFiles()) {
+    CHECK(accepted.manifest.find(std::string(kManifestRetirePrefix) + name + "\n") != std::string::npos);
+  }
+
+  refused("missing module", fixture::Without(valid, "rexkernel.dll"), "does not contain rexkernel.dll");
+  refused("missing GPU plugin", fixture::Without(valid, "rexgpu-xenos-vulkan.dll"),
+          "does not contain rexgpu-xenos-vulkan.dll");
+  refused("missing runtime stamp", fixture::Without(valid, std::string(iron_man_2::kRuntimeStampName)),
+          "does not contain " + std::string(iron_man_2::kRuntimeStampName));
+  refused("damaged runtime stamp",
+          fixture::With(valid, std::string(iron_man_2::kRuntimeStampName), "sdk_version=0.13.1\n"),
+          "runtime stamp is damaged");
+  refused("stale module", fixture::With(valid, "rexgpu.dll", fixture::ModuleBytes("rexgpu.dll", "older patched")),
+          "rexgpu.dll in the update is not the library its runtime stamp records");
+  refused("stock module", fixture::With(valid, "rexkernel.dll", fixture::ModuleBytes("rexkernel.dll", "stock v0.13.1")),
+          "rexkernel.dll in the update is not the library its runtime stamp records");
+  refused("incompatible runtime",
+          fixture::With(fixture::Package(modules, fixture::kOtherFingerprint), std::string(iron_man_2::kProgramName),
+                        "MZ program built against " + fixture::kFingerprint),
+          "was not built against the runtime it carries");
+  refused("hybrid runtime", fixture::With(valid, "rexruntime.dll", "MZ v0.10 runtime"),
+          "mixes the old runtime file rexruntime.dll");
+  refused("hybrid GPU plugin", fixture::With(valid, "rexgpu-xenos.dll", "MZ v0.10 GPU plugin"),
+          "mixes the old runtime file rexgpu-xenos.dll");
+  refused("debug module", fixture::With(valid, "rexbaserd.dll", fixture::ModuleBytes("rexbaserd.dll")),
+          "does not use: rexbaserd.dll");
+  refused("v0.10 package", fixture::MonolithicPackage(), "does not contain");
+
+  // An installed v0.10 launcher demands its own runtime files, so it refuses the modular package and installs nothing.
+  const Result old_launcher = attempt(valid, [](UpdateConfig& config) {
+    config.required_staged_files = fixture::MonolithicRequiredFiles();
+  });
+  ExpectFailedWithRetry(old_launcher.snapshot);
+  CHECK(old_launcher.snapshot.error.find("does not contain") != std::string::npos);
+}
+
 void TestAutomaticRetries() {
   std::printf("automatic retries, Retry-After and the deadline\n");
   {
@@ -916,10 +1070,16 @@ void TestProductionConfig() {
   CHECK(config.asset_name(next) == "IronMan2Recompiled-v0.0.2-windows-x64.zip");
   CHECK(config.checksum_asset_name(next) == "IronMan2Recompiled-v0.0.2-windows-x64.zip.sha256");
   CHECK(config.restart_executable == install / "iron_man_2.exe");
-  CHECK((config.required_staged_files ==
-         std::vector<std::string>{"iron_man_2.exe", "rexruntime.dll", "rexgpu-xenos.dll"}));
+  std::vector<std::string> required = {"iron_man_2.exe", "trg-updater.exe", "rexruntime-patch.txt"};
+  for (const std::string& module : BaselineReleaseModules()) {
+    required.push_back(module);
+  }
+  CHECK(config.required_staged_files == required);
+  CHECK((config.retired_files == std::vector<std::string>{"rexruntime.dll", "rexgpu-xenos.dll"}));
+  CHECK(static_cast<bool>(config.validate_staging));
   CHECK(!config.install_supported);
 #else
+  CHECK(config.retired_files.empty() && !config.validate_staging);
   CHECK(config.package_kind == UpdatePackageKind::kAppImage);
   CHECK(config.asset_name(next) == "IronMan2Recompiled-v0.0.2-x86_64.AppImage");
   CHECK(config.checksum_asset_name(next) == "IronMan2Recompiled-v0.0.2-x86_64.AppImage.sha256");
@@ -1631,6 +1791,7 @@ int main() {
   TestChecksumFailures();
   TestPackageFailures();
   TestPackageContent();
+  TestModularPackage();
   TestAutomaticRetries();
   TestRedirects();
   TestAddressPolicyInController();

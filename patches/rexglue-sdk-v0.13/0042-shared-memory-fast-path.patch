@@ -1,0 +1,99 @@
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index 50841ded3a5d4310404e135d84551da770ef02d6..945457a7e98d705526a5366970637f92c0e4ca4f 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <memory>
+ #include <utility>
+@@ -343,10 +344,56 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
+   watch_range_first_free_ = range;
+ }
+ 
++bool SharedMemory::AreRangesValidLockFree(const std::pair<u32, u32>* ranges, size_t count) const {
++  for (size_t i = 0; i < count; ++i) {
++    u32 start = ranges[i].first;
++    u32 length = ranges[i].second;
++    if (!length) {
++      continue;
++    }
++    if (start > kBufferSize || (kBufferSize - start) < length) {
++      return false;
++    }
++    u32 last = start + length - 1;
++    // A full-buffer RangeWrittenByGpu can mark pages valid that were never allocated.
++    if (host_gpu_memory_sparse_granularity_log2_ != UINT32_MAX) {
++      u32 allocation_first = start >> host_gpu_memory_sparse_granularity_log2_;
++      u32 allocation_last = last >> host_gpu_memory_sparse_granularity_log2_;
++      if (rex::GetNextRangeUnset(host_gpu_memory_sparse_allocated_.data(), allocation_first,
++                                 allocation_last - allocation_first + 1)
++              .second) {
++        return false;
++      }
++    }
++    u32 page_first = start >> page_size_log2_;
++    u32 page_last = last >> page_size_log2_;
++    u32 block_first = page_first >> 6;
++    u32 block_last = page_last >> 6;
++    for (u32 block = block_first; block <= block_last; ++block) {
++      u64 needed = UINT64_MAX;
++      if (block == block_first) {
++        needed &= ~((u64(1) << (page_first & 63)) - 1);
++      }
++      if (block == block_last && (page_last & 63) != 63) {
++        needed &= (u64(1) << ((page_last & 63) + 1)) - 1;
++      }
++      u64 valid = std::atomic_ref<u64>(const_cast<u64&>(system_page_flags_valid_[block]))
++                      .load(std::memory_order_acquire);
++      if ((valid & needed) != needed) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
+ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count) {
+   if (ranges == nullptr || !count) {
+     return true;
+   }
++  if (AreRangesValidLockFree(ranges, count)) {
++    return true;
++  }
+ 
+   std::vector<std::pair<u32, u32>>& merged_ranges = request_ranges_merged_;
+   merged_ranges.clear();
+@@ -527,7 +574,10 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
+     if (i == block_last && (page_last & 63) != 63) {
+       invalidate_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
+     }
+-    system_page_flags_valid_[i] &= ~invalidate_bits;
++    // AreRangesValidLockFree reads this without the lock.
++    std::atomic_ref<u64> valid(system_page_flags_valid_[i]);
++    valid.store(valid.load(std::memory_order_relaxed) & ~invalidate_bits,
++                std::memory_order_release);
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
+   }
+ 
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index b63f02343fb6c21a2f5f417aa86cc98ed8b13922..2226309676417da29d7b6c441284cd4549529ba2 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -175,6 +175,13 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+   /** Log2 of the system page size, the invalidation granularity. */
+   u32 page_size_log2_;
+ 
++  /**
++   * Whether every page of the ranges is valid and has host memory allocated, without the lock.
++   * Only the command processor thread sets valid bits and allocates; the invalidation callback
++   * clears valid bits with release stores before the guest can write the pages and submit them.
++   */
++  bool AreRangesValidLockFree(const std::pair<u32, u32>* ranges, size_t count) const;
++
+   bool AllocateHostGPUMemory(u32 start, u32 length);
+ 
+   /**

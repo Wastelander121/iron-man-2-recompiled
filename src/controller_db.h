@@ -13,7 +13,7 @@
 namespace iron_man_2 {
 
 inline constexpr std::string_view kControllerDbFilename = "gamecontrollerdb.txt";
-inline constexpr std::string_view kHidMappingsFileSetting = "hid_mappings_file";
+inline constexpr std::string_view kHidMappingsFileSetting = "hid.sdl.mappings_file";
 
 enum class ControllerDbSource { kNone, kCustom, kUserData, kPortFolder };
 

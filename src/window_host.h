@@ -16,37 +16,59 @@ struct GuestFrameStats {
   uint32_t guest_height = 0;
 };
 
+struct ImGuiIO;
+
+namespace rex::hid {
+class IInputSystem;
+}  // namespace rex::hid
+
 namespace rex::ui {
-class ImGuiDrawer;
-class Window;
-class WindowedAppContext;
+class IUISystem;
 }  // namespace rex::ui
 
-// `ui_wants_mouse` reports whether ImGui currently captures the mouse, so
-// runtime menus force the cursor visible like the project's own overlays.
-void AttachWindowHost(rex::ui::Window* window, rex::ui::WindowedAppContext& app_context,
-                      std::function<bool()> ui_wants_mouse);
+// Window and cursor glue over IUISystem and IInputSystem. The cursor follows the last gameplay input device: mouse
+// shows it, keyboard or controller hides it. Overlays and a lost focus force it visible.
+
+// Registers the window listener, the cursor sync dialog and the controller activity callback. Call once the UI system
+// has its window. `toggle_window_mode` runs on F11 outside the launcher; empty flips ui.fullscreen.
+void AttachWindowHost(rex::ui::IUISystem& ui, rex::hid::IInputSystem& input, std::function<void()> toggle_window_mode);
+
+// Must run before the UI system is released.
 void DetachWindowHost();
 
-// The current native client area in physical pixels: the extent the presenter draws into now, not the
-// last size event cached by the window.
-iron_man_2::WindowSize CurrentDrawableSize(rex::ui::Window* window);
+// The current native client area in physical pixels: the extent the presenter draws into now.
+iron_man_2::WindowSize CurrentDrawableSize(rex::ui::IUISystem& ui);
 
-// Called by ModalDialog while an in-game overlay is open. Refcounted, so closing
-// one of two overlays keeps the cursor shown; the last close restores the device in use before.
+// Called by ModalDialog while an in-game overlay is open. Refcounted, so closing one of two overlays keeps the cursor
+// shown; the last close restores the device in use before.
 void PushCursorOverlay();
 void PopCursorOverlay();
-
-// While set, the next mouse, keyboard or controller input repaints the window at once, so a UI drawn at a low idle
-// rate answers the first input without waiting for its next frame. Cleared by that input.
-void SetWakeOnInput(bool wake);
 
 // While the launcher is open F11 is its own fullscreen, which it saves and restores; the game's F11 stands aside.
 void SetLauncherHandlesF11(bool launcher);
 
+// Blocks the pads from the title while the window has no focus or `launcher_open` is true.
+void SetGameInputGate(bool launcher_open);
+
 // Whether this window has keyboard focus, so a background instance never reads local input.
 bool LocalInputAccepted();
 
-// Keeps the cursor in step with ImGui overlays that do not use ModalDialog.
-void CreateCursorSync(rex::ui::ImGuiDrawer* drawer);
+// Whether the window is minimized, from the last UI event. Any thread.
+bool WindowMinimized();
+
+// Call at the top of a dialog's Draw: an unfocused window does not feed the mouse to ImGui.
+void GateUnfocusedMouse(ImGuiIO& io);
+
+// The ratio of window pixels to ImGui units, 1 when the window is not open.
+float WindowContentScale(rex::ui::IUISystem& ui);
+
+// The native window handle (HWND on Windows), null when the window is not open or the platform has none.
+void* WindowNativeHandle(rex::ui::IUISystem& ui);
+
+// The real window state, not the requested setting.
+bool WindowIsFullscreen(rex::ui::IUISystem& ui);
+
+// Writes ui.fullscreen at the runtime layer; the UI system applies it on its next frame.
+void SetWindowFullscreen(bool fullscreen);
+
 GuestFrameStats GetGuestFrameStats();

@@ -1,0 +1,18 @@
+A WAIT_REG_MEM with a short poll interval yields in a loop that never looked at worker_running_, so a guest wait
+the GPU will never satisfy kept the command processor thread, and the shutdown joining it, alive forever. Shutdown
+also wakes a wait sleeping on the guest progress event.
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 319eff16dab638a7a9a4863712d4f26fae24cd66..a2a25fe22fc77a345ea8aade550eafaaafd74812 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -160,6 +160,9 @@ void CommandProcessor::Shutdown() {
+   if (write_ptr_index_event_) {
+     write_ptr_index_event_->Set();
+   }
++  if (guest_progress_event_) {
++    guest_progress_event_->Set();
++  }
+   worker_thread_ = ScopeGuard();
+ }
+ 

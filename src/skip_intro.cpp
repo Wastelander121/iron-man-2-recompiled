@@ -1,15 +1,14 @@
 #include "skip_intro.h"
+#include "app_settings.h"
 
 #include <atomic>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/memory/utils.h>
+#include <rex/ppc/hook.h>
+#include <rex/logging/log_category.h>
+#include <rex/memory/endian.h>
+#include <rex/memory/mapped_ptr.h>
 #include <rex/platform.h>
-#include <rex/ppc.h>
-
-REXCVAR_DEFINE_BOOL(iron_man_2_skip_intro, false, "Iron Man 2", "Skip the logo movies shown while the game starts");
+#include <rex/ppc/context.h>
 
 namespace iron_man_2 {
 namespace {
@@ -25,17 +24,12 @@ bool MoviePlayMatches(const uint8_t* base) {
   return matches;
 }
 
-// Generated code shifts the 4 KB-page physical window by a page where the host cannot map it directly.
 const uint8_t* Host(const uint8_t* base, uint32_t address) {
-#if REX_PLATFORM_WIN32
-  return base + address + (address >= 0xE0000000u ? 0x1000u : 0u);
-#else
-  return base + address;
-#endif
+  return rex::memory::GuestPtr<const uint8_t*>(const_cast<uint8_t*>(base), address);
 }
 
 bool SkipMovie(const uint8_t* base, uint32_t request) {
-  if (!REXCVAR_GET(iron_man_2_skip_intro)) {
+  if (!Settings().skip_intro.Get()) {
     return false;
   }
   const std::string name = RequestedMovie(
@@ -51,7 +45,7 @@ bool SkipMovie(const uint8_t* base, uint32_t request) {
 }  // namespace
 
 void LogSkipIntroState() {
-  REXLOG_INFO("Skip intro: {}", REXCVAR_GET(iron_man_2_skip_intro) ? "on (boot logo movies)" : "off");
+  REXLOG_INFO("Skip intro: {}", Settings().skip_intro.Get() ? "on (boot logo movies)" : "off");
 }
 
 }  // namespace iron_man_2

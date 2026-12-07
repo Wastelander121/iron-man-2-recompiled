@@ -19,7 +19,7 @@
 #include <tlhelp32.h>
 // clang-format on
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #include "active_log.h"
 #include "crash_dump.h"

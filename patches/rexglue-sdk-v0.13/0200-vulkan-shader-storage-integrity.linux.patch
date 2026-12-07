@@ -1,0 +1,100 @@
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index 310038402a7e0c2ec02939a5d5ca09f55366a76a..ead7c77a511e7a6baa410a3c95190d02b00e25c1 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -39,6 +39,7 @@
+ #include <rex/memory.h>
+ #include "gpu/xenos/draw_state.h"
+ #include "gpu/xenos/pipeline_priority.h"
++#include "gpu/xenos/shader_storage_validation.h"
+ #include "gpu/xenos/pipeline/shader/spirv_builder.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+ #include <rex/string/text.h>
+@@ -237,28 +238,34 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     return;
+   }
+   storage_.pipeline_file_flush_needed = false;
+-  // 'XEPS'.
+-  const u32 pipeline_storage_magic = 0x53504558;
+   const u32 pipeline_storage_magic_api = edram_fragment_shader_interlock ? 1u : 0u;
+-  const u32 pipeline_storage_version =
+-      std::max(PipelineDescription::kVersion, SPIRVShaderTranslator::Modification::kVersion);
+-  struct {
+-    u32 magic;
+-    u32 magic_api;
+-    be_u32 version;
+-  } pipeline_storage_file_header;
++  const shader_storage::PipelineStorageHeader pipeline_storage_expected_header =
++      shader_storage::MakePipelineStorageHeader(
++          pipeline_storage_magic_api, PipelineDescription::kVersion,
++          SPIRVShaderTranslator::Modification::kVersion, sizeof(PipelineDescription),
++          sizeof(PipelineStoredDescription));
++  shader_storage::PipelineStorageHeader pipeline_storage_file_header = {};
++  const u64 pipeline_storage_file_end = platform::GetStorageFileSize(pipeline_storage_file_path);
++  shader_storage::PipelineStorageStatus pipeline_storage_status =
++      shader_storage::PipelineStorageStatus::kNotStorage;
+   if (platform::ReadStorageFile(storage_.pipeline_file, &pipeline_storage_file_header,
+                                 sizeof(pipeline_storage_file_header)) ==
+-          sizeof(pipeline_storage_file_header) &&
+-      pipeline_storage_file_header.magic == pipeline_storage_magic &&
+-      pipeline_storage_file_header.magic_api == pipeline_storage_magic_api &&
+-      pipeline_storage_file_header.version == pipeline_storage_version) {
+-    const u64 pipeline_storage_file_end = platform::GetStorageFileSize(pipeline_storage_file_path);
+-    size_t pipeline_storage_expected_count = static_cast<size_t>(
+-        pipeline_storage_file_end >= sizeof(pipeline_storage_file_header)
+-            ? (pipeline_storage_file_end - sizeof(pipeline_storage_file_header)) /
+-                  sizeof(PipelineStoredDescription)
+-            : 0);
++      sizeof(pipeline_storage_file_header)) {
++    pipeline_storage_status = shader_storage::CheckPipelineStorageHeader(
++        pipeline_storage_file_header, pipeline_storage_expected_header, pipeline_storage_file_end);
++    if (pipeline_storage_status != shader_storage::PipelineStorageStatus::kOk) {
++      REXGPU_WARN(
++          "VulkanPipelineCache: The pipeline description storage is not used ({}) and will be "
++          "rebuilt: {}",
++          shader_storage::PipelineStorageStatusName(pipeline_storage_status),
++          rex::string::PathToUTF8(pipeline_storage_file_path));
++    }
++  }
++  if (pipeline_storage_status == shader_storage::PipelineStorageStatus::kOk) {
++    size_t pipeline_storage_expected_count =
++        static_cast<size_t>(shader_storage::PipelineStorageEntryCount(
++            pipeline_storage_file_end, sizeof(pipeline_storage_file_header),
++            sizeof(PipelineStoredDescription)));
+     if (pipeline_storage_expected_count) {
+       pipeline_stored_descriptions.resize(pipeline_storage_expected_count);
+       pipeline_stored_descriptions.resize(
+@@ -333,11 +340,22 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+     ShaderStoredHeader shader_header;
+     std::vector<u32> ucode_dwords;
+     ucode_dwords.reserve(0xFFFF);
++    const u64 shader_storage_size = platform::GetStorageFileSize(shader_storage_file_path);
+     while (true) {
+       if (platform::ReadStorageFile(storage_.shader_file, &shader_header, sizeof(shader_header)) !=
+           sizeof(shader_header)) {
+         break;
+       }
++      const shader_storage::StoredShaderStatus shader_status = shader_storage::CheckStoredShader(
++          shader_header.ucode_dword_count, shader_storage_size,
++          shader_storage_valid_bytes + sizeof(shader_header));
++      if (shader_status != shader_storage::StoredShaderStatus::kOk) {
++        REXGPU_WARN(
++            "VulkanPipelineCache: The guest shader storage is cut at an invalid record ({}): {}",
++            shader_storage::StoredShaderStatusName(shader_status),
++            rex::string::PathToUTF8(shader_storage_file_path));
++        break;
++      }
+       size_t ucode_byte_count = shader_header.ucode_dword_count * sizeof(u32);
+       ucode_dwords.resize(shader_header.ucode_dword_count);
+       if (shader_header.ucode_dword_count &&
+@@ -494,9 +512,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+                        sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));
+   if (pipeline_stored_descriptions.empty()) {
+     platform::ResetStorageFile(storage_.pipeline_file, storage_.pipeline_file_path, 0);
+-    pipeline_storage_file_header.magic = pipeline_storage_magic;
+-    pipeline_storage_file_header.magic_api = pipeline_storage_magic_api;
+-    pipeline_storage_file_header.version = pipeline_storage_version;
++    pipeline_storage_file_header = pipeline_storage_expected_header;
+     platform::AppendStorageFile(storage_.pipeline_file, &pipeline_storage_file_header,
+                                 sizeof(pipeline_storage_file_header));
+   }

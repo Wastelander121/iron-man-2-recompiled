@@ -5,7 +5,7 @@
 #include <string>
 #include <system_error>
 
-#include <rex/cvar.h>
+#include "settings_fixture.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -70,23 +70,22 @@ void CheckLibrary(const std::wstring& name, const std::filesystem::path& here, c
 }  // namespace
 
 int main() {
-  (void)rex::cvar::GetFlagByName("log_level");
+  im2_test::RegisterPortSettings();
   const std::filesystem::path here = ModuleFile(nullptr).parent_path();
-  const std::string stamp = isolation::ReadText(here / "rexruntime-patch.txt");
+  const std::string stamp = isolation::ReadText(std::filesystem::path(IM2_SDK_BIN_DIR).parent_path() / "rexruntime-patch.txt");
   CHECK(!stamp.empty());
 
-  const std::wstring runtime = std::filesystem::path(IM2_RUNTIME_DLL).wstring();
-  CHECK(GetModuleHandleW(runtime.c_str()) != nullptr);
-  CheckLibrary(runtime, here, stamp, true);
+  const std::wstring app = std::filesystem::path(IM2_RUNTIME_DLL).wstring();
+  const std::wstring prefix = L"rexapp";
+  CHECK(app.compare(0, prefix.size(), prefix) == 0);
+  const std::wstring suffix = app.size() >= prefix.size() ? app.substr(prefix.size()) : std::wstring();
 
-  std::wstring gpu = runtime;
-  gpu.replace(0, std::wstring(L"rexruntime").size(), L"rexgpu-xenos");
-  CheckLibrary(gpu, here, stamp, true);
-
-  const std::wstring tracy = L"TracyClient" + runtime.substr(std::wstring(L"rexruntime").size());
-  if (std::filesystem::exists(std::filesystem::path(IM2_SDK_BIN_DIR) / tracy)) {
-    CheckLibrary(tracy, here, stamp, false);
+  for (const wchar_t* module : {L"rexbase", L"rexppc", L"rexkernel", L"rexxam", L"rexxbdm", L"rexapp", L"rexfilesystem",
+                                L"rexapu", L"rexhid", L"rexui", L"rexgpu", L"rexgpu-xenos-null", L"rexgpu-xenos-vulkan",
+                                L"rexgpu-xenos-d3d12", L"rexapu-sdl3", L"rexhid-sdl3", L"rexui-sdl3", L"rexhid-xinput"}) {
+    CheckLibrary(std::wstring(module) + suffix, here, stamp, true);
   }
+  CheckLibrary(L"SDL3" + suffix, here, stamp, true);
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

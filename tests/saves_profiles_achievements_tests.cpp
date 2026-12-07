@@ -1,5 +1,7 @@
-// Saves, profiles, achievements and offline services on the patched ReXGlue runtime, headless. Every file lives in an
-// isolated temporary folder; the only game file read is the analysis image, for its achievement database.
+// Saves, profiles, achievements and user data on the v0.13 SDK, headless. Every file lives in an isolated temporary
+// folder; the only game file read is the analysis image, for its achievement database. The content manager and the
+// guest-facing XAM exports are covered by the SDK; this suite checks the port-level behavior and the patches that
+// the port carries for them.
 
 #include <algorithm>
 #include <cstdint>
@@ -12,260 +14,43 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
-#include <rex/kernel/init.h>
-#include <rex/logging/api.h>
-#include <rex/runtime.h>
-#include <rex/system/achievement_manager.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/util/xdbf_utils.h>
-#include <rex/system/xam/app_manager.h>
-#include <rex/system/xam/content_device.h>
-#include <rex/system/xam/content_manager.h>
-#include <rex/system/xam/user_profile.h>
-#include <rex/system/xio.h>
-#include <rex/system/xmemory.h>
-#include <rex/system/xtypes.h>
+#include <rex/filesystem/xdbf.h>
+#include <rex/kernel/types/content.h>
+#include <rex/title.h>
+
+#include "filesystem/xdbf_title_data.h"
+#include "xam/achievement_manager.h"
 
 #include "achievement_list.h"
 #include "achievement_notice.h"
 #include "overlay_rules.h"
 #include "save_persistence_tests.h"
 #include "saves_test_support.h"
+#include "test_isolation.h"
 #include "test_process.h"
 #include "user_data.h"
 
-namespace rex::kernel::xam {
-u32 XamUserGetSigninState_entry(u32 user_index);
-i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr);
-u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask);
-u32 XamEnumerate_entry(u32 handle, u32 flags, mapped_void buffer, u32 buffer_length, mapped_u32 items_returned,
-                       ppc_ptr_t<rex::system::XAM_OVERLAPPED> overlapped);
-u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id, u32 content_type, u32 content_flags,
-                                     u32 items_per_enumerate, mapped_u32 buffer_size_ptr, mapped_u32 handle_out);
-uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, uint32_t xuid_count,
-                                      be<uint64_t>* xuids, uint32_t setting_count, be<uint32_t>* setting_ids,
-                                      uint32_t unk, be<uint32_t>* buffer_size_ptr, uint8_t* buffer,
-                                      rex::system::XAM_OVERLAPPED* overlapped);
-}  // namespace rex::kernel::xam
-
 namespace fs = std::filesystem;
-using rex::X_HRESULT;
-using rex::X_RESULT;
-using rex::X_STATUS;
-namespace kxam = rex::kernel::xam;
-using rex::system::AchievementEvent;
-using rex::system::AchievementInfo;
-using rex::system::AchievementManager;
-using rex::system::AchievementNotification;
-using rex::system::AchievementUnlockResult;
-using rex::system::XContentType;
-using rex::system::XLanguage;
-using rex::system::util::XdbfGameData;
-using rex::system::util::XdbfSection;
-using rex::system::xam::ContentManager;
-using rex::system::xam::XCONTENT_AGGREGATE_DATA;
+using rex::Achievement;
+using rex::filesystem::XDBFBlock;
+using rex::filesystem::XDBFSection;
+using rex::filesystem::XDBFTitleData;
+using rex::kernel::XLanguage;
+using rex::xam::AchievementEvent;
+using rex::xam::AchievementManager;
+using rex::xam::AchievementNotification;
+using rex::xam::AchievementUnlockResult;
 using namespace iron_man_2;
-
 using namespace saves_test;
 
 namespace {
 
-constexpr uint32_t kXgiApp = 0xFB;
-constexpr uint32_t kXgiWriteAchievements = 0x000B0008;
 constexpr int kAchievementCount = 50;
 constexpr int kTotalGamerscore = 1000;
-
-void WritePackageFile(ContentManager& content, std::string_view root_name, const std::string& text) {
-  const fs::path package = content.GetOpenPackagePath(root_name);
-  CHECK(!package.empty());
-  CHECK(g_sandbox.Owns(package));
-  CHECK(Write(package / "slot.sav", text));
-}
-
-void TestSaveCreateAndReopen(Harness& h) {
-  Section("a new save is created, written, closed and listed");
-  ContentManager content(&h.kernel(), h.user);
-  const auto data = SaveData("IM2SAVE0");
-  CHECK(!content.ContentExists(0, data));
-  CHECK(content.CreateContent("save_a", 0, data) == X_ERROR_SUCCESS);
-  WritePackageFile(content, "save_a", "progress 1");
-  CHECK(content.CreateContent("save_a", 0, data) == X_ERROR_ALREADY_EXISTS);
-  CHECK(content.CloseContent("save_a") == X_ERROR_SUCCESS);
-  CHECK(content.CloseContent("save_a") != X_ERROR_SUCCESS);
-  CHECK(content.WriteContentHeaderFile(0, data) == X_ERROR_SUCCESS);
-  CHECK(content.ContentExists(0, data));
-
-  const auto listed = content.ListContent(static_cast<uint32_t>(rex::system::xam::DummyDeviceId::HDD), 0,
-                                          XContentType::kSavedGame, kTitleId);
-  CHECK(listed.size() == 1 && listed[0].file_name() == "IM2SAVE0");
-  CHECK(content.ListContent(1, 0, XContentType::kSavedGame, kOtherTitleId).empty());
-
-  Section("names that would leave the save folder or collide with a set-aside copy are refused");
-  for (const char* name : {"", "..", "a/b", "a\\b", "c:x", "IM2SAVE0.rex-previous", "IM2SAVE0.rex-discard"}) {
-    CHECK(content.CreateContent("save_bad", 0, SaveData(name)) == X_ERROR_INVALID_PARAMETER);
-    CHECK(!content.ContentExists(0, SaveData(name)));
-  }
-}
-
-void TestReplaceKeepsPreviousUntilClose(Harness& h) {
-  Section("CREATE_ALWAYS keeps the previous save until the new one is closed");
-  ContentManager content(&h.kernel(), h.user);
-  const auto data = SaveData("IM2SAVE1");
-  CHECK(content.CreateContent("save_b", 0, data) == X_ERROR_SUCCESS);
-  WritePackageFile(content, "save_b", "old progress");
-  CHECK(content.CloseContent("save_b") == X_ERROR_SUCCESS);
-  CHECK(content.WriteContentHeaderFile(0, data) == X_ERROR_SUCCESS);
-
-  CHECK(content.ReplaceContent("save_b", 0, data) == X_ERROR_SUCCESS);
-  const fs::path package = content.GetOpenPackagePath("save_b");
-  CHECK(!fs::exists(package / "slot.sav"));
-  CHECK(FilesEndingWith(h.user, ".rex-previous").size() >= 1);
-  CHECK(content.ReplaceContent("save_b", 0, data) == X_ERROR_ACCESS_DENIED);
-  WritePackageFile(content, "save_b", "new progress");
-  CHECK(content.CloseContent("save_b") == X_ERROR_SUCCESS);
-  CHECK(ReadText(package / "slot.sav") == "new progress");
-  CHECK(FilesEndingWith(h.user, ".rex-previous").empty());
-  CHECK(FilesEndingWith(h.user, ".rex-discard").empty());
-  CHECK(content.ContentExists(0, data));
-}
-
-void TestInterruptedReplaceRestoresPrevious(Harness& h) {
-  Section("a replacement that never closes (crash, forced exit) gives the previous save back");
-  const auto data = SaveData("IM2SAVE2");
-  fs::path package;
-  {
-    ContentManager content(&h.kernel(), h.user);
-    CHECK(content.CreateContent("save_c", 0, data) == X_ERROR_SUCCESS);
-    WritePackageFile(content, "save_c", "kept progress");
-    package = content.GetOpenPackagePath("save_c");
-    CHECK(content.CloseContent("save_c") == X_ERROR_SUCCESS);
-    CHECK(content.WriteContentHeaderFile(0, data) == X_ERROR_SUCCESS);
-    CHECK(content.ReplaceContent("save_c2", 0, data) == X_ERROR_SUCCESS);
-    WritePackageFile(content, "save_c2", "half written");
-    // The manager goes away without CloseContent, as the process would.
-  }
-  CHECK(ReadText(package / "slot.sav") == "half written");
-
-  ContentManager after(&h.kernel(), h.user);
-  CHECK(after.ContentExists(0, data));
-  CHECK(ReadText(package / "slot.sav") == "kept progress");
-  CHECK(FilesEndingWith(h.user, ".rex-previous").empty());
-  CHECK(FilesEndingWith(h.user, ".rex-discard").empty());
-  const auto listed = after.ListContent(1, 0, XContentType::kSavedGame, kTitleId);
-  CHECK(std::count_if(listed.begin(), listed.end(),
-                      [](const XCONTENT_AGGREGATE_DATA& d) { return d.file_name() == "IM2SAVE2"; }) == 1);
-
-  Section("listing alone recovers a save left set aside");
-  {
-    ContentManager content(&h.kernel(), h.user);
-    CHECK(content.ReplaceContent("save_c3", 0, data) == X_ERROR_SUCCESS);
-    WritePackageFile(content, "save_c3", "lost write");
-  }
-  ContentManager lister(&h.kernel(), h.user);
-  const auto relisted = lister.ListContent(1, 0, XContentType::kSavedGame, kTitleId);
-  CHECK(std::none_of(relisted.begin(), relisted.end(), [](const XCONTENT_AGGREGATE_DATA& d) {
-    return d.file_name().ends_with(".rex-previous") || d.file_name().ends_with(".rex-discard");
-  }));
-  CHECK(ReadText(package / "slot.sav") == "kept progress");
-}
-
-void TestDeleteDiscardsSetAside(Harness& h) {
-  Section("deleting a save also removes a set-aside copy and reports a missing one");
-  ContentManager content(&h.kernel(), h.user);
-  const auto data = SaveData("IM2SAVE3");
-  CHECK(content.CreateContent("save_d", 0, data) == X_ERROR_SUCCESS);
-  WritePackageFile(content, "save_d", "to delete");
-  CHECK(content.CloseContent("save_d") == X_ERROR_SUCCESS);
-  CHECK(content.DeleteContent(0, data) == X_ERROR_SUCCESS);
-  CHECK(!content.ContentExists(0, data));
-  CHECK(content.DeleteContent(0, data) != X_ERROR_SUCCESS);
-  CHECK(FilesEndingWith(h.user, ".rex-previous").empty());
-}
-
-void TestEnumeration(Harness& h) {
-  Section("enumeration: no content, a bad device and a bad handle all report zero items");
-  auto handle = h.Alloc<rex::be_u32>(4);
-  auto size = h.Alloc<rex::be_u32>(4);
-  CHECK(kxam::XamContentCreateEnumerator_entry(0, 0x99, 1, 0, 4, size, handle) == X_E_INVALIDARG);
-  CHECK(*size == 0u);
-
-  const uint32_t odd = static_cast<uint32_t>(rex::system::xam::DummyDeviceId::ODD);
-  CHECK(kxam::XamContentCreateEnumerator_entry(0, odd, 1, 0, 4, size, handle) == X_ERROR_SUCCESS);
-  CHECK(*size == 4u * sizeof(rex::system::xam::XCONTENT_DATA));
-  auto buffer = h.Alloc<void>(4 * sizeof(rex::system::xam::XCONTENT_DATA));
-  auto items = h.Alloc<rex::be_u32>(4);
-  *items = 77u;
-  CHECK(kxam::XamEnumerate_entry(*handle, 0, buffer, 4 * sizeof(rex::system::xam::XCONTENT_DATA), items, nullptr) ==
-        X_ERROR_NO_MORE_FILES);
-  CHECK(*items == 0u);
-
-  *items = 77u;
-  CHECK(kxam::XamEnumerate_entry(0x7FFFFFF0u, 0, buffer, 16, items, nullptr) == X_ERROR_INVALID_HANDLE);
-  CHECK(*items == 0u);
-}
-
-void TestSignIn(Harness& h) {
-  Section("one local profile, signed in locally, and no other user");
-  const auto& profile = *h.kernel().user_profile();
-  CHECK(kxam::XamUserGetSigninState_entry(0) == profile.signin_state());
-  CHECK(profile.signin_state() == 1);
-  for (uint32_t index : {1u, 2u, 3u, 4u, 0xFFu}) {
-    CHECK(kxam::XamUserGetSigninState_entry(index) == 0);
-  }
-  auto xuid = h.Alloc<rex::be_u64>(8);
-  CHECK(kxam::XamUserGetXUID_entry(0, 1, xuid) == static_cast<int32_t>(X_E_SUCCESS));
-  CHECK(static_cast<uint64_t>(*xuid) == profile.xuid());
-  CHECK((profile.xuid() & 0x00C0000000000000ull) == 0);
-  CHECK(kxam::XamUserGetXUID_entry(1, 1, xuid) == static_cast<int32_t>(X_E_NO_SUCH_USER));
-  CHECK(static_cast<uint64_t>(*xuid) == 0);
-  CHECK(kxam::XamUserGetXUID_entry(4, 1, xuid) == static_cast<int32_t>(X_E_INVALIDARG));
-  CHECK(kxam::XamUserGetXUID_entry(0, 1, nullptr) == static_cast<int32_t>(X_E_INVALIDARG));
-  CHECK(kxam::XamShowSigninUI_entry(1, 0) == X_ERROR_SUCCESS);
-}
-
-void TestProfileSettings(Harness& h) {
-  Section("profile settings: size query, short buffer, bad arguments and a read for user 0");
-  rex::be<uint32_t> ids[2];
-  ids[0] = 0x10040002u;  // XPROFILE_GAMER_YAXIS_INVERSION
-  ids[1] = 0x10040003u;  // XPROFILE_OPTION_CONTROLLER_VIBRATION
-  rex::be<uint32_t> size;
-  size = 0u;
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 0, 0, nullptr, 2, ids, 0, &size, nullptr, nullptr) ==
-        X_ERROR_INSUFFICIENT_BUFFER);
-  const uint32_t needed = size;
-  CHECK(needed >= 8 + 2 * sizeof(rex::system::xam::X_USER_PROFILE_SETTING));
-
-  auto buffer = h.Alloc<uint8_t>(needed);
-  rex::be<uint32_t> short_size;
-  short_size = needed - 1;
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 0, 0, nullptr, 2, ids, 0, &short_size, buffer, nullptr) ==
-        X_ERROR_INSUFFICIENT_BUFFER);
-  CHECK(static_cast<uint32_t>(short_size) == needed - 1);
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 0, 0, nullptr, 0, ids, 0, &size, buffer, nullptr) ==
-        X_ERROR_INVALID_PARAMETER);
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 0, 0, nullptr, 2, nullptr, 0, &size, buffer, nullptr) ==
-        X_ERROR_INVALID_PARAMETER);
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 0, 0, nullptr, 2, ids, 0, nullptr, buffer, nullptr) ==
-        X_ERROR_INVALID_PARAMETER);
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 1, 0, nullptr, 2, ids, 0, &size, buffer, nullptr) ==
-        X_ERROR_NO_SUCH_USER);
-
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 0, 0, nullptr, 2, ids, 0, &size, buffer, nullptr) == X_ERROR_SUCCESS);
-  const auto* header = reinterpret_cast<const rex::be<uint32_t>*>(static_cast<uint8_t*>(buffer));
-  CHECK(static_cast<uint32_t>(header[0]) == 2u);
-  const auto* settings = h.memory().TranslateVirtual<const rex::system::xam::X_USER_PROFILE_SETTING*>(header[1]);
-  CHECK(static_cast<uint32_t>(settings[0].setting_id) == 0x10040002u);
-  CHECK(static_cast<uint32_t>(settings[1].setting_id) == 0x10040003u);
-
-  rex::be<uint32_t> unknown[1];
-  unknown[0] = 0x10040FFFu;
-  size = needed;
-  CHECK(kxam::XamUserReadProfileSettingsEx(0, 0, 0, nullptr, 1, unknown, 0, &size, buffer, nullptr) ==
-        X_ERROR_INVALID_PARAMETER);
-}
 
 std::vector<uint8_t> ReadImage() {
   std::ifstream in(fs::path(IM2_IMAGE_FILE), std::ios::binary);
@@ -277,23 +62,23 @@ size_t FindXdbf(const std::vector<uint8_t>& image) {
   for (auto it = std::search(image.begin(), image.end(), std::begin(kMagic), std::end(kMagic)); it != image.end();
        it = std::search(it + 1, image.end(), std::begin(kMagic), std::end(kMagic))) {
     const size_t offset = size_t(it - image.begin());
-    if (XdbfGameData(image.data() + offset, image.size() - offset).GetAchievements().size() > 0) {
+    if (XDBFTitleData(image.data() + offset, image.size() - offset).GetAchievements().size() > 0) {
       return offset;
     }
   }
   return std::string::npos;
 }
 
-bool IsPng(const rex::system::util::XdbfBlock& block) {
+bool IsPng(const XDBFBlock& block) {
   static constexpr uint8_t kPng[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
   return block && block.size > sizeof(kPng) && std::memcmp(block.buffer, kPng, sizeof(kPng)) == 0;
 }
 
-std::vector<AchievementInfo> ReadAchievements(const XdbfGameData& db, XLanguage wanted) {
-  const XLanguage language = db.GetExistingLanguage(wanted);
-  std::vector<AchievementInfo> list;
+std::vector<Achievement> ReadAchievements(const XDBFTitleData& db, XLanguage wanted) {
+  const XLanguage language = db.GetSupportedLanguage(wanted);
+  std::vector<Achievement> list;
   for (const auto& entry : db.GetAchievements()) {
-    AchievementInfo info;
+    Achievement info;
     info.id = entry.id;
     info.label = db.GetStringTableEntry(language, entry.label_id);
     info.description = db.GetStringTableEntry(language, entry.description_id);
@@ -306,30 +91,30 @@ std::vector<AchievementInfo> ReadAchievements(const XdbfGameData& db, XLanguage 
   return list;
 }
 
-std::vector<AchievementInfo> TestRealXdbf(const std::vector<uint8_t>& image) {
+std::vector<Achievement> TestRealXdbf(const std::vector<uint8_t>& image) {
   Section("the game's achievement database: 50 achievements worth 1000G, icons and languages");
   const size_t offset = FindXdbf(image);
   CHECK(offset != std::string::npos);
   if (offset == std::string::npos) {
     return {};
   }
-  const XdbfGameData db(image.data() + offset, image.size() - offset);
-  CHECK(db.is_valid());
-  CHECK(!db.title().empty());
-  CHECK(IsPng(db.icon()));
+  const XDBFTitleData db(image.data() + offset, image.size() - offset);
+  CHECK(db.IsValid());
+  CHECK(!db.GetTitle().empty());
+  CHECK(IsPng(db.GetIcon()));
 
   const auto english = ReadAchievements(db, XLanguage::kEnglish);
   CHECK(int(english.size()) == kAchievementCount);
   std::set<uint32_t> ids;
   int gamerscore = 0;
   int secret = 0;
-  for (const AchievementInfo& info : english) {
+  for (const Achievement& info : english) {
     ids.insert(info.id);
     gamerscore += int(info.gamerscore);
     CHECK(!info.label.empty());
     CHECK(info.gamerscore > 0);
     CHECK((info.flags & kAchievementTypeMask) != 0);
-    CHECK(IsPng(db.GetEntry(XdbfSection::kImage, info.image_id)));
+    CHECK(IsPng(db.GetEntry(XDBFSection::kImage, info.image_id)));
     const AchievementEntry locked{info, false};
     if (IsSecretLocked(locked)) {
       ++secret;
@@ -343,15 +128,15 @@ std::vector<AchievementInfo> TestRealXdbf(const std::vector<uint8_t>& image) {
   CHECK(int(ids.size()) == kAchievementCount);
   CHECK(gamerscore == kTotalGamerscore);
   std::printf("  %zu achievements, %dG, %d secret, title \"%s\"\n", english.size(), gamerscore, secret,
-              db.title().c_str());
+              db.GetTitle().c_str());
 
   for (XLanguage language : {XLanguage::kFrench, XLanguage::kGerman, XLanguage::kSpanish, XLanguage::kItalian}) {
-    CHECK(db.GetExistingLanguage(language) == language);
+    CHECK(db.GetSupportedLanguage(language) == language);
     const auto localized = ReadAchievements(db, language);
     CHECK(localized.size() == english.size());
     CHECK(localized.size() > 0 && localized[0].label != english[0].label);
   }
-  CHECK(db.GetExistingLanguage(XLanguage::kKorean) == db.default_language());
+  CHECK(db.GetSupportedLanguage(XLanguage::kKorean) == db.GetDefaultLanguage());
   return english;
 }
 
@@ -364,18 +149,18 @@ void TestMalformedXdbf(const std::vector<uint8_t>& image) {
   }
   for (size_t length : {size_t(0), size_t(4), size_t(23), size_t(24), size_t(64), size_t(512), size_t(4096)}) {
     std::vector<uint8_t> cut(image.begin() + offset, image.begin() + offset + length);
-    const XdbfGameData db(cut.data(), cut.size());
+    const XDBFTitleData db(cut.data(), cut.size());
     const auto achievements = db.GetAchievements();
     CHECK(length > 64 || achievements.empty());
     CHECK(achievements.empty() || achievements.size() == size_t(kAchievementCount));
-    (void)db.title();
-    const auto icon = db.icon();
+    (void)db.GetTitle();
+    const auto icon = db.GetIcon();
     CHECK(!icon || (icon.buffer >= cut.data() && icon.buffer + icon.size <= cut.data() + cut.size()));
   }
 
   std::vector<uint8_t> damaged(image.begin() + offset, image.begin() + offset + 0x20000);
-  damaged[8] = damaged[9] = damaged[10] = damaged[11] = 0xFF;  // entry_count
-  const XdbfGameData huge(damaged.data(), damaged.size());
+  damaged[8] = damaged[9] = damaged[10] = damaged[11] = 0xFF;
+  const XDBFTitleData huge(damaged.data(), damaged.size());
   CHECK(huge.GetAchievements().size() <= size_t(kAchievementCount));
 
   std::vector<uint8_t> garbage(4096);
@@ -383,37 +168,31 @@ void TestMalformedXdbf(const std::vector<uint8_t>& image) {
     garbage[i] = uint8_t(i * 131 + 7);
   }
   std::memcpy(garbage.data(), "XDBF", 4);
-  const XdbfGameData noise(garbage.data(), garbage.size());
+  const XDBFTitleData noise(garbage.data(), garbage.size());
   (void)noise.GetAchievements();
-  (void)noise.title();
-  CHECK(!noise.GetEntry(XdbfSection::kImage, 1) || noise.GetEntry(XdbfSection::kImage, 1).size <= garbage.size());
+  (void)noise.GetTitle();
+  CHECK(!noise.GetEntry(XDBFSection::kImage, 1) || noise.GetEntry(XDBFSection::kImage, 1).size <= garbage.size());
 }
 
-void WriteAchievementsMessage(Harness& h, const std::vector<uint32_t>& ids) {
-  auto entries = h.Alloc<uint8_t>(uint32_t(std::max<size_t>(ids.size(), 1) * 8));
-  for (size_t i = 0; i < ids.size(); ++i) {
-    rex::memory::store_and_swap<uint32_t>(entries.host_address() + i * 8, 0);
-    rex::memory::store_and_swap<uint32_t>(entries.host_address() + i * 8 + 4, ids[i]);
-  }
-  auto message = h.Alloc<uint8_t>(8);
-  rex::memory::store_and_swap<uint32_t>(message.host_address(), uint32_t(ids.size()));
-  rex::memory::store_and_swap<uint32_t>(message.host_address() + 4, entries.guest_address());
-  CHECK(h.kernel().app_manager()->DispatchMessageSync(kXgiApp, kXgiWriteAchievements, message.guest_address(), 8) ==
-        X_E_SUCCESS);
+AchievementManager& Register(AchievementManager& manager, const std::vector<Achievement>& achievements,
+                             const fs::path& store) {
+  CHECK(manager.RegisterAchievements(achievements).has_value());
+  manager.SetUnlockSavePath(store);
+  manager.LoadUnlockState();
+  return manager;
 }
 
-void TestUnlockThroughXgi(Harness& h, const std::vector<AchievementInfo>& achievements) {
-  Section("the game's XGIUserWriteAchievements unlocks once, notifies once and persists per title");
+void TestUnlockAndPersist(const std::vector<Achievement>& achievements) {
+  Section("an unlock happens once, notifies once when asked and persists per title");
   if (achievements.size() < 3) {
     CHECK(false);
     return;
   }
-  const fs::path store = h.user / "achievements" / "53450836.toml";
+  const fs::path user = g_sandbox.NewDir("im2_spa_unlock");
+  const fs::path store = user / "achievements" / "53450836.toml";
   CHECK(g_sandbox.Owns(store));
-  AchievementManager& manager = h.kernel().achievements();
-  h.kernel().SetLoadedAchievements(achievements);
-  manager.SetUnlockSavePath(store);
-  manager.LoadUnlockState();
+  AchievementManager manager;
+  Register(manager, achievements, store);
   CHECK(!manager.IsUnlocked(achievements[0].id));
 
   std::vector<uint32_t> notices;
@@ -426,64 +205,68 @@ void TestUnlockThroughXgi(Harness& h, const std::vector<AchievementInfo>& achiev
     }
   });
 
-  WriteAchievementsMessage(h, {achievements[0].id});
+  CHECK(manager.UnlockAchievement(achievements[0].id, AchievementNotification::kShow) ==
+        AchievementUnlockResult::kUnlocked);
   CHECK(manager.IsUnlocked(achievements[0].id));
-  CHECK(manager.GetUnlockTime(achievements[0].id) > 0);
-  WriteAchievementsMessage(h, {achievements[0].id});
-  WriteAchievementsMessage(h, {0xFFFFu});
+  CHECK(manager.GetUnlockTime(achievements[0].id).value_or(0) > 0);
+  CHECK(manager.UnlockAchievement(achievements[0].id, AchievementNotification::kShow) ==
+        AchievementUnlockResult::kAlreadyUnlocked);
+  CHECK(manager.UnlockAchievement(0xFFFFu, AchievementNotification::kShow) ==
+        AchievementUnlockResult::kUnknownAchievement);
   CHECK(!manager.IsUnlocked(0xFFFFu));
-  WriteAchievementsMessage(h, {});
-  WriteAchievementsMessage(h, {achievements[1].id, achievements[2].id});
-  CHECK(notices == (std::vector<uint32_t>{achievements[0].id, achievements[1].id, achievements[2].id}));
+  CHECK(manager.UnlockAchievement(achievements[1].id, AchievementNotification::kShow) ==
+        AchievementUnlockResult::kUnlocked);
+  CHECK(manager.UnlockAchievement(achievements[2].id, AchievementNotification::kSuppress) ==
+        AchievementUnlockResult::kUnlocked);
+  CHECK(notices == (std::vector<uint32_t>{achievements[0].id, achievements[1].id}));
   CHECK(toasts == notices);
-  manager.UnregisterCallback(listener);
-
-  auto message = h.Alloc<uint8_t>(8);
-  rex::memory::store_and_swap<uint32_t>(message.host_address(), 5000);
-  rex::memory::store_and_swap<uint32_t>(message.host_address() + 4, 0x40000000);
-  CHECK(h.kernel().app_manager()->DispatchMessageSync(kXgiApp, kXgiWriteAchievements, message.guest_address(), 8) !=
-        X_E_SUCCESS);
-  rex::memory::store_and_swap<uint32_t>(message.host_address(), 2);
-  rex::memory::store_and_swap<uint32_t>(message.host_address() + 4, 0xFFFFFFF8u);
-  CHECK(h.kernel().app_manager()->DispatchMessageSync(kXgiApp, kXgiWriteAchievements, message.guest_address(), 8) !=
-        X_E_SUCCESS);
 
   CHECK(fs::is_regular_file(store));
   AchievementManager reloaded;
-  reloaded.RegisterAchievements(achievements);
-  reloaded.SetUnlockSavePath(store);
-  reloaded.LoadUnlockState();
+  Register(reloaded, achievements, store);
   for (size_t i = 0; i < achievements.size(); ++i) {
     CHECK(reloaded.IsUnlocked(achievements[i].id) == (i < 3));
   }
   CHECK(reloaded.GetUnlockTime(achievements[0].id) == manager.GetUnlockTime(achievements[0].id));
 
   AchievementManager other_title;
-  other_title.RegisterAchievements(achievements);
-  other_title.SetUnlockSavePath(h.user / "achievements" / "4D5307E6.toml");
-  other_title.LoadUnlockState();
+  Register(other_title, achievements, user / "achievements" / "4D5307E6.toml");
   CHECK(!other_title.IsUnlocked(achievements[0].id));
 
-  const auto entries = ListAchievements(reloaded);
-  const AchievementSummary summary = Summarize(entries);
+  const AchievementSummary summary = Summarize(ListAchievements(reloaded));
   CHECK(summary.total == kAchievementCount && summary.unlocked == 3);
   CHECK(summary.total_gamerscore == kTotalGamerscore);
   CHECK(UnlockPercent(summary) == 6);
 }
 
-void TestDamagedUnlockStore(Harness& h, const std::vector<AchievementInfo>& achievements) {
+void TestDamagedUnlockStore(const std::vector<Achievement>& achievements) {
   Section("a damaged unlock file loads as nothing earned and is never read as an unlock");
-  const fs::path store = h.user / "achievements" / "damaged.toml";
+  const fs::path store = g_sandbox.NewDir("im2_spa_damaged") / "achievements" / "damaged.toml";
   for (const std::string& text : {std::string(), std::string("\x00\xFF garbage [[[", 14),
                                   std::string("[unlocks]\n\"x\" = \"y\"\n")}) {
     CHECK(Write(store, text));
     AchievementManager manager;
-    manager.RegisterAchievements(achievements);
-    manager.SetUnlockSavePath(store);
-    manager.LoadUnlockState();
+    Register(manager, achievements, store);
     CHECK(std::none_of(achievements.begin(), achievements.end(),
-                       [&](const AchievementInfo& info) { return manager.IsUnlocked(info.id); }));
+                       [&](const Achievement& info) { return manager.IsUnlocked(info.id); }));
   }
+}
+
+bool PatchListed(std::string_view patch) {
+  const std::string list = ReadText(fs::path(IM2_REPO_ROOT) / "patches" / "rexglue-sdk-v0.13" / "patches.txt");
+  return list.find(patch) != std::string::npos;
+}
+
+void TestContentContracts() {
+  Section("the save replacement and the content change contract come from the SDK and its patch stack");
+  const std::string manager = ReadText(fs::path(IM2_SDK_SOURCE_DIR) / "src" / "xam" / "content_manager.h");
+  CHECK(manager.find("Result<void> ReplaceContent(") != std::string::npos);
+  CHECK(manager.find("bool ReleaseRootForReplace(") != std::string::npos);
+  CHECK(manager.find("bool AbandonReplace(") != std::string::npos);
+  CHECK(PatchListed("0191"));
+  const std::string content = ReadText(fs::path(IM2_SDK_SOURCE_DIR) / "include" / "rex" / "xam" / "content_manager.h");
+  CHECK(content.find("OnContentChanged(") != std::string::npos);
+  CHECK(content.find("ListContent(") != std::string::npos);
 }
 
 void TestNoticeFilter() {
@@ -509,7 +292,7 @@ void TestSummaryAndSecret() {
   CHECK(UnlockPercent({50, 50, 1000, 1000}) == 100);
   CHECK(UnlockPercent({49, 50, 990, 1000}) == 98);
 
-  AchievementInfo hidden;
+  Achievement hidden;
   hidden.description = "Earned text";
   hidden.flags = 1;
   CHECK(IsSecretLocked({hidden, false}));
@@ -518,7 +301,7 @@ void TestSummaryAndSecret() {
   hidden.unachieved_description = "Locked text";
   CHECK(EntryDescription({hidden, false}) == "Locked text");
 
-  AchievementInfo shown = hidden;
+  Achievement shown = hidden;
   shown.unachieved_description.clear();
   shown.flags = 1 | kAchievementShowUnachieved;
   CHECK(!IsSecretLocked({shown, false}));
@@ -804,12 +587,12 @@ void TestUserDataMessages() {
   }
 }
 
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   test_isolation::ClearSessionLogEnvironment();
-  rex::InitLoggingEarly();
   if (argc == 4 && std::string_view(argv[1]) == "--save-child") {
     iron_man_2::test_process::SilenceFaultDialogs();
     return saves_test::RunSaveChild(argv[2], argv[3]);
@@ -826,32 +609,18 @@ int main(int argc, char** argv) {
   TestUserDataFailures();
   TestUserDataReadOnlyAndExplicit();
   TestUserDataMessages();
+  TestContentContracts();
 
   const std::vector<uint8_t> image = ReadImage();
   if (image.empty()) {
     std::printf("FAIL the analysis image %s is missing (tools\\dump-xex-images.ps1 writes it)\n", IM2_IMAGE_FILE);
     return 1;
   }
-  const std::vector<AchievementInfo> achievements = TestRealXdbf(image);
+  const std::vector<Achievement> achievements = TestRealXdbf(image);
   TestMalformedXdbf(image);
+  TestUnlockAndPersist(achievements);
+  TestDamagedUnlockStore(achievements);
 
-  Harness harness;
-  if (!harness.Start()) {
-    std::printf("FAIL the headless runtime did not start\n");
-    return 1;
-  }
-  CHECK(g_sandbox.Owns(harness.user) && g_sandbox.Owns(harness.game) && g_sandbox.Owns(harness.cache));
-  CHECK(harness.runtime->user_data_root() == harness.user);
-  TestSaveCreateAndReopen(harness);
-  TestReplaceKeepsPreviousUntilClose(harness);
-  TestInterruptedReplaceRestoresPrevious(harness);
-  TestDeleteDiscardsSetAside(harness);
-  TestEnumeration(harness);
-  TestSignIn(harness);
-  TestProfileSettings(harness);
-  TestUnlockThroughXgi(harness, achievements);
-  TestDamagedUnlockStore(harness, achievements);
-  harness.runtime.reset();
   saves_test::RunSavePersistenceTests();
 
   CHECK(g_sandbox.CleanupAll());

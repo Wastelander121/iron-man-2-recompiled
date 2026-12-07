@@ -1,0 +1,99 @@
+diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+index 40fd8f4edb976ff26f22acc3997bc7f29a35303d..44579fff00f1acfe8ccb6c1da00d2fce4ee6fb31 100644
+--- a/src/gpu/xenos/d3d12/pipeline_cache.cpp
++++ b/src/gpu/xenos/d3d12/pipeline_cache.cpp
+@@ -38,6 +38,7 @@
+ #include "gpu/xenos/d3d12/render_target_cache.h"
+ #include "gpu/xenos/format/dxbc.h"
+ #include "gpu/xenos/pipeline_priority.h"
++#include "gpu/xenos/shader_storage_validation.h"
+ #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
+ #include <rex/xenos/register.h>
+ #include "gpu/xenos/draw_state.h"
+@@ -259,29 +260,34 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+     return;
+   }
+   storage_.pipeline_file_flush_needed = false;
+-  // 'XEPS'.
+-  const u32 pipeline_storage_magic = 0x53504558;
+   // 'DXRO' or 'DXRT'.
+   const u32 pipeline_storage_magic_api = edram_rov_used ? 0x4F525844 : 0x54525844;
+-  const u32 pipeline_storage_version =
+-      std::max(PipelineDescription::kVersion, DXBCShaderTranslator::Modification::kVersion);
+-  struct {
+-    u32 magic;
+-    u32 magic_api;
+-    be_u32 version;
+-  } pipeline_storage_file_header;
++  const shader_storage::PipelineStorageHeader pipeline_storage_expected_header =
++      shader_storage::MakePipelineStorageHeader(
++          pipeline_storage_magic_api, PipelineDescription::kVersion,
++          DXBCShaderTranslator::Modification::kVersion, sizeof(PipelineDescription),
++          sizeof(PipelineStoredDescription));
++  shader_storage::PipelineStorageHeader pipeline_storage_file_header = {};
++  const u64 pipeline_storage_file_size = platform::GetStorageFileSize(pipeline_storage_file_path);
++  shader_storage::PipelineStorageStatus pipeline_storage_status =
++      shader_storage::PipelineStorageStatus::kNotStorage;
+   if (platform::ReadStorageFile(storage_.pipeline_file, &pipeline_storage_file_header,
+                                 sizeof(pipeline_storage_file_header)) ==
+-          sizeof(pipeline_storage_file_header) &&
+-      pipeline_storage_file_header.magic == pipeline_storage_magic &&
+-      pipeline_storage_file_header.magic_api == pipeline_storage_magic_api &&
+-      pipeline_storage_file_header.version == pipeline_storage_version) {
+-    const u64 pipeline_storage_file_size = platform::GetStorageFileSize(pipeline_storage_file_path);
+-    size_t pipeline_storage_description_count = static_cast<size_t>(
+-        pipeline_storage_file_size >= sizeof(pipeline_storage_file_header)
+-            ? (pipeline_storage_file_size - sizeof(pipeline_storage_file_header)) /
+-                  sizeof(PipelineStoredDescription)
+-            : 0);
++      sizeof(pipeline_storage_file_header)) {
++    pipeline_storage_status = shader_storage::CheckPipelineStorageHeader(
++        pipeline_storage_file_header, pipeline_storage_expected_header, pipeline_storage_file_size);
++    if (pipeline_storage_status != shader_storage::PipelineStorageStatus::kOk) {
++      REXGPU_WARN(
++          "The Direct3D 12 pipeline description storage is not used ({}) and will be rebuilt: {}",
++          shader_storage::PipelineStorageStatusName(pipeline_storage_status),
++          rex::string::PathToUTF8(pipeline_storage_file_path));
++    }
++  }
++  if (pipeline_storage_status == shader_storage::PipelineStorageStatus::kOk) {
++    size_t pipeline_storage_description_count =
++        static_cast<size_t>(shader_storage::PipelineStorageEntryCount(
++            pipeline_storage_file_size, sizeof(pipeline_storage_file_header),
++            sizeof(PipelineStoredDescription)));
+     if (pipeline_storage_description_count) {
+       pipeline_stored_descriptions.resize(pipeline_storage_description_count);
+       pipeline_stored_descriptions.resize(
+@@ -426,11 +432,21 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+     };
+     std::vector<std::unique_ptr<rex::platform::Thread>> shader_translation_threads;
+ 
++    const u64 shader_storage_size = platform::GetStorageFileSize(shader_storage_file_path);
+     while (true) {
+       if (platform::ReadStorageFile(storage_.shader_file, &shader_header, sizeof(shader_header)) !=
+           sizeof(shader_header)) {
+         break;
+       }
++      const shader_storage::StoredShaderStatus shader_status = shader_storage::CheckStoredShader(
++          shader_header.ucode_dword_count, shader_storage_size,
++          shader_storage_valid_bytes + sizeof(shader_header));
++      if (shader_status != shader_storage::StoredShaderStatus::kOk) {
++        REXGPU_WARN("The guest shader storage is cut at an invalid record ({}): {}",
++                    shader_storage::StoredShaderStatusName(shader_status),
++                    rex::string::PathToUTF8(shader_storage_file_path));
++        break;
++      }
+       size_t ucode_byte_count = shader_header.ucode_dword_count * sizeof(u32);
+       ucode_dwords.resize(shader_header.ucode_dword_count);
+       if (shader_header.ucode_dword_count &&
+@@ -666,9 +682,7 @@ void PipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_r
+                          sizeof(PipelineStoredDescription) * pipeline_stored_descriptions.size()));
+   } else {
+     platform::ResetStorageFile(storage_.pipeline_file, storage_.pipeline_file_path, 0);
+-    pipeline_storage_file_header.magic = pipeline_storage_magic;
+-    pipeline_storage_file_header.magic_api = pipeline_storage_magic_api;
+-    pipeline_storage_file_header.version = pipeline_storage_version;
++    pipeline_storage_file_header = pipeline_storage_expected_header;
+     platform::AppendStorageFile(storage_.pipeline_file, &pipeline_storage_file_header,
+                                 sizeof(pipeline_storage_file_header));
+   }

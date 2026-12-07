@@ -74,6 +74,12 @@ void Log(const UpdateConfig& config, std::string_view text) {
   }
 }
 
+bool SamePathText(std::string_view a, std::string_view b) {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](unsigned char x, unsigned char y) {
+    return std::tolower(x) == std::tolower(y);
+  });
+}
+
 trg::HttpOptions HttpOptionsFor(const UpdateConfig& config, const char* operation, long long max_bytes) {
   trg::HttpOptions options;
   options.user_agent = config.user_agent;
@@ -290,9 +296,25 @@ std::string PrepareZip(trg::Task& task, const UpdateConfig& config, const std::f
       !ValidateStaging(content_root, config.required_staged_files, error)) {
     return error;
   }
+  if (config.validate_staging) {
+    if (std::string problem = config.validate_staging(content_root); !problem.empty()) {
+      return problem;
+    }
+  }
   const std::vector<std::string> files = ListStagingFiles(content_root, error);
   if (!error.empty()) {
     return error;
+  }
+  std::vector<std::string> retired;
+  for (const std::string& name : config.retired_files) {
+    std::string normalized;
+    if (!NormalizeRelativePath(name, normalized) || IsProtectedRelativePath(normalized)) {
+      return "The updater lists an invalid retired file: " + name + ".";
+    }
+    if (std::any_of(files.begin(), files.end(), [&](const std::string& file) { return SamePathText(file, normalized); })) {
+      return "The update contains " + normalized + ", which this version removes.";
+    }
+    retired.push_back(normalized);
   }
   std::vector<std::string> hashes;
   for (const std::string& file : files) {
@@ -304,7 +326,7 @@ std::string PrepareZip(trg::Task& task, const UpdateConfig& config, const std::f
       return error;
     }
   }
-  return WriteManifest(manifest_path, files, hashes, error) ? std::string() : error;
+  return WriteManifest(manifest_path, files, hashes, retired, error) ? std::string() : error;
 }
 
 }  // namespace

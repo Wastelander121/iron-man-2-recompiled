@@ -1,9 +1,11 @@
 Iron Man 2 Recompiled @VERSION@ (Windows x64)
 
-Abra iron_man_2.exe. O launcher abre primeiro e guia a instalacao da sua propria copia do jogo.
-Nenhum arquivo do jogo acompanha este pacote.
+Run iron_man_2.exe. The launcher opens first and guides you through installing your own copy of the game.
+No game files are included in this package.
 
-Configuracoes, saves e logs ficam nas pastas user_data e logs, ao lado do executavel, e sobrevivem a uma atualizacao.
-trg-updater.exe e o auxiliar usado pela atualizacao dentro do programa; ele nao e iniciado manualmente.
+Settings, saves and logs are kept in the user_data and logs folders next to the executable, and survive an update.
+trg-updater.exe is the helper used by the in-program update; it is not started manually.
+The rex*.dll and SDL3.dll files and rexruntime-patch.txt are the game's runtime and must stay next to iron_man_2.exe.
+They need the Microsoft Visual C++ 2015-2022 Redistributable (x64), which Windows usually already has.
 
-As licencas estao na pasta licenses.
+The licenses are in the licenses folder.

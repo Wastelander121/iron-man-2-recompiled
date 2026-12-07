@@ -13,7 +13,7 @@
 #include "platform.h"
 #include "trg/platform.h"
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 namespace iron_man_2 {
 namespace {

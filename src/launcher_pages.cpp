@@ -9,8 +9,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 
-#include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 #include <rex/version.h>
 
 #include "trg/platform.h"
@@ -27,6 +26,7 @@
 #include "multisampling.h"
 #include "port_version.h"
 #include "presentation_setting.h"
+#include "setting_access.h"
 #include "settings.h"
 #include "skip_intro.h"
 #include "user_data.h"
@@ -525,7 +525,7 @@ void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters,
   UpscalingRows(ui);
   ui.Choice("Anti-aliasing", "Smooths jagged edges after the frame is drawn. Extreme is softer but cleaner.",
             "swap_post_effect", "none", {{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}});
-  if (rex::cvar::GetFlagInfo("native_2x_msaa")) {
+  if (FindSetting("native_2x_msaa")) {
     if (!detecting && !HostRenderTargetsUsed(ActiveRenderTargetPath(adapters))) {
       ui.Info("Multisampling", "Fixed: the pixel shader render target path sets the samples");
     } else {
@@ -618,7 +618,7 @@ void DrawAboutPage(trg::Ui& ui, const AboutPageInfo& info) {
   if (ui.Toggle("Detailed logging",
                 "On keeps the full log. Off keeps startup, warnings and errors. Crash reports are always kept.",
                 "detailed_logging", true)) {
-    rex::cvar::SetFlagByName("detailed_logging", settings.Get("detailed_logging", "true"));
+    SetSettingText("detailed_logging", settings.Get("detailed_logging", "true"));
     ApplyDetailedLogging();
   }
   if (ui.ButtonRow("Logs folder", "Open the folder containing session and crash logs", "Open logs folder")) {

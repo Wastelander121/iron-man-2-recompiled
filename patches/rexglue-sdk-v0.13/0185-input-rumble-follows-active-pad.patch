@@ -1,0 +1,134 @@
+When several devices feed one player, every pad vibrated, including one lying on the desk. The vibration now goes
+only to the device that last produced input and the other pads are stopped; when the player picks up another pad,
+the running vibration moves to it on the next poll. Until any device has been used, all of them vibrate as before.
+A disconnected pad drops out of the routing, so the remaining ones keep working.
+
+diff --git a/src/hid/input_system.cpp b/src/hid/input_system.cpp
+index a43110b3776b8d9565da772733e26e79fa6e8042..83b04aee6549961447a74bd2155204656ea0011b 100644
+--- a/src/hid/input_system.cpp
++++ b/src/hid/input_system.cpp
+@@ -83,6 +83,9 @@ struct InputSystem::State {
+   std::array<u32, detail::kMaxUsers> packet{};
+   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
+   std::array<u64, detail::kMaxUsers> last_signature{};
++  // Each user's last vibration and the device it went to, so it can follow the pad in hand.
++  std::array<rex::hid::PadVibration, detail::kMaxUsers> vibration{};
++  std::array<detail::DeviceKey, detail::kMaxUsers> rumble_device{};
+   std::atomic<i32> ui_blocks{0};
+ 
+   std::atomic<bool> focused{true};
+@@ -119,6 +122,7 @@ struct InputSystem::State {
+   void RefreshDevicesLocked(std::vector<ConnectionEvent>& events);
+   const detail::Device* FindDeviceLocked(const detail::DeviceKey& key) const;
+   bool ChooseDeviceLocked(u32 user, detail::DeviceKey& out) const;
++  Result<void> RouteVibrationLocked(u32 user, const rex::hid::PadVibration& motors);
+   Result<rex::hid::PadState> ReadRawLocked(u32 user);
+   Result<InputSystem::PadReading> ReadUserLocked(u32 user);
+   void UpdateConnectionsLocked(std::vector<ConnectionEvent>& events);
+@@ -458,6 +462,15 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
+     if (state.started) {
+       state.RefreshDevicesLocked(events);
+       result = state.ReadUserLocked(user);
++      if (user < detail::kMaxUsers) {
++        const rex::hid::PadVibration wanted = state.vibration[user];
++        detail::DeviceKey active;
++        if ((wanted.left_motor || wanted.right_motor) && state.active.GetActive(user, active) &&
++            !(active == state.rumble_device[user]) &&
++            std::ranges::find(state.users[user], active) != state.users[user].end()) {
++          (void)state.RouteVibrationLocked(user, wanted);
++        }
++      }
+       if (result) {
+         detail::DeviceKey chosen;
+         if (state.ChooseDeviceLocked(user, chosen)) {
+@@ -538,40 +551,64 @@ Result<void> InputSystem::SetVibration(u32 user, const rex::hid::PadVibration& m
+       if (!settings_.vibration.Get()) {
+         applied = {};
+       }
+-      bool any_pad = false;
+-      bool any_synthetic = false;
+-      bool pad_rumbled = false;
+-      Error pad_error = NotFound("no pad is assigned to the user");
+       if (user < detail::kMaxUsers) {
+-        for (const detail::DeviceKey& key : state.users[user]) {
+-          const detail::Device* device = state.FindDeviceLocked(key);
+-          if (device == nullptr) {
+-            continue;
+-          }
+-          auto set = state.sources[key.source]->SetDeviceVibration(key.id, applied);
+-          if (device->synthetic) {
+-            any_synthetic = true;
+-            continue;
+-          }
+-          any_pad = true;
+-          if (set) {
+-            pad_rumbled = true;
+-          } else {
+-            pad_error = set.error();
+-          }
+-        }
+-      }
+-      if (any_pad) {
+-        result = pad_rumbled ? Result<void>{} : Result<void>(std::unexpected(pad_error));
+-      } else if (any_synthetic) {
+-        result = {};
++        state.vibration[user] = applied;
+       }
++      result = state.RouteVibrationLocked(user, applied);
+     }
+   }
+   state.Fire(events);
+   return result;
+ }
+ 
++Result<void> InputSystem::State::RouteVibrationLocked(u32 user,
++                                                      const rex::hid::PadVibration& motors) {
++  // Several devices can feed one player. Once one of them has produced input, only that one
++  // vibrates and the others are stopped, so a pad put down stays still; before that, all of them
++  // do. Only pads decide the result: synthetic devices accept any vibration and would otherwise
++  // report success for a pad that never rumbled.
++  Result<void> result = std::unexpected(NotFound("no pad is assigned to the user"));
++  if (user >= detail::kMaxUsers) {
++    return result;
++  }
++  detail::DeviceKey active_key;
++  const bool routed = active.GetActive(user, active_key) &&
++                      std::ranges::find(users[user], active_key) != users[user].end();
++  rumble_device[user] = routed ? active_key : detail::DeviceKey{};
++  const rex::hid::PadVibration stop{};
++  bool any_pad = false;
++  bool any_synthetic = false;
++  bool pad_rumbled = false;
++  Error pad_error = NotFound("no pad is assigned to the user");
++  for (const detail::DeviceKey& key : users[user]) {
++    const detail::Device* device = FindDeviceLocked(key);
++    if (device == nullptr) {
++      continue;
++    }
++    const bool target = !routed || key == active_key;
++    auto set = sources[key.source]->SetDeviceVibration(key.id, target ? motors : stop);
++    if (!target) {
++      continue;
++    }
++    if (device->synthetic) {
++      any_synthetic = true;
++      continue;
++    }
++    any_pad = true;
++    if (set) {
++      pad_rumbled = true;
++    } else {
++      pad_error = set.error();
++    }
++  }
++  if (any_pad) {
++    result = pad_rumbled ? Result<void>{} : Result<void>(std::unexpected(pad_error));
++  } else if (any_synthetic) {
++    result = {};
++  }
++  return result;
++}
++
+ Result<rex::hid::PadKeystroke> InputSystem::GetKeystroke(u32 user, KeystrokeSource sources) {
+   State& state = *state_;
+   std::vector<ConnectionEvent> events;

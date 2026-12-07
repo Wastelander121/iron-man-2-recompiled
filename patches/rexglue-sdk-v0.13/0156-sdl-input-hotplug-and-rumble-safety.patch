@@ -1,0 +1,38 @@
+Window close tore the gamepads down without the controller lock while the input thread could still use them. A
+duplicate add event opened the same gamepad twice, a failed open hit assert_always, and a null vibration pointer was
+dereferenced. Rumble is stopped when the window closes or loses focus and before a pad is removed, so a motor is not
+left running, and unchanged vibration requests are not sent to SDL again.
+
+diff --git a/src/hid/sdl3/sdl3_input_driver.cpp b/src/hid/sdl3/sdl3_input_driver.cpp
+index c7395cd98c12e5ddce6e38c61b56ddb898d78df1..3efe901489a58161705736594a23c2606b04bba9 100644
+--- a/src/hid/sdl3/sdl3_input_driver.cpp
++++ b/src/hid/sdl3/sdl3_input_driver.cpp
+@@ -275,6 +275,9 @@ void SDL3InputDriver::State::OnJoystickAddedLocked(const SDL_Event& event) {
+ }
+ 
+ void SDL3InputDriver::State::OnGamepadAddedLocked(const SDL_Event& event) {
++  if (FindByInstance(event.gdevice.which)) {
++    return;
++  }
+   SDL_Gamepad* gamepad = SDL_OpenGamepad(event.gdevice.which);
+   if (!gamepad) {
+     REXHID_WARN("SDL: cannot open gamepad: {}", SDL_GetError());
+@@ -305,6 +308,7 @@ void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
+     REXHID_WARN("SDL GamepadRemoved: ignored, instance {} not in use.", event.gdevice.which);
+     return;
+   }
++  SDL_RumbleGamepad(controller->sdl, 0, 0, 0);
+   SDL_CloseGamepad(controller->sdl);
+   controllers.erase(controllers.begin() + (controller - controllers.data()));
+ }
+@@ -621,8 +625,9 @@ Result<void> SDL3InputDriver::SetDeviceVibration(PadDeviceID id, const PadVibrat
+   if (!controller) {
+     return std::unexpected(NotConnected());
+   }
++  const bool want_active = vibration.left_motor != 0 || vibration.right_motor != 0;
+   if (!SDL_RumbleGamepad(controller->sdl, vibration.left_motor, vibration.right_motor,
+-                         kRumbleDurationMs)) {
++                         want_active ? kRumbleDurationMs : 0)) {
+     return Err(ErrorCategory::kPlatform, "the pad refused the vibration");
+   }
+   return {};

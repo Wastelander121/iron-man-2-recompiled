@@ -5,8 +5,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -16,25 +19,20 @@
 #include <time.h>
 #endif
 
-#include <rex/chrono/clock.h>
-#include <rex/graphics/fence_wait.h>
-#include <rex/graphics/vblank_schedule.h>
-#include <rex/graphics/wait_reg_mem.h>
-#include <rex/logging.h>
-#include <rex/system/mmio_handler.h>
-#include <rex/system/xmemory.h>
-#include <rex/thread.h>
-#include <rex/thread/global_critical_region_polling.h>
-#include <rex/thread/mutex.h>
-#include <rex/thread/timer_queue.h>
+#include <gpu/xenos/vblank_pacing.h>
+#include <rex/chrono.h>
+#include <rex/kernel/heap.h>
+#include <rex/platform/sync.h>
+#include <rex/platform/timer.h>
+#include <rex/ppc/mmio.h>
 
 #include "cpu_runtime_guest_lock.h"
 
 using namespace std::chrono_literals;
-using rex::chrono::Clock;
-using rex::thread::Event;
-using rex::thread::WaitHandle;
-using rex::thread::WaitResult;
+using rex::Clock;
+using rex::platform::Event;
+using rex::platform::WaitHandle;
+using rex::platform::WaitResult;
 
 namespace {
 
@@ -81,13 +79,13 @@ struct Bench {
 };
 
 bool WaitOk(Event* event, std::chrono::milliseconds timeout = kBound) {
-  return rex::thread::Wait(event, false, timeout) == WaitResult::kSuccess;
+  return rex::platform::Wait(event, false, timeout) == WaitResult::kSuccess;
 }
 
 void TestGuestClock() {
   std::printf("[clock] lock-free guest clock (0039)\n");
-  EXPECT(Clock::guest_tick_frequency() != 0);
-  EXPECT(Clock::host_tick_frequency_platform() != 0);
+  EXPECT(Clock::GetGuestTickFrequency() != 0);
+  EXPECT(Clock::GetHostTickFrequency() != 0);
 
   EXPECT(Clock::ScaleGuestDurationMillis(0) == 0);
   EXPECT(Clock::ScaleGuestDurationMillis(UINT32_MAX) == UINT32_MAX);
@@ -119,7 +117,7 @@ void TestGuestClock() {
     size_t i = 0;
     // Segments are never freed, so the number of re-segmentations stays bounded.
     while (!done.load(std::memory_order_acquire) && i < 4000) {
-      Clock::set_guest_time_scalar(scalars[i++ % std::size(scalars)]);
+      Clock::SetGuestTimeScalar(scalars[i++ % std::size(scalars)]);
       std::this_thread::yield();
     }
   });
@@ -133,26 +131,26 @@ void TestGuestClock() {
   scaler.join();
   EXPECT(regressions.load() == 0);
 
-  Clock::set_guest_time_scalar(2.0);
-  EXPECT(Clock::guest_time_scalar() == 2.0);
+  Clock::SetGuestTimeScalar(2.0);
+  EXPECT(Clock::GetGuestTimeScalar() == 2.0);
   EXPECT(Clock::ScaleGuestDurationMillis(100) == 200);
-  const auto ratio2 = Clock::guest_tick_ratio();
-  Clock::set_guest_time_scalar(0.5);
+  const auto ratio2 = Clock::GetGuestTickRatio();
+  Clock::SetGuestTimeScalar(0.5);
   EXPECT(Clock::ScaleGuestDurationMillis(100) == 50);
-  const auto ratio05 = Clock::guest_tick_ratio();
+  const auto ratio05 = Clock::GetGuestTickRatio();
   EXPECT(ratio2.first * ratio05.second > ratio05.first * ratio2.second);
 
   // A guest clock running at 2x advances about twice as fast as host time.
   auto idle = Event::CreateManualResetEvent(false);
-  Clock::set_guest_time_scalar(2.0);
+  Clock::SetGuestTimeScalar(2.0);
   const uint64_t g0 = Clock::QueryGuestTickCount();
   const auto h0 = std::chrono::steady_clock::now();
-  rex::thread::Wait(idle.get(), false, 40ms);
+  rex::platform::Wait(idle.get(), false, 40ms);
   const uint64_t g1 = Clock::QueryGuestTickCount();
   const double host_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - h0).count();
-  const double guest_s = double(g1 - g0) / double(Clock::guest_tick_frequency());
+  const double guest_s = double(g1 - g0) / double(Clock::GetGuestTickFrequency());
   EXPECT(guest_s > host_s * 1.5 && guest_s < host_s * 2.5);
-  Clock::set_guest_time_scalar(1.0);
+  Clock::SetGuestTimeScalar(1.0);
   EXPECT(Clock::ScaleGuestDurationMillis(100) == 100);
 
   const uint64_t s0 = Clock::QueryGuestSystemTime();
@@ -162,9 +160,9 @@ void TestGuestClock() {
 
 void TestTimerQueue() {
   std::printf("[timer] blocking timer queue (0006)\n");
-  using rex::thread::QueueTimerOnce;
-  using rex::thread::QueueTimerRecurring;
-  using clock = rex::thread::TimerQueueWaitItem::clock;
+  using rex::platform::QueueTimerOnce;
+  using rex::platform::QueueTimerRecurring;
+  using clock = rex::platform::TimerQueueWaitItem::clock;
 
   // Earlier deadline queued after a far one fires first.
   {
@@ -212,7 +210,7 @@ void TestTimerQueue() {
   // A recurring callback that disarms itself runs exactly once.
   {
     std::atomic<int> fired{0};
-    auto holder = std::make_shared<std::weak_ptr<rex::thread::TimerQueueWaitItem>>();
+    auto holder = std::make_shared<std::weak_ptr<rex::platform::TimerQueueWaitItem>>();
     auto first = Event::CreateManualResetEvent(false);
     auto armed = Event::CreateManualResetEvent(false);
     auto item = QueueTimerRecurring(
@@ -254,7 +252,7 @@ void TestTimerQueue() {
       }
       disarmed->Set();
     });
-    EXPECT(rex::thread::Wait(disarmed.get(), false, 30ms) == WaitResult::kTimeout || callback_returned.load());
+    EXPECT(rex::platform::Wait(disarmed.get(), false, 30ms) == WaitResult::kTimeout || callback_returned.load());
     release->Set();
     EXPECT(WaitOk(disarmed.get()));
     disarmer.join();
@@ -281,21 +279,21 @@ void TestWaits() {
   auto b = Event::CreateManualResetEvent(false);
   WaitHandle* handles[] = {a.get(), b.get()};
 
-  EXPECT(rex::thread::WaitAny(handles, 2, false, 0ms).first == WaitResult::kTimeout);
+  EXPECT(rex::platform::WaitAny(handles, 2, false, 0ms).first == WaitResult::kTimeout);
   const auto t0 = std::chrono::steady_clock::now();
-  EXPECT(rex::thread::WaitAny(handles, 2, false, 20ms).first == WaitResult::kTimeout);
+  EXPECT(rex::platform::WaitAny(handles, 2, false, 20ms).first == WaitResult::kTimeout);
   const auto waited = std::chrono::steady_clock::now() - t0;
   EXPECT(waited >= 15ms && waited < 2000ms);
 
   b->Set();
-  auto any = rex::thread::WaitAny(handles, 2, false, 0ms);
+  auto any = rex::platform::WaitAny(handles, 2, false, 0ms);
   EXPECT(any.first == WaitResult::kSuccess && any.second == 1);
-  EXPECT(rex::thread::WaitAll(handles, 2, false, 0ms) == WaitResult::kTimeout);
+  EXPECT(rex::platform::WaitAll(handles, 2, false, 0ms) == WaitResult::kTimeout);
   a->Set();
-  EXPECT(rex::thread::WaitAll(handles, 2, false, 0ms) == WaitResult::kSuccess);
+  EXPECT(rex::platform::WaitAll(handles, 2, false, 0ms) == WaitResult::kSuccess);
   // WaitAll consumed the auto-reset event, the manual one stays signaled.
-  EXPECT(rex::thread::Wait(a.get(), false, 0ms) == WaitResult::kTimeout);
-  EXPECT(rex::thread::Wait(b.get(), false, 0ms) == WaitResult::kSuccess);
+  EXPECT(rex::platform::Wait(a.get(), false, 0ms) == WaitResult::kTimeout);
+  EXPECT(rex::platform::Wait(b.get(), false, 0ms) == WaitResult::kSuccess);
   b->Reset();
 
   // A waiter blocked in WaitAny wakes when another thread signals.
@@ -303,7 +301,7 @@ void TestWaits() {
     std::atomic<int> index{-1};
     std::atomic<int> result{-1};
     std::thread waiter([&] {
-      auto r = rex::thread::WaitAny(handles, 2, false, kBound);
+      auto r = rex::platform::WaitAny(handles, 2, false, kBound);
       result = int(r.first);
       index = int(r.second);
     });
@@ -317,7 +315,7 @@ void TestWaits() {
   {
     std::atomic<bool> finished{false};
     std::thread waiter([&] {
-      finished = rex::thread::WaitAll(handles, 2, false, kBound) == WaitResult::kSuccess;
+      finished = rex::platform::WaitAll(handles, 2, false, kBound) == WaitResult::kSuccess;
     });
     std::thread s1([&] { a->Set(); });
     s1.join();
@@ -330,20 +328,20 @@ void TestWaits() {
 
   // Semaphore counts and mutant ownership.
   {
-    auto sem = rex::thread::Semaphore::Create(0, 2);
+    auto sem = rex::platform::Semaphore::Create(0, 2);
     int previous = -1;
     EXPECT(sem->Release(2, &previous) && previous == 0);
     EXPECT(!sem->Release(1, &previous));
-    EXPECT(rex::thread::Wait(sem.get(), false, 0ms) == WaitResult::kSuccess);
-    EXPECT(rex::thread::Wait(sem.get(), false, 0ms) == WaitResult::kSuccess);
-    EXPECT(rex::thread::Wait(sem.get(), false, 0ms) == WaitResult::kTimeout);
+    EXPECT(rex::platform::Wait(sem.get(), false, 0ms) == WaitResult::kSuccess);
+    EXPECT(rex::platform::Wait(sem.get(), false, 0ms) == WaitResult::kSuccess);
+    EXPECT(rex::platform::Wait(sem.get(), false, 0ms) == WaitResult::kTimeout);
 
-    auto mutant = rex::thread::Mutant::Create(true);
+    auto mutant = rex::platform::Mutant::Create(true);
     std::atomic<int> other{-1};
-    std::thread t([&] { other = int(rex::thread::Wait(mutant.get(), false, 0ms)); });
+    std::thread t([&] { other = int(rex::platform::Wait(mutant.get(), false, 0ms)); });
     t.join();
     EXPECT(other.load() == int(WaitResult::kTimeout));
-    EXPECT(rex::thread::Wait(mutant.get(), false, 0ms) == WaitResult::kSuccess);
+    EXPECT(rex::platform::Wait(mutant.get(), false, 0ms) == WaitResult::kSuccess);
     EXPECT(mutant->Release());
     EXPECT(mutant->Release());
     EXPECT(!mutant->Release());
@@ -360,7 +358,7 @@ void TestWaits() {
     std::thread peer([&] {
       WaitHandle* in[] = {never.get(), ping.get()};
       for (int i = 0; i < kRounds; ++i) {
-        if (rex::thread::WaitAny(in, 2, false, kBound).first != WaitResult::kSuccess) {
+        if (rex::platform::WaitAny(in, 2, false, kBound).first != WaitResult::kSuccess) {
           ++failures;
           return;
         }
@@ -370,7 +368,7 @@ void TestWaits() {
     WaitHandle* in[] = {never.get(), pong.get()};
     for (int i = 0; i < kRounds && !failures.load(); ++i) {
       ping->Set();
-      if (rex::thread::WaitAny(in, 2, false, kBound).first != WaitResult::kSuccess) {
+      if (rex::platform::WaitAny(in, 2, false, kBound).first != WaitResult::kSuccess) {
         ++failures;
       }
     }
@@ -389,7 +387,7 @@ void TestWaits() {
     for (int i = 0; i < kWaiters; ++i) {
       waiters.emplace_back([&] {
         WaitHandle* in[] = {other.get(), gate.get()};
-        if (rex::thread::WaitAny(in, 2, false, kBound).first == WaitResult::kSuccess) {
+        if (rex::platform::WaitAny(in, 2, false, kBound).first == WaitResult::kSuccess) {
           ++woke;
         }
       });
@@ -399,61 +397,6 @@ void TestWaits() {
       t.join();
     }
     EXPECT(woke.load() == kWaiters);
-  }
-}
-
-void TestGlobalLockPolling() {
-  std::printf("[lock] global critical region polling acquire (0168)\n");
-  auto& mutex = rex::thread::global_critical_region::mutex();
-  {
-    auto lock = rex::thread::AcquireGlobalCriticalRegionPolling();
-    EXPECT(lock.owns_lock());
-    auto nested = rex::thread::AcquireGlobalCriticalRegionPolling();
-    EXPECT(nested.owns_lock());
-  }
-
-  // Excluded while another thread holds the region, acquired once it is released.
-  {
-    auto held = Event::CreateManualResetEvent(false);
-    auto release = Event::CreateManualResetEvent(false);
-    auto acquired = Event::CreateManualResetEvent(false);
-    std::thread holder([&] {
-      std::unique_lock<std::recursive_mutex> lock(mutex);
-      held->Set();
-      WaitOk(release.get());
-    });
-    EXPECT(WaitOk(held.get()));
-    std::thread poller([&] {
-      auto lock = rex::thread::AcquireGlobalCriticalRegionPolling();
-      acquired->Set();
-    });
-    EXPECT(rex::thread::Wait(acquired.get(), false, 20ms) == WaitResult::kTimeout);
-    release->Set();
-    EXPECT(WaitOk(acquired.get()));
-    holder.join();
-    poller.join();
-  }
-
-  // Short contended holds: mutual exclusion and progress.
-  {
-    constexpr unsigned kThreads = 4;
-    constexpr int kIterations = 100000;
-    int counter = 0;
-    std::vector<std::thread> workers;
-    Bench bench{"contended AcquireGlobalCriticalRegionPolling"};
-    for (unsigned t = 0; t < kThreads; ++t) {
-      workers.emplace_back([&] {
-        for (int i = 0; i < kIterations; ++i) {
-          auto lock = rex::thread::AcquireGlobalCriticalRegionPolling();
-          ++counter;
-        }
-      });
-    }
-    for (auto& w : workers) {
-      w.join();
-    }
-    bench.Report(uint64_t(kThreads) * kIterations, kThreads);
-    EXPECT(counter == int(kThreads) * kIterations);
   }
 }
 
@@ -471,60 +414,64 @@ struct MmioRegisters {
   std::atomic<int> reads{0};
 };
 
-uint32_t MmioRead(void*, void* context, uint32_t addr) {
+uint32_t MmioRead(void* context, uint32_t addr) {
   auto* regs = static_cast<MmioRegisters*>(context);
   regs->reads.fetch_add(1, std::memory_order_relaxed);
   return 0x11223344u ^ (addr & 0xFFFF);
 }
 
-void MmioWrite(void*, void* context, uint32_t addr, uint32_t value) {
+void MmioWrite(void* context, uint32_t addr, uint32_t value) {
   auto* regs = static_cast<MmioRegisters*>(context);
   regs->last_write_addr.store(addr, std::memory_order_relaxed);
   regs->last_write.store(value, std::memory_order_relaxed);
   regs->writes.fetch_add(1, std::memory_order_relaxed);
 }
 
-uint32_t ByteSwap32(uint32_t v) {
-  return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+void TestMmioBlocks() {
+  std::printf("[mmio] register blocks route to the attached recipient\n");
+  using rex::ppc::MMIOBlock;
+  constexpr uint32_t kGpuBase = 0x7FC80000;
+  constexpr uint32_t kApuBase = 0x7FEA0000;
+  EXPECT(rex::ppc::IsMMIOBlockAddress(kGpuBase) && rex::ppc::IsMMIOBlockAddress(kGpuBase + 0xFFFF));
+  EXPECT(!rex::ppc::IsMMIOBlockAddress(kGpuBase - 4) && !rex::ppc::IsMMIOBlockAddress(kGpuBase + 0x10000));
+  EXPECT(rex::ppc::IsMMIOBlockAddress(kApuBase) && !rex::ppc::IsMMIOBlockAddress(0x80000000));
+
+  MmioRegisters regs;
+  rex::ppc::AttachMMIO(MMIOBlock::kGPU, {&regs, MmioRead, MmioWrite});
+  rex::ppc::MMIOStore32(kGpuBase + 0x10, 0xAABBCCDDu);
+  EXPECT(regs.writes.load() == 1 && regs.last_write.load() == 0xAABBCCDDu);
+  EXPECT(regs.last_write_addr.load() == kGpuBase + 0x10);
+  EXPECT(rex::ppc::MMIOLoad32(kGpuBase + 0x20) == (0x11223344u ^ 0x20u));
+  EXPECT(rex::ppc::MMIOLoad8(kGpuBase + 0x20) == uint8_t((0x11223344u ^ 0x20u) >> 24));
+  EXPECT(rex::ppc::MMIOLoad16(kGpuBase + 0x22) == uint16_t(0x11223344u ^ 0x20u));
+  rex::ppc::MMIOStore32(kApuBase, 1);
+  rex::ppc::MMIOStore32(0x1000, 1);
+  EXPECT(regs.writes.load() == 1);
+  EXPECT(rex::ppc::MMIOLoad32(0x1000) == 0);
+
+  constexpr unsigned kThreads = 4;
+  constexpr int kAccesses = 500;
+  std::vector<std::thread> threads;
+  for (unsigned t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < kAccesses; ++i) {
+        rex::ppc::MMIOStore32(kGpuBase + 4 * t, uint32_t(i));
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT(regs.writes.load() == 1 + int(kThreads) * kAccesses);
+  rex::ppc::DetachMMIO(MMIOBlock::kGPU, &regs);
+  rex::ppc::MMIOStore32(kGpuBase, 5);
+  EXPECT(regs.writes.load() == 1 + int(kThreads) * kAccesses);
 }
 
-void TestMmio() {
-  std::printf("[mmio] MMIO dispatch and physical write watches (0125, 0168)\n");
-  rex::memory::Memory memory;
+void TestWriteWatch() {
+  std::printf("[watch] physical write watches fire callback first and survive lock contention (0125, 0168)\n");
+  rex::kernel::GuestAddressSpace memory;
   EXPECT(memory.Initialize());
-
-  // MMIO range: host accesses fault into the handler, values are guest big-endian.
-  MmioRegisters regs;
-  constexpr uint32_t kMmioBase = 0x7FC80000;
-  EXPECT(memory.AddVirtualMappedRange(kMmioBase, 0xFFFF0000, 0x0000FFFF, &regs, MmioRead, MmioWrite));
-  auto* mmio = memory.TranslateVirtual<volatile uint32_t*>(kMmioBase);
-  // A register store is byte-swapped to guest order; immediates are not (the guest code already swapped them).
-  volatile uint32_t source = 0xAABBCCDDu;
-  const uint32_t value = source;
-  mmio[4] = value;
-  EXPECT(regs.writes.load() == 1);
-  EXPECT(regs.last_write.load() == ByteSwap32(0xAABBCCDDu));
-  EXPECT((regs.last_write_addr.load() & 0xFFFF) == 0x10);
-  const uint32_t read = mmio[8];
-  EXPECT(regs.reads.load() == 1);
-  EXPECT(read == ByteSwap32(0x11223344u ^ 0x20u));
-  {
-    constexpr unsigned kThreads = 4;
-    constexpr int kAccesses = 500;
-    std::vector<std::thread> threads;
-    for (unsigned t = 0; t < kThreads; ++t) {
-      threads.emplace_back([&, t] {
-        for (int i = 0; i < kAccesses; ++i) {
-          mmio[t] = uint32_t(i);
-        }
-      });
-    }
-    for (auto& t : threads) {
-      t.join();
-    }
-    EXPECT(regs.writes.load() == 1 + int(kThreads) * kAccesses);
-  }
-
   auto* heap = memory.LookupHeap(0xA0000000);
   EXPECT(heap != nullptr);
   if (!heap) {
@@ -532,11 +479,12 @@ void TestMmio() {
   }
   uint32_t guest = 0;
   EXPECT(heap->Alloc(0x10000, 0x10000,
-                     rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
-                     rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite, false, &guest));
+                     rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit,
+                     rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite, false, &guest));
   const uint32_t physical = memory.GetPhysicalAddress(guest);
   EXPECT(physical != UINT32_MAX);
-  auto* host = memory.TranslateVirtual<uint8_t*>(guest);
+  uint8_t* host = memory.TranslateVirtual(guest);
+  EXPECT(host != nullptr);
   void* watch = memory.RegisterPhysicalMemoryInvalidationCallback(CountWatch, nullptr);
   EXPECT(watch != nullptr);
 
@@ -555,13 +503,13 @@ void TestMmio() {
   EXPECT(g_watch_hits.load() == kFaults);
   EXPECT(host[0] == uint8_t(kFaults - 1));
 
-  // Write faults keep completing while other threads take short holds of the global critical region.
+  // Write faults keep completing while other threads take short holds of the watch lock.
   std::atomic<bool> stop{false};
   std::vector<std::thread> contenders;
   for (int c = 0; c < 2; ++c) {
     contenders.emplace_back([&] {
       while (!stop.load(std::memory_order_acquire)) {
-        auto lock = rex::thread::global_critical_region::AcquireDirect();
+        auto lock = memory.LockWatches();
         std::this_thread::yield();
       }
     });
@@ -569,7 +517,7 @@ void TestMmio() {
   const int before = g_watch_hits.load();
   constexpr int kContended = 100;
   {
-    Bench bench{"write-watch fault, contended global lock"};
+    Bench bench{"write-watch fault, contended watch lock"};
     for (int i = 0; i < kContended; ++i) {
       memory.EnablePhysicalMemoryAccessCallbacks(physical, 0x1000, true, false);
       host[4] = uint8_t(i);
@@ -587,238 +535,92 @@ void TestMmio() {
   EXPECT(heap->Release(guest, nullptr));
 }
 
-// Scripted host for the production WAIT_REG_MEM loop: the value changes from another thread or after N reads.
-struct WaitRegMemHost {
-  std::atomic<uint32_t> value{0};
-  std::atomic<bool> running{true};
-  bool vsync = true;
-  Event* progress = nullptr;
-  int reads = 0, background = 0, prepares = 0, yields = 0, blocks = 0, syncs = 0, returns = 0;
-  int set_after_reads = -1;
-  uint32_t set_value = 0;
-  int stop_after_reads = -1;
-
-  uint32_t ReadValue() {
-    ++reads;
-    if (reads == set_after_reads) {
-      value = set_value;
-    }
-    if (reads == stop_after_reads) {
-      running = false;
-    }
-    return value.load();
-  }
-  void PollBackgroundWork() { ++background; }
-  bool Vsync() const { return vsync; }
-  void PrepareForWait() { ++prepares; }
-  void YieldThread() { ++yields; }
-  void Block(uint32_t ms) {
-    ++blocks;
-    if (progress) {
-      rex::thread::Wait(progress, false, std::chrono::milliseconds(ms));
-    }
-  }
-  void SyncMemory() { ++syncs; }
-  void ReturnFromWait() { ++returns; }
-  bool Running() const { return running.load(); }
-};
-
-void TestWaitRegMem() {
-  std::printf("[wrm] WAIT_REG_MEM loop (0025, 0146, 0169)\n");
-  using rex::graphics::WaitRegMem;
-  using rex::graphics::WaitRegMemMatches;
-
-  EXPECT(!WaitRegMemMatches(0, 5, ~0u, 5));
-  EXPECT(WaitRegMemMatches(1, 4, ~0u, 5) && !WaitRegMemMatches(1, 5, ~0u, 5));
-  EXPECT(WaitRegMemMatches(2, 5, ~0u, 5) && !WaitRegMemMatches(2, 6, ~0u, 5));
-  EXPECT(WaitRegMemMatches(3, 5, ~0u, 5) && !WaitRegMemMatches(3, 6, ~0u, 5));
-  EXPECT(WaitRegMemMatches(4, 6, ~0u, 5) && !WaitRegMemMatches(4, 5, ~0u, 5));
-  EXPECT(WaitRegMemMatches(5, 5, ~0u, 5) && !WaitRegMemMatches(5, 4, ~0u, 5));
-  EXPECT(WaitRegMemMatches(6, 6, ~0u, 5) && !WaitRegMemMatches(6, 5, ~0u, 5));
-  EXPECT(WaitRegMemMatches(7, 0, 0, 1));
-  EXPECT(WaitRegMemMatches(3 | 0x10, 0xABCD0005, 0xFF, 5));
-  EXPECT(!WaitRegMemMatches(3, 0xABCD0005, 0xFFFF0000, 5));
-  EXPECT(WaitRegMemMatches(6, 0x80000000u, ~0u, 0x7FFFFFFFu));
-
-  {
-    WaitRegMemHost host;
-    host.value = 5;
-    EXPECT(WaitRegMem(host, 3, 5, ~0u, 0x100));
-    EXPECT(host.reads == 1 && host.yields == 0 && host.blocks == 0);
-  }
-  {
-    WaitRegMemHost host;
-    host.set_after_reads = 4;
-    host.set_value = 1;
-    EXPECT(WaitRegMem(host, 3, 1, ~0u, 0x10));
-    EXPECT(host.reads == 4 && host.yields == 3 && host.prepares == 0 && host.blocks == 0);
-  }
-  {
-    // Long waits poll kWaitRegMemYieldPolls times, then block in bounded slices.
-    WaitRegMemHost host;
-    host.set_after_reads = int(rex::graphics::kWaitRegMemYieldPolls) + 4;
-    host.set_value = 1;
-    EXPECT(WaitRegMem(host, 3, 1, ~0u, 0x100));
-    EXPECT(host.yields == int(rex::graphics::kWaitRegMemYieldPolls));
-    EXPECT(host.blocks == 3);
-    EXPECT(host.prepares == host.syncs && host.syncs == host.returns && host.returns == host.reads - 1);
-  }
-  {
-    WaitRegMemHost host;
-    host.vsync = false;
-    host.set_after_reads = 40;
-    host.set_value = 1;
-    EXPECT(WaitRegMem(host, 3, 1, ~0u, 0x100));
-    EXPECT(host.blocks == 0 && host.yields == 39);
-  }
-  {
-    // Shutdown ends an unsatisfiable wait.
-    WaitRegMemHost host;
-    host.stop_after_reads = 30;
-    EXPECT(!WaitRegMem(host, 3, 1, ~0u, 0x100));
-    EXPECT(host.reads == 30);
-  }
-  {
-    // Another thread publishes the value and the progress event wakes the blocked waiter.
-    auto progress = Event::CreateAutoResetEvent(false);
-    WaitRegMemHost host;
-    host.progress = progress.get();
-    std::atomic<bool> result{false};
-    auto started = std::chrono::steady_clock::now();
-    std::thread waiter([&] { result = WaitRegMem(host, 3, 7, ~0u, 0x100); });
-    std::thread writer([&] {
-      for (int i = 0; i < 20; ++i) {
-        std::this_thread::yield();
-      }
-      host.value = 7;
-      progress->Set();
-    });
-    writer.join();
-    waiter.join();
-    EXPECT(result.load());
-    EXPECT(std::chrono::steady_clock::now() - started < kBound);
-  }
-  {
-    // Shutdown from another thread while the waiter is blocked.
-    auto progress = Event::CreateAutoResetEvent(false);
-    WaitRegMemHost host;
-    host.progress = progress.get();
-    std::atomic<int> result{-1};
-    std::thread waiter([&] { result = WaitRegMem(host, 3, 7, ~0u, 0x100) ? 1 : 0; });
-    host.running = false;
-    progress->Set();
-    waiter.join();
-    EXPECT(result.load() == 0);
-  }
+std::string ReadText(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream text;
+  text << in.rdbuf();
+  return text.str();
 }
 
-void TestFenceWait() {
-  std::printf("[fence] host GPU fence waits in bounded slices (0170, 0171)\n");
-  using rex::graphics::AwaitFence;
-  using rex::graphics::FenceSlice;
-  using rex::graphics::FenceWait;
+bool Has(const std::string& text, const char* needle) {
+  return text.find(needle) != std::string::npos;
+}
 
-  auto fence = Event::CreateManualResetEvent(false);
-  auto slice = [&](std::chrono::milliseconds ms) {
-    switch (rex::thread::Wait(fence.get(), false, ms)) {
-      case WaitResult::kSuccess:
-        return FenceSlice::kSignaled;
-      case WaitResult::kTimeout:
-        return FenceSlice::kTimedOut;
-      default:
-        return FenceSlice::kFailed;
-    }
-  };
+void TestGpuWaitSources() {
+  std::printf("[gpu-wait] WAIT_REG_MEM and fence waits stay bounded and stoppable (0025, 0146, 0171)\n");
+  const std::string sdk = IM2_SDK_SOURCE_DIR;
+  const std::string command = ReadText(sdk + "/src/gpu/xenos/command_processor.cpp");
+  EXPECT(!command.empty());
+  const size_t wait = command.find("bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(");
+  const size_t next = command.find("bool CommandProcessor::ExecutePacketType3_REG_RMW(");
+  EXPECT(wait != std::string::npos && next != std::string::npos && wait < next);
+  const std::string body = command.substr(wait, next - wait);
+  EXPECT(Has(body, "if (!worker_running_) {\n        return false;"));
+  EXPECT(Has(body, "constexpr u32 kLongestSleepMicroseconds = 1000;"));
+  EXPECT(Has(body, "rex::platform::Wait(guest_progress_event_.get(), false, std::chrono::milliseconds(1));"));
+  EXPECT(Has(command, "if (guest_progress_event_) {\n    guest_progress_event_->Set();"));
 
-  fence->Set();
-  int slices = 0;
-  EXPECT(AwaitFence([&] { ++slices; return slice(1ms); }, [] { return false; }) == FenceWait::kCompleted);
-  EXPECT(slices == 1);
+  const std::string d3d12 = ReadText(sdk + "/src/gpu/xenos/d3d12/command_processor.cpp");
+  EXPECT(Has(d3d12, "bool D3D12CommandProcessor::AwaitFenceEvent(const char* site) {"));
+  EXPECT(Has(d3d12, "WaitForSingleObject(fence_completion_event_, 100)"));
+  EXPECT(Has(d3d12, "FAILED(removed) || IsDeviceLost()"));
 
-  // Pending fence completed by another thread after a few timed-out slices.
-  fence->Reset();
-  slices = 0;
-  std::thread completer([&] {
-    std::this_thread::sleep_for(15ms);
-    fence->Set();
-  });
-  EXPECT(AwaitFence([&] { ++slices; return slice(2ms); }, [] { return false; }) == FenceWait::kCompleted);
-  completer.join();
-  EXPECT(slices >= 1);
-
-  // Device loss observed between slices ends a fence that never completes.
-  fence->Reset();
-  std::atomic<bool> lost{false};
-  slices = 0;
-  std::thread loser([&] {
-    std::this_thread::sleep_for(10ms);
-    lost = true;
-  });
-  const auto t0 = std::chrono::steady_clock::now();
-  EXPECT(AwaitFence([&] { ++slices; return slice(2ms); }, [&] { return lost.load(); }) == FenceWait::kDeviceLost);
-  loser.join();
-  EXPECT(std::chrono::steady_clock::now() - t0 < kBound);
-
-  // Device lost before the first slice: no wait at all.
-  slices = 0;
-  EXPECT(AwaitFence([&] { ++slices; return slice(2ms); }, [] { return true; }) == FenceWait::kDeviceLost);
-  EXPECT(slices == 0);
-
-  // A failed wait is reported, never treated as completion.
-  EXPECT(AwaitFence([] { return FenceSlice::kFailed; }, [] { return false; }) == FenceWait::kFailed);
-  int timeouts = 0;
-  EXPECT(AwaitFence([&] { return ++timeouts < 5 ? FenceSlice::kTimedOut : FenceSlice::kFailed; },
-                    [] { return false; }) == FenceWait::kFailed);
-  EXPECT(timeouts == 5);
+  const std::string inventory = ReadText(IM2_PATCH_DIR "/patches.txt");
+  for (const char* name : {"0025-wait-reg-mem-vblank-wake.patch", "0146-command-processor-wait-reg-mem-shutdown.patch",
+                           "0171-d3d12-fence-wait-slices.windows.patch"}) {
+    EXPECT(Has(inventory, name));
+  }
 }
 
 void TestVblank() {
-  std::printf("[vblank] vblank schedule (0006, 0147, 0169)\n");
-  using namespace rex::graphics;
+  std::printf("[vblank] vblank schedule (0147)\n");
+  using namespace rex::gpu;
   constexpr uint64_t kFreq = 10000000;
-  constexpr uint64_t kInterval = VblankIntervalTicks(kFreq, 60.0);
-  static_assert(kInterval == 166666);
-  static_assert(VblankIntervalTicks(kFreq, 0.0) == kFreq);
-  static_assert(VblankIntervalTicks(1, 1000.0) == 1);
+  const uint64_t interval = GetVblankIntervalTicks(0.0, 60.0, kFreq);
+  EXPECT(interval == 166666);
+  EXPECT(GetVblankIntervalTicks(0.0, 0.0, kFreq) == kFreq);
+  EXPECT(GetVblankIntervalTicks(0.0, 1000.0, 1) == 1);
 
-  auto step = AdvanceVblank(1000 + kInterval - 1, 1000, kInterval);
-  EXPECT(!step.fire && step.last_frame_time == 1000);
-  step = AdvanceVblank(1000 + kInterval, 1000, kInterval);
-  EXPECT(step.fire && step.last_frame_time == 1000 + kInterval);
-  step = AdvanceVblank(1000 + kInterval + 5, 1000, kInterval);
-  EXPECT(step.fire && step.last_frame_time == 1000 + kInterval);
+  auto deliver = [&](uint64_t now, uint64_t& last, uint32_t max) {
+    return DeliverVblanks(now, last, interval, max, [] {}, [] { return true; });
+  };
+  uint64_t last = 1000;
+  EXPECT(deliver(1000 + interval - 1, last, 1) == 0 && last == 1000);
+  EXPECT(deliver(1000 + interval, last, 1) == 1 && last == 1000 + interval);
+  last = 1000;
+  EXPECT(deliver(1000 + interval + 5, last, 1) == 1 && last == 1000 + interval);
   // A long stall fires once and drops the backlog.
-  step = AdvanceVblank(1000 + 10 * kInterval + 7, 1000, kInterval);
-  EXPECT(step.fire && step.last_frame_time == 1000 + 10 * kInterval + 7);
+  last = 1000;
+  EXPECT(deliver(1000 + 10 * interval + 7, last, 1) == 1 && last == 1000 + 10 * interval + 7);
+  EXPECT(deliver(1000 + 10 * interval + 7, last, 1) == 0);
+  last = 1000;
+  EXPECT(deliver(1000 + 10 * interval + 7, last, kMaxVblankCatchUp) == kMaxVblankCatchUp &&
+         last == 1000 + 10 * interval + 7);
 
   // Simulated 1 s of host time woken every 4 ms: about 60 vblanks, never more than one per wake.
-  uint64_t last = 0;
+  last = 0;
   int fired = 0;
   for (uint64_t now = 0; now <= kFreq; now += kFreq / 250) {
-    const auto wake = AdvanceVblank(now, last, kInterval);
-    fired += wake.fire ? 1 : 0;
-    last = wake.last_frame_time;
+    const uint32_t wake = deliver(now, last, 1);
+    EXPECT(wake <= 1);
+    fired += int(wake);
   }
   EXPECT(fired >= 58 && fired <= 61);
 
-  EXPECT(VblankSleepMicros(kInterval, 0, kInterval, kFreq, 1.0) == 0);
-  EXPECT(VblankSleepMicros(0, 0, kInterval, kFreq, 1.0) == 16666);
-  EXPECT(VblankSleepMicros(0, 0, kInterval, kFreq, 2.0) == 8333);
-  EXPECT(VblankSleepMicros(kInterval - 100, 0, kInterval, kFreq, 1.0) == 1000);
-  EXPECT(VblankSleepMicros(0, 0, kInterval, kFreq, 0.0) == 100000);
+  // A stopped worker delivers nothing.
+  last = 0;
+  EXPECT(DeliverVblanks(10 * interval, last, interval, 1, [] {}, [] { return false; }) == 0);
 }
 
 }  // namespace
 
 int main() {
-  rex::InitLogging();
   TestGuestClock();
   TestTimerQueue();
   TestWaits();
-  TestGlobalLockPolling();
-  TestMmio();
-  TestWaitRegMem();
-  TestFenceWait();
+  TestMmioBlocks();
+  TestWriteWatch();
+  TestGpuWaitSources();
   TestVblank();
   g_failures += RunGuestLockTests(g_checks);
   std::printf("%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures ? "FAIL" : "PASS");

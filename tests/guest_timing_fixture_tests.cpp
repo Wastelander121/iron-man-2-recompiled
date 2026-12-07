@@ -28,7 +28,7 @@
 #include <sys/mman.h>
 #endif
 
-#include <rex/cvar.h>
+#include "settings_fixture.h"
 
 #include "frame_rate.h"
 #include "guest_fixture.h"
@@ -45,7 +45,7 @@ std::vector<MmioWrite> g_mmio;
 u64 g_timebase = 0;
 
 void FixtureMmioStore(u8* base, u32 address, u32 value) {
-  if (REX_IS_MMIO_ADDR(address)) {
+  if (rex::ppc::IsMMIOBlockAddress(address)) {
     g_mmio.push_back({address, value});
     return;
   }
@@ -56,6 +56,8 @@ void FixtureMmioStore(u8* base, u32 address, u32 value) {
 
 #undef REX_MM_STORE_U32
 #define REX_MM_STORE_U32(addr, val) FixtureMmioStore(base, (addr), (val))
+#undef REX_GPU_STORE32
+#define REX_GPU_STORE32(addr, val) g_mmio.push_back({static_cast<u32>(addr), static_cast<u32>(val)})
 
 #include "__restgprlr_24.inc"
 #include "__savegprlr_24.inc"
@@ -136,7 +138,7 @@ constexpr u32 kCounterFrequency = 0x82A45BD8;
 constexpr u32 kCounterStart = 0x82A45BE0;
 
 void SetFrameRate(int fps) {
-  rex::cvar::SetFlagByName(kFrameRateSetting, std::to_string(fps));
+  im2_test::SetFlag(kFrameRateSetting, std::to_string(fps));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -207,7 +209,7 @@ void TestImage(GuestMemory& memory) {
   }();
   EXPECT(callback.find("// rlwinm r29,r30,24,28,31") != std::string::npos);
   EXPECT(callback.find("__builtin_rotateleft64(ctx.r30.u32 | (ctx.r30.u64 << 32), 24) & 0xF;") != std::string::npos);
-  EXPECT(callback.find("REX_MM_STORE_U32(ctx.r11.u32 + 24848, ctx.r30.u32);") != std::string::npos);
+  EXPECT(callback.find("REX_GPU_STORE32(ctx.r11.u32 + 24848, ctx.r30.u32);") != std::string::npos);
 }
 
 // The hook comes from the iron_man_2_frame_rate archive, as in the game: it must replace the generated weak alias
@@ -226,8 +228,8 @@ void TestHookLink(GuestMemory&) {
 }
 
 void TestFlipCallback(GuestMemory& memory) {
-  EXPECT(rex::cvar::GetFlagInfo(kFrameRateSetting) != nullptr);
-  EXPECT(rex::cvar::GetFlagByName(kFrameRateSetting) == "30");
+  EXPECT(im2_test::HasFlag(kFrameRateSetting));
+  EXPECT(im2_test::GetFlag(kFrameRateSetting) == "30");
   EXPECT(ConfiguredFrameRate() == kFrameRateOriginal);
 
   // Default: the game's own two vblanks per flip, queued for the vblank handler.

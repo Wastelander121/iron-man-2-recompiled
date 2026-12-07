@@ -6,10 +6,11 @@
 #include <string_view>
 #include <vector>
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #include "platform.h"
 #include "port_version.h"
+#include "runtime_package.h"
 #include "update_restart_arguments.h"
 #include "updater/update_platform.h"
 
@@ -77,9 +78,14 @@ trg::update::UpdateConfig MakeUpdateConfig(const std::filesystem::path& install_
   config.checksum_asset_name = [](const SemanticVersion& version) {
     return "IronMan2Recompiled-v" + version.CoreString() + "-windows-x64.zip.sha256";
   };
-  config.restart_executable = install_dir / "iron_man_2.exe";
-  config.required_staged_files = {"iron_man_2.exe",
-                                   "rexruntime.dll", "rexgpu-xenos.dll"};
+  config.restart_executable = install_dir / kProgramName;
+  config.required_staged_files = {std::string(kProgramName), "trg-updater.exe", std::string(kRuntimeStampName)};
+  const std::vector<std::string> modules = ReleaseRuntimeModules();
+  config.required_staged_files.insert(config.required_staged_files.end(), modules.begin(), modules.end());
+  config.retired_files = RetiredRuntimeFiles();
+  config.validate_staging = [modules, retired = config.retired_files](const std::filesystem::path& root) {
+    return RuntimePackageProblem(root, modules, retired);
+  };
   config.install_supported = std::filesystem::exists(install_dir / "trg-updater.exe");
   if (!config.install_supported) {
     config.install_unsupported_reason =

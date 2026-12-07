@@ -3,8 +3,8 @@
 #include <atomic>
 #include <cstddef>
 
-#include <rex/ui/virtual_key.h>
-#include <rex/ui/window.h>
+#include <rex/input_keys.h>
+#include <rex/ui/ui_system.h>
 
 #include "overlay_rules.h"
 #include "window_host.h"
@@ -12,34 +12,29 @@
 namespace iron_man_2 {
 namespace {
 
-// Above the ImGui drawer (64), so Escape is consumed before the drawer or the game see it.
-constexpr size_t kInputZOrder = 1000;
 constexpr ImGuiConfigFlags kNavFlags = ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
 
 std::atomic<ModalDialog*> g_open{nullptr};
 
-class EscapeKey final : public rex::ui::WindowInputListener {
+class EscapeKey final : public rex::ui::IUIEventListener {
  public:
-  explicit EscapeKey(rex::ui::Window* window) : window_(window) {}
+  void OnUIEvent(const rex::ui::UIEvent&) override {}
 
-  void OnKeyDown(rex::ui::KeyEvent& e) override {
-    if (e.target() != window_ || e.virtual_key() != rex::ui::VirtualKey::kEscape) {
+  void OnInputEvent(rex::InputEvent& e) override {
+    if (e.type != rex::InputEvent::Type::kKeyDown || e.key != rex::VirtualKey::kEscape) {
       return;
     }
     if (ModalDialog* open = g_open.load(std::memory_order_acquire)) {
-      e.set_handled(true);
-      if (!e.prev_state()) {
+      e.handled = true;
+      if (!e.repeat) {
         open->RequestClose();
       }
     }
   }
-
- private:
-  rex::ui::Window* window_;
 };
 
-EscapeKey* g_escape = nullptr;
-rex::ui::Window* g_escape_window = nullptr;
+EscapeKey g_escape;
+rex::ScopeGuard g_escape_guard;
 
 }  // namespace
 
@@ -47,23 +42,11 @@ bool ModalDialog::AnyOpen() {
   return g_open.load(std::memory_order_acquire) != nullptr;
 }
 
-void ModalDialog::AttachEscapeKey(rex::ui::Window* window) {
-  DetachEscapeKey();
-  g_escape = new EscapeKey(window);
-  g_escape_window = window;
-  window->AddInputListener(g_escape, kInputZOrder);
-}
+void ModalDialog::AttachEscapeKey(rex::ui::IUISystem& ui) { g_escape_guard = ui.AddEventListener(g_escape); }
 
-void ModalDialog::DetachEscapeKey() {
-  if (g_escape) {
-    g_escape_window->RemoveInputListener(g_escape);
-    delete g_escape;
-    g_escape = nullptr;
-    g_escape_window = nullptr;
-  }
-}
+void ModalDialog::DetachEscapeKey() { g_escape_guard = {}; }
 
-ModalDialog::ModalDialog(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {
+ModalDialog::ModalDialog() {
   g_open.store(this, std::memory_order_release);
   ::PushCursorOverlay();
 }
@@ -74,7 +57,7 @@ ModalDialog::~ModalDialog() {
   ::PopCursorOverlay();
 }
 
-void ModalDialog::OnDraw(ImGuiIO& io) {
+bool ModalDialog::Draw(ImGuiIO& io) {
   if (!started_) {
     started_ = true;
     saved_nav_flags_ = io.ConfigFlags & kNavFlags;
@@ -88,15 +71,20 @@ void ModalDialog::OnDraw(ImGuiIO& io) {
   }
   if (close_.requested()) {
     if (close_.Step(pressed_.any(), ImGui::GetTime())) {
-      Close();
+      Release(io);
+      return false;
     }
-    return;
+    return true;
   }
   DrawContent(io);
+  return true;
 }
 
-void ModalDialog::OnClose() {
-  ImGuiIO& io = GetIO();
+void ModalDialog::Release(ImGuiIO& io) {
+  if (released_) {
+    return;
+  }
+  released_ = true;
   gamepad_.Release(io);
   io.ConfigFlags = (io.ConfigFlags & ~kNavFlags) | saved_nav_flags_;
   io.BackendFlags = (io.BackendFlags & ~ImGuiBackendFlags_HasGamepad) | saved_has_gamepad_;

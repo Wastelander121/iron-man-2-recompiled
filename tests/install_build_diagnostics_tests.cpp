@@ -20,6 +20,7 @@
 #include "game_files.h"
 #include "game_manifest.h"
 #include "log_policy.h"
+#include "lzx_decoder.h"
 #include "sha256.h"
 #include "stfs.h"
 #include "test_isolation.h"
@@ -278,6 +279,7 @@ struct XexOptions {
   uint32_t base_version = manifest::kBaseVersion;
   uint16_t encryption = 0;  // 1: AES with the development key
   uint16_t compression = 1;
+  bool real_lzx = false;  // the chunks hold a real LZX stream, for the SDK decoder
   bool patch = false;
   uint32_t delta_source = manifest::kVersion;
 };
@@ -298,17 +300,38 @@ void EncryptCbc(const uint8_t key[16], Bytes& data) {
 
 constexpr uint32_t kLzxWindow = 0x8000;
 
+// A real LZX stream for the SDK decoder: one uncompressed block, which carries the image verbatim after the block header.
+Bytes UncompressedLzxStream(const Bytes& image) {
+  const uint32_t size = uint32_t(image.size());
+  Bytes stream;
+  const uint16_t first = uint16_t((0x3u << 12) | (size >> 12));
+  const uint16_t second = uint16_t((size & 0xFFF) << 4);
+  for (const uint16_t word : {first, second}) {
+    stream.push_back(uint8_t(word));
+    stream.push_back(uint8_t(word >> 8));
+  }
+  for (int i = 0; i < 3; ++i) {
+    stream.insert(stream.end(), {1, 0, 0, 0});
+  }
+  stream.insert(stream.end(), image.begin(), image.end());
+  if (size & 1) {
+    stream.push_back(0);
+  }
+  return stream;
+}
+
 // The block chain XexModule::ReadImageCompressed walks. The chunks hold the image as is, which StoredLzx "decodes".
-Bytes LzxPayload(const Bytes& image, Bytes& format) {
+Bytes LzxPayload(const Bytes& image, Bytes& format, bool real) {
+  const Bytes source = real ? UncompressedLzxStream(image) : image;
   constexpr size_t kChunk = 0x2000, kChunksPerBlock = 3;
   std::vector<Bytes> blocks;
-  for (size_t at = 0; at < image.size();) {
+  for (size_t at = 0; at < source.size();) {
     Bytes block(24, 0);
-    for (size_t n = 0; n < kChunksPerBlock && at < image.size(); ++n) {
-      const size_t size = std::min(kChunk, image.size() - at);
+    for (size_t n = 0; n < kChunksPerBlock && at < source.size(); ++n) {
+      const size_t size = std::min(kChunk, source.size() - at);
       block.push_back(uint8_t(size >> 8));
       block.push_back(uint8_t(size));
-      block.insert(block.end(), image.begin() + at, image.begin() + at + size);
+      block.insert(block.end(), source.begin() + at, source.begin() + at + size);
       at += size;
     }
     block.insert(block.end(), {0, 0});
@@ -425,7 +448,7 @@ Bytes BuildXex(const Bytes& image, const XexOptions& o = {}) {
     Be32At(x, kFormatAt, 8);
     if (o.compression == 2) {
       Bytes format;
-      payload = LzxPayload(image, format);
+      payload = LzxPayload(image, format, o.real_lzx);
       PutBytes(x, kFormatAt, format.data(), format.size());
     }
     EncryptCbc(session, payload);
@@ -455,7 +478,7 @@ Bytes BuildXex(const Bytes& image, const XexOptions& o = {}) {
     payload = o.patch ? Pattern(4096, 77) : image;
   } else if (o.compression == 2) {
     Bytes format;
-    payload = LzxPayload(image, format);
+    payload = LzxPayload(image, format, o.real_lzx);
     PutBytes(x, kFormatAt, format.data(), 4);
     PutBytes(x, kFormatAt + 8, format.data() + 8, format.size() - 8);
   } else {
@@ -942,6 +965,38 @@ void TestEncodings() {
     return xex::DecodeImage(xex::ParseHeader(xex.size(), read), read, cancelled, decoder);
   };
   CHECK(decode(packed, &StoredLzx).ok && decode(sealed, &StoredLzx).ok);
+
+  // The SDK's own decoder on a real LZX stream: the decoded image is the original, and damage is refused.
+  XexOptions real = lzx;
+  real.real_lzx = true;
+  const Bytes real_packed = BuildXex(image, real);
+  real.encryption = 1;
+  const Bytes real_sealed = BuildXex(image, real);
+  for (const Bytes* xex : {&real_packed, &real_sealed}) {
+    const xex::Reader read = [&](uint64_t offset, void* out, size_t length) {
+      if (offset > xex->size() || length > xex->size() - offset) {
+        return false;
+      }
+      std::memcpy(out, xex->data() + offset, length);
+      return true;
+    };
+    const xex::Image decoded =
+        xex::DecodeImage(xex::ParseHeader(xex->size(), read), read, {}, &iron_man_2::SdkLzxDecompress);
+    CHECK(decoded.ok && decoded.bytes == image);
+  }
+  WriteBytes(dir / "lzx-real.xex", real_packed);
+  DiagnosticsContext sdk_lzx = Context();
+  sdk_lzx.lzx = &iron_man_2::SdkLzxDecompress;
+  const BuildDiagnosis real_diagnosis = Diagnose(dir / "lzx-real.xex", DescriptorFor(real_packed), sdk_lzx);
+  CHECK(!Contains(real_diagnosis.lines, "image: not decoded") && Contains(real_diagnosis.lines, ".text: va 0x00001000"));
+  CHECK(AllLocators(real_diagnosis.locators, locators::Status::kMissing));
+  CHECK(decode(real_packed, &iron_man_2::SdkLzxDecompress, [] { return true; }).error == "cancelled");
+  Bytes real_cut = real_packed;
+  real_cut.resize(real_packed.size() - 0x100);
+  CHECK(!decode(real_cut, &iron_man_2::SdkLzxDecompress).ok);
+  Bytes real_bad = real_packed;
+  real_bad[0x1000 + 24 + 2] = 0xFF;  // the first block header word: an invalid block type
+  CHECK(!decode(real_bad, &iron_man_2::SdkLzxDecompress).ok);
   const size_t first_block = 0x1000;
   Bytes second = packed;
   second[first_block + 0x6000 + 100] ^= 0x01;  // inside the second of three-chunk blocks

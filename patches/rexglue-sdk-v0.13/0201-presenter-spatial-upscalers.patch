@@ -1,0 +1,543 @@
+Spatial upscalers in the v0.13.1 presenter, ported from the v0.10 stack's 0201 and from Marvel Ultimate Alliance: gpu.xenos
+present_effect accepts bilinear, cas, fsr and nis (default bilinear), with present_cas_additional_sharpness,
+present_fsr_max_upsampling_passes, present_fsr_sharpness_reduction and present_nis_sharpness. GuestOutputPaintConfig
+carries the effect and its clamped parameters, and GetGuestOutputPaintFlow builds a chain of up to
+kFsrMaxUpscalingPassesMax + 2 effects (chained EASU or NVScaler passes, RCAS, CAS or NVSharpen, then bilinear when the
+last effect does not cover the output) on top of ComputePresentRect, so the letterbox and the fitted output rectangle
+stay the single source of truth. Dither moves to the last effect. The presenter logs its input, output and swap chain
+sizes and the effect chain whenever they change. The renderers' halves are 0202 (Direct3D 12), 0203 (Vulkan) and 0204
+(NVIDIA Image Scaling, Direct3D 12 only).
+
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 165c76d..c914a84 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -17,6 +17,8 @@
+ #include <rex/assert.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/ui/window.h>
++#include <string>
++
+ #include <rex/platform.h>
+ #include <rex/platform/thread.h>
+ #if REX_PLATFORM_WIN32
+@@ -30,10 +32,29 @@
+ namespace {
+ using GuestOutputPaintConfig = rex::gpu::Presenter::GuestOutputPaintConfig;
+ 
++GuestOutputPaintConfig::Effect ParsePresentEffect(const std::string& name) {
++  if (name == "cas") {
++    return GuestOutputPaintConfig::Effect::kCas;
++  }
++  if (name == "fsr") {
++    return GuestOutputPaintConfig::Effect::kFsr;
++  }
++  if (name == "nis") {
++    return GuestOutputPaintConfig::Effect::kNis;
++  }
++  return GuestOutputPaintConfig::Effect::kBilinear;
++}
++
+ GuestOutputPaintConfig BuildGuestOutputPaintConfig(const rex::gpu::XenosSettings& settings) {
+   GuestOutputPaintConfig config;
+   config.SetAllowOverscanCutoff(settings.present_allow_overscan_cutoff.Get());
+   config.SetDither(settings.present_dither.Get());
++  config.SetEffect(ParsePresentEffect(settings.present_effect.Get()));
++  config.SetCasAdditionalSharpness(static_cast<f32>(settings.present_cas_additional_sharpness.Get()));
++  config.SetFsrMaxUpsamplingPasses(
++      static_cast<u32>(std::max(i32(1), settings.present_fsr_max_upsampling_passes.Get())));
++  config.SetFsrSharpnessReduction(static_cast<f32>(settings.present_fsr_sharpness_reduction.Get()));
++  config.SetNisSharpness(static_cast<f32>(settings.present_nis_sharpness.Get()));
+   return config;
+ }
+ 
+@@ -398,6 +419,72 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
+   return consumer_lock;
+ }
+ 
++void Presenter::LogGuestOutputPaintFlow(const GuestOutputPaintFlow& flow, u32 swap_chain_width,
++                                        u32 swap_chain_height) {
++  struct Shape {
++    u32 input_width, input_height, output_width, output_height, swap_chain_width, swap_chain_height;
++    size_t effect_count;
++    GuestOutputPaintEffect last_effect;
++    bool operator==(const Shape&) const = default;
++  };
++  static Shape logged{};
++  if (!flow.effect_count) {
++    return;
++  }
++  const std::pair<u32, u32>& output = flow.effect_output_sizes[flow.effect_count - 1];
++  const Shape shape{flow.properties.frontbuffer_width,
++                    flow.properties.frontbuffer_height,
++                    output.first,
++                    output.second,
++                    swap_chain_width,
++                    swap_chain_height,
++                    flow.effect_count,
++                    flow.effects[flow.effect_count - 1]};
++  if (shape == logged) {
++    return;
++  }
++  logged = shape;
++  std::string effects;
++  for (size_t i = 0; i < flow.effect_count; ++i) {
++    const char* name = "other";
++    switch (flow.effects[i]) {
++      case GuestOutputPaintEffect::kBilinear:
++      case GuestOutputPaintEffect::kBilinearDither:
++        name = "bilinear";
++        break;
++      case GuestOutputPaintEffect::kCasSharpen:
++      case GuestOutputPaintEffect::kCasSharpenDither:
++        name = "cas sharpen";
++        break;
++      case GuestOutputPaintEffect::kCasResample:
++      case GuestOutputPaintEffect::kCasResampleDither:
++        name = "cas resample";
++        break;
++      case GuestOutputPaintEffect::kFsrEasu:
++        name = "fsr easu";
++        break;
++      case GuestOutputPaintEffect::kFsrRcas:
++      case GuestOutputPaintEffect::kFsrRcasDither:
++        name = "fsr rcas";
++        break;
++      case GuestOutputPaintEffect::kNisScale:
++        name = "nis scale";
++        break;
++      case GuestOutputPaintEffect::kNisSharpen:
++        name = "nis sharpen";
++        break;
++      default:
++        break;
++    }
++    effects += (i ? ", " : "") + std::string(name) + " " +
++               std::to_string(flow.effect_output_sizes[i].first) + "x" +
++               std::to_string(flow.effect_output_sizes[i].second);
++  }
++  REXUI_INFO("Presenter: input {}x{} | output {}x{} | swap chain {}x{} | effects: {}",
++             shape.input_width, shape.input_height, shape.output_width, shape.output_height,
++             swap_chain_width, swap_chain_height, effects);
++}
++
+ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+     const GuestOutputProperties& properties, u32 host_rt_width, u32 host_rt_height,
+     u32 max_rt_width, u32 max_rt_height, const GuestOutputPaintConfig& config) const {
+@@ -462,18 +549,113 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+     return flow;
+   }
+ 
+-  flow.effect_output_size = std::make_pair(output_width, output_height);
+-  flow.effect = GuestOutputPaintEffect::kBilinear;
+-  flow.has_effect = true;
++  const u32 output_width_clamped = std::min(output_width, max_rt_width);
++  const u32 output_height_clamped = std::min(output_height, max_rt_height);
++
++  auto add_effect = [&flow](GuestOutputPaintEffect effect, const std::pair<u32, u32>& size) {
++    REX_ASSERT(flow.effect_count < flow.effects.size());
++    flow.effect_output_sizes[flow.effect_count] = size;
++    flow.effects[flow.effect_count++] = effect;
++  };
++
++  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kNis) {
++    // NVScaler scales by 1x to 2x per axis so it is chained like EASU, and NVSharpen keeps the
++    // size. Both write intermediate images, so a bilinear pass always draws the result.
++    std::pair<u32, u32> nis_size(properties.frontbuffer_width, properties.frontbuffer_height);
++    u32 nis_scale_passes = 0;
++    while (nis_scale_passes < GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax &&
++           (nis_size.first < output_width_clamped || nis_size.second < output_height_clamped)) {
++      nis_size.first = std::max(nis_size.first, std::min(nis_size.first * u32(2), output_width_clamped));
++      nis_size.second =
++          std::max(nis_size.second, std::min(nis_size.second * u32(2), output_height_clamped));
++      add_effect(GuestOutputPaintEffect::kNisScale, nis_size);
++      ++nis_scale_passes;
++    }
++    if (!nis_scale_passes) {
++      add_effect(GuestOutputPaintEffect::kNisSharpen, nis_size);
++    }
++    add_effect(GuestOutputPaintEffect::kBilinear, std::make_pair(output_width, output_height));
++  }
++
++  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
++      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr) {
++    // EASU and CAS only work well for up to 2x2 upscaling because of how they fetch texels. CAS
++    // is mainly a sharpening filter, its upscaling is limited to 2x2 and bilinear does the rest.
++    std::pair<u32, u32> ffx_last_size(properties.frontbuffer_width, properties.frontbuffer_height);
++    if (config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr &&
++        (ffx_last_size.first < output_width_clamped ||
++         ffx_last_size.second < output_height_clamped)) {
++      // EASU always writes intermediate images and RCAS supports only 1:1.
++      u32 easu_pass_count = 0;
++      while (easu_pass_count < config.GetFsrMaxUpsamplingPasses() &&
++             (ffx_last_size.first < output_width_clamped ||
++              ffx_last_size.second < output_height_clamped)) {
++        ffx_last_size.first = std::min(ffx_last_size.first * u32(2), output_width_clamped);
++        ffx_last_size.second = std::min(ffx_last_size.second * u32(2), output_height_clamped);
++        add_effect(GuestOutputPaintEffect::kFsrEasu, ffx_last_size);
++        ++easu_pass_count;
++      }
++      add_effect(GuestOutputPaintEffect::kFsrRcas, ffx_last_size);
++    } else {
++      const std::pair<u32, u32> pre_cas_size = ffx_last_size;
++      ffx_last_size.first = std::min(ffx_last_size.first * u32(2), output_width);
++      ffx_last_size.second = std::min(ffx_last_size.second * u32(2), output_height);
++      add_effect(ffx_last_size == pre_cas_size ? GuestOutputPaintEffect::kCasSharpen
++                                               : GuestOutputPaintEffect::kCasResample,
++                 ffx_last_size);
++    }
++  }
++
++  std::pair<u32, u32>* last_pre_bilinear_effect_size =
++      flow.effect_count ? &flow.effect_output_sizes[flow.effect_count - 1] : nullptr;
++  if (!last_pre_bilinear_effect_size || last_pre_bilinear_effect_size->first != output_width ||
++      last_pre_bilinear_effect_size->second != output_height) {
++    // The last effect now writes an intermediate image, so its size is clamped to the maximum.
++    if (last_pre_bilinear_effect_size) {
++      // RCAS only works 1:1, so FSR clamps its size itself.
++      REX_ASSERT(!(flow.effects[flow.effect_count - 1] == GuestOutputPaintEffect::kFsrRcas &&
++                   (last_pre_bilinear_effect_size->first > max_rt_width ||
++                    last_pre_bilinear_effect_size->second > max_rt_height)));
++      last_pre_bilinear_effect_size->first =
++          std::min(last_pre_bilinear_effect_size->first, max_rt_width);
++      last_pre_bilinear_effect_size->second =
++          std::min(last_pre_bilinear_effect_size->second, max_rt_height);
++    }
++    add_effect(GuestOutputPaintEffect::kBilinear, std::make_pair(output_width, output_height));
++  }
+ 
+   if (config.GetDither()) {
+-    if (!properties.is_8bpc || output_width != properties.frontbuffer_width ||
+-        output_height != properties.frontbuffer_height) {
+-      flow.effect = GuestOutputPaintEffect::kBilinearDither;
++    GuestOutputPaintEffect& last_effect = flow.effects[flow.effect_count - 1];
++    switch (last_effect) {
++      case GuestOutputPaintEffect::kBilinear:
++        if (!properties.is_8bpc || flow.effect_count > 1 ||
++            output_width != properties.frontbuffer_width ||
++            output_height != properties.frontbuffer_height) {
++          last_effect = GuestOutputPaintEffect::kBilinearDither;
++        }
++        break;
++      case GuestOutputPaintEffect::kCasSharpen:
++        last_effect = GuestOutputPaintEffect::kCasSharpenDither;
++        break;
++      case GuestOutputPaintEffect::kCasResample:
++        last_effect = GuestOutputPaintEffect::kCasResampleDither;
++        break;
++      case GuestOutputPaintEffect::kFsrRcas:
++        last_effect = GuestOutputPaintEffect::kFsrRcasDither;
++        break;
++      default:
++        break;
+     }
+   }
+ 
+-  if (flow.has_effect) {
++#ifndef NDEBUG
++  for (size_t i = 0; i + 1 < flow.effect_count; ++i) {
++    REX_ASSERT(CanGuestOutputPaintEffectBeIntermediate(flow.effects[i]));
++  }
++  REX_ASSERT(CanGuestOutputPaintEffectBeFinal(flow.effects[flow.effect_count - 1]));
++#endif
++
++  {
+     flow.letterbox_clear_rectangle_count = 0;
+     u32 letterbox_mid_top = static_cast<u32>(std::max(flow.output_y, static_cast<i32>(0)));
+     if (letterbox_mid_top) {
+diff --git a/src/gpu/xenos/host/presenter.h b/src/gpu/xenos/host/presenter.h
+index b747426..ba8f746 100644
+--- a/src/gpu/xenos/host/presenter.h
++++ b/src/gpu/xenos/host/presenter.h
+@@ -102,11 +102,65 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+ 
+   class GuestOutputPaintConfig {
+    public:
++    enum class Effect : u8 {
++      kBilinear,
++      kCas,
++      /** FSR 1 upsampling, CAS where nothing is upscaled. */
++      kFsr,
++      /** NVScaler upsampling, NVSharpen where nothing is upscaled. Direct3D 12 only. */
++      kNis,
++    };
++
++    /** Used as a lerp factor. */
++    static constexpr f32 kCasAdditionalSharpnessMin = 0.0f;
++    static constexpr f32 kCasAdditionalSharpnessMax = 1.0f;
++    static constexpr f32 kCasAdditionalSharpnessDefault = 0.0f;
++
++    /** EASU and CAS are designed for scaling by up to 2x2, so bigger factors are chained. */
++    static constexpr u32 kFsrMaxUpscalingPassesMax = 4;
++
++    static constexpr f32 kFsrSharpnessReductionMin = 0.0f;
++    /** Larger values make no visible difference. */
++    static constexpr f32 kFsrSharpnessReductionMax = 2.0f;
++    static constexpr f32 kFsrSharpnessReductionDefault = 0.2f;
++
++    /** NVIDIA's slider: 0 only scales. */
++    static constexpr f32 kNisSharpnessMin = 0.0f;
++    static constexpr f32 kNisSharpnessMax = 1.0f;
++    static constexpr f32 kNisSharpnessDefault = 0.5f;
++
+     bool GetAllowOverscanCutoff() const { return allow_overscan_cutoff_; }
+     void SetAllowOverscanCutoff(bool new_allow_overscan_cutoff) {
+       allow_overscan_cutoff_ = new_allow_overscan_cutoff;
+     }
+ 
++    Effect GetEffect() const { return effect_; }
++    void SetEffect(Effect new_effect) { effect_ = new_effect; }
++
++    /** The setters clamp, and min and max with the constant first also drop NaNs. */
++    f32 GetCasAdditionalSharpness() const { return cas_additional_sharpness_; }
++    void SetCasAdditionalSharpness(f32 value) {
++      cas_additional_sharpness_ = std::min(kCasAdditionalSharpnessMax,
++                                           std::max(kCasAdditionalSharpnessMin, value));
++    }
++
++    u32 GetFsrMaxUpsamplingPasses() const { return fsr_max_upsampling_passes_; }
++    void SetFsrMaxUpsamplingPasses(u32 value) {
++      fsr_max_upsampling_passes_ = std::min(kFsrMaxUpscalingPassesMax, std::max(u32(1), value));
++    }
++
++    /** In stops. */
++    f32 GetFsrSharpnessReduction() const { return fsr_sharpness_reduction_; }
++    void SetFsrSharpnessReduction(f32 value) {
++      fsr_sharpness_reduction_ =
++          std::min(kFsrSharpnessReductionMax, std::max(kFsrSharpnessReductionMin, value));
++    }
++
++    f32 GetNisSharpness() const { return nis_sharpness_; }
++    void SetNisSharpness(f32 value) {
++      nis_sharpness_ = std::min(kNisSharpnessMax, std::max(kNisSharpnessMin, value));
++    }
++
+     /** Dithering removes banding in smooth gradients such as skies at 8bpc host output. */
+     bool GetDither() const { return dither_; }
+     void SetDither(bool new_dither) { dither_ = new_dither; }
+@@ -114,6 +168,11 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+    private:
+     /** Tools must not allow overscan cutoff and must use the bilinear effect to match source. */
+     bool allow_overscan_cutoff_ = false;
++    Effect effect_ = Effect::kBilinear;
++    f32 cas_additional_sharpness_ = kCasAdditionalSharpnessDefault;
++    u32 fsr_max_upsampling_passes_ = kFsrMaxUpscalingPassesMax;
++    f32 fsr_sharpness_reduction_ = kFsrSharpnessReductionDefault;
++    f32 nis_sharpness_ = kNisSharpnessDefault;
+     bool dither_ = false;
+   };
+ 
+@@ -228,10 +287,53 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+   enum class GuestOutputPaintEffect : u8 {
+     kBilinear,
+     kBilinearDither,
++    kCasSharpen,
++    kCasSharpenDither,
++    kCasResample,
++    kCasResampleDither,
++    kFsrEasu,
++    kFsrRcas,
++    kFsrRcasDither,
++    /** Compute shaders writing an intermediate image through a UAV. */
++    kNisScale,
++    kNisSharpen,
+ 
+     kCount,
+   };
+ 
++  static constexpr bool CanGuestOutputPaintEffectBeIntermediate(GuestOutputPaintEffect effect) {
++    switch (effect) {
++      /** Dithering is never done in intermediate passes, later passes could take it for detail. */
++      case GuestOutputPaintEffect::kBilinear:
++      case GuestOutputPaintEffect::kBilinearDither:
++      case GuestOutputPaintEffect::kCasSharpenDither:
++      case GuestOutputPaintEffect::kCasResampleDither:
++      case GuestOutputPaintEffect::kFsrRcasDither:
++        return false;
++      default:
++        return true;
++    }
++  }
++
++  static constexpr bool CanGuestOutputPaintEffectBeFinal(GuestOutputPaintEffect effect) {
++    switch (effect) {
++      case GuestOutputPaintEffect::kFsrEasu:
++      case GuestOutputPaintEffect::kNisScale:
++      case GuestOutputPaintEffect::kNisSharpen:
++        return false;
++      default:
++        return true;
++    }
++  }
++
++  /**
++   * The longest chain is the EASU passes, RCAS and bilinear, when upscaling by more than
++   * 2^kFsrMaxUpscalingPassesMax along an axis. NIS is the NVScaler passes or one NVSharpen, then
++   * bilinear.
++   */
++  static constexpr size_t kMaxGuestOutputPaintEffects =
++      GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax + 2;
++
+   struct GuestOutputPaintFlow {
+     static constexpr size_t kMaxClearRectangles = 4;
+ 
+@@ -244,33 +346,126 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+ 
+     GuestOutputProperties properties;
+ 
+-    /** False means the guest output is not displayed. */
+-    bool has_effect;
+-    GuestOutputPaintEffect effect;
+-    std::pair<u32, u32> effect_output_size;
++    /** Zero means the guest output is not displayed. */
++    size_t effect_count;
++    std::array<GuestOutputPaintEffect, kMaxGuestOutputPaintEffects> effects;
++    std::array<std::pair<u32, u32>, kMaxGuestOutputPaintEffects> effect_output_sizes;
+ 
+     /** Offset of the final draw rectangle in the host window, with letterboxing. */
+     i32 output_x;
+     i32 output_y;
+ 
+-    /** Letterbox rectangles around the guest output, valid when has_effect is true. */
++    /** Letterbox rectangles around the guest output, valid when effect_count is not zero. */
+     size_t letterbox_clear_rectangle_count;
+     std::array<ClearRectangle, kMaxClearRectangles> letterbox_clear_rectangles;
++
++    void GetEffectInputSize(size_t effect_index, u32& width_out, u32& height_out) const {
++      REX_ASSERT(effect_index < effect_count);
++      if (!effect_index) {
++        width_out = properties.frontbuffer_width;
++        height_out = properties.frontbuffer_height;
++        return;
++      }
++      width_out = effect_output_sizes[effect_index - 1].first;
++      height_out = effect_output_sizes[effect_index - 1].second;
++    }
++
++    void GetEffectOutputOffset(size_t effect_index, i32& x_out, i32& y_out) const {
++      REX_ASSERT(effect_index < effect_count);
++      if (effect_index + 1 < effect_count) {
++        x_out = 0;
++        y_out = 0;
++        return;
++      }
++      x_out = output_x;
++      y_out = output_y;
++    }
+   };
+ 
+   struct BilinearConstants {
+     i32 output_offset[2];
+     f32 output_size_inv[2];
+ 
+-    void Initialize(const GuestOutputPaintFlow& flow) {
+-      output_offset[0] = flow.output_x;
+-      output_offset[1] = flow.output_y;
+-      const std::pair<u32, u32>& output_size = flow.effect_output_size;
++    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index) {
++      flow.GetEffectOutputOffset(effect_index, output_offset[0], output_offset[1]);
++      const std::pair<u32, u32>& output_size = flow.effect_output_sizes[effect_index];
+       output_size_inv[0] = 1.0f / static_cast<f32>(output_size.first);
+       output_size_inv[1] = 1.0f / static_cast<f32>(output_size.second);
+     }
+   };
+ 
++  /** CasSetup const1.x. */
++  static constexpr f32 CalculateCasPostSetupSharpness(f32 sharpness) {
++    return -1.0f / (8.0f - 3.0f * sharpness);
++  }
++
++  struct CasSharpenConstants {
++    i32 output_offset[2];
++    f32 sharpness_post_setup;
++
++    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index,
++                    const GuestOutputPaintConfig& config) {
++      flow.GetEffectOutputOffset(effect_index, output_offset[0], output_offset[1]);
++      sharpness_post_setup = CalculateCasPostSetupSharpness(config.GetCasAdditionalSharpness());
++    }
++  };
++
++  struct CasResampleConstants {
++    i32 output_offset[2];
++    /** Input size divided by output size. */
++    f32 input_output_size_ratio[2];
++    f32 sharpness_post_setup;
++
++    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index,
++                    const GuestOutputPaintConfig& config) {
++      flow.GetEffectOutputOffset(effect_index, output_offset[0], output_offset[1]);
++      u32 input_width, input_height;
++      flow.GetEffectInputSize(effect_index, input_width, input_height);
++      const std::pair<u32, u32>& output_size = flow.effect_output_sizes[effect_index];
++      input_output_size_ratio[0] = static_cast<f32>(input_width) / static_cast<f32>(output_size.first);
++      input_output_size_ratio[1] =
++          static_cast<f32>(input_height) / static_cast<f32>(output_size.second);
++      sharpness_post_setup = CalculateCasPostSetupSharpness(config.GetCasAdditionalSharpness());
++    }
++  };
++
++  /** No output offset, EASU always writes an intermediate image. */
++  struct FsrEasuConstants {
++    f32 input_output_size_ratio[2];
++    f32 input_size_inv[2];
++
++    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index) {
++      u32 input_width, input_height;
++      flow.GetEffectInputSize(effect_index, input_width, input_height);
++      const std::pair<u32, u32>& output_size = flow.effect_output_sizes[effect_index];
++      input_output_size_ratio[0] = static_cast<f32>(input_width) / static_cast<f32>(output_size.first);
++      input_output_size_ratio[1] =
++          static_cast<f32>(input_height) / static_cast<f32>(output_size.second);
++      input_size_inv[0] = 1.0f / static_cast<f32>(input_width);
++      input_size_inv[1] = 1.0f / static_cast<f32>(input_height);
++    }
++  };
++
++  struct FsrRcasConstants {
++    i32 output_offset[2];
++    f32 sharpness_post_setup;
++
++    /** FsrRcasCon const0.x. */
++    static f32 CalculatePostSetupSharpness(f32 sharpness_reduction_stops) {
++      return std::exp2f(-sharpness_reduction_stops);
++    }
++
++    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index,
++                    const GuestOutputPaintConfig& config) {
++      flow.GetEffectOutputOffset(effect_index, output_offset[0], output_offset[1]);
++      sharpness_post_setup = CalculatePostSetupSharpness(config.GetFsrSharpnessReduction());
++    }
++  };
++
++  /** Logs the input, output and swap chain sizes and the effects when they change. */
++  static void LogGuestOutputPaintFlow(const GuestOutputPaintFlow& flow, u32 swap_chain_width,
++                                      u32 swap_chain_height);
++
+   explicit Presenter(HostGPULossCallback host_gpu_loss_callback,
+                      const XenosGraphicsDriverBase& driver)
+       : host_gpu_loss_callback_(std::move(host_gpu_loss_callback)), driver_(driver) {}
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 3669977..ebced2b 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -28,6 +28,19 @@ class XenosSettings : public SettingOwner {
+               kNoSave);
+   REX_SETTING(i32, present_safe_area_x, 90, "Horizontal title safe area percent", Range{50, 100});
+   REX_SETTING(i32, present_safe_area_y, 90, "Vertical title safe area percent", Range{50, 100});
++  REX_SETTING(std::string, present_effect, "bilinear",
++              "Guest output effect: bilinear, cas (AMD CAS), fsr (AMD FSR 1) or nis (NVIDIA Image "
++              "Scaling, Direct3D 12 only)",
++              Allowed("bilinear", "cas", "fsr", "nis"), kRequiresRestart);
++  REX_SETTING(f64, present_cas_additional_sharpness, 0.0, "Additional CAS sharpness",
++              Range{0.0, 1.0}, kRequiresRestart);
++  REX_SETTING(i32, present_fsr_max_upsampling_passes, 4,
++              "Most chained FSR EASU passes when upscaling by more than 2x", Range{1, 4},
++              kRequiresRestart);
++  REX_SETTING(f64, present_fsr_sharpness_reduction, 0.2, "FSR RCAS sharpness reduction in stops",
++              Range{0.0, 2.0}, kRequiresRestart);
++  REX_SETTING(f64, present_nis_sharpness, 0.5, "NVIDIA Image Scaling sharpness", Range{0.0, 1.0},
++              kRequiresRestart);
+   REX_SETTING(bool, present_dither, false, "Dither when presenting to an 8 bit swap chain");
+   REX_SETTING(bool, present_allow_overscan_cutoff, false, "Allow cutting off overscan");
+   REX_SETTING(std::string, readback_resolve, "none",

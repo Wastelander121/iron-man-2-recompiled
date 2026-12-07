@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <string>
 
-#include <rex/cvar.h>
+#include "settings_fixture.h"
 
 #include "guest_fixture.h"
 #include "skip_intro.h"
@@ -196,7 +196,7 @@ Request PlayMovie(GuestMemory& memory) {
 }
 
 void SetSkipIntro(bool on) {
-  rex::cvar::SetFlagByName(kSkipIntroSetting, on ? "true" : "false");
+  im2_test::SetFlag(kSkipIntroSetting, on ? "true" : "false");
 }
 
 void TestOffRunsTheGamesPlay(GuestMemory& memory) {
@@ -280,7 +280,7 @@ int main() {
   memory.SetFunction(kMoviePlay, sub_82306688);
 
   LogSkipIntroState();
-  EXPECT(rex::cvar::GetFlagByName(kSkipIntroSetting) == "false");
+  EXPECT(im2_test::GetFlag(kSkipIntroSetting) == "false");
   TestOffRunsTheGamesPlay(memory);
   TestOnSkipsTheBootLogos(memory);
   TestOnKeepsEveryOtherMovie(memory);

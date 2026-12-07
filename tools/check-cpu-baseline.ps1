@@ -7,7 +7,7 @@
   reported as unexplained, and -Strict makes it fail. Symbols come from the PDB the binary points to, when llvm-symbolizer can read it;
   without symbols every hit is unexplained.
 .EXAMPLE
-  .\tools\check-cpu-baseline.ps1 -Binary tools\rexglue\win-amd64\bin\rexruntimerd.dll -Strict
+  .\tools\check-cpu-baseline.ps1 -Binary tools\rexglue\win-amd64\bin\rexkernelrd.dll -Strict
 #>
 param([string]$Binary, [switch]$Strict, [int]$TimeoutSeconds = 240)
 $ErrorActionPreference = 'Stop'

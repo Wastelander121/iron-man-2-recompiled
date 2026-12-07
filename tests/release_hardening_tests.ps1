@@ -27,16 +27,60 @@ $config = [IO.File]::ReadAllText((Join-Path $script:Root 'src\update_config.cpp'
 foreach ($suffix in '-windows-x64.zip', '-windows-x64.zip.sha256', '-x86_64.AppImage', '-x86_64.AppImage.sha256') {
     Assert-Check ($config.Contains("`"IronMan2Recompiled-v`" + version.CoreString() + `"$suffix`"")) "the updater looks for the name ending $suffix"
 }
-Assert-Check ($config -match 'required_staged_files = \{"iron_man_2.exe",\s*"rexruntime.dll", "rexgpu-xenos.dll"\}') 'the updater requires the executable and the Release runtime'
-foreach ($leaf in 'iron_man_2.exe', 'rexruntime.dll', 'rexgpu-xenos.dll', 'trg-updater.exe') {
-    Assert-Check ($script:ReleaseRootFiles -contains $leaf) "the package carries $leaf"
+
+# ---- one module list for build, staging, package, scanner and updater
+$modules = @($script:ReleaseRuntimeModules)
+$omits = @(Get-RuntimeBaselineList 'SDK_RELEASE_OMITS')
+$fromBaseline = @(Get-RuntimeBaselineList 'SDK_WINDOWS_MODULES' | Where-Object { $omits -notcontains $_ } | ForEach-Object { "$_.dll" })
+Assert-Check (Test-RuntimeModular) 'the active stack is the modular runtime'
+Assert-Check ($modules.Count -gt 2 -and ($modules -join ',') -ceq ($fromBaseline -join ',')) "the release modules are the baseline list, in order: $($modules -join ', ')"
+Assert-Check (($modules -join ',') -ceq (@(Get-RuntimeDllNames 'Release') -join ',')) 'staging and the package use the same names'
+foreach ($required in 'rexgpu-xenos-d3d12.dll', 'rexgpu-xenos-vulkan.dll', 'rexgpu-xenos-null.dll', 'rexkernel.dll', 'SDL3.dll') {
+    Assert-Check ($modules -contains $required) "the package carries $required"
 }
+foreach ($leaf in @('iron_man_2.exe', 'trg-updater.exe', $RuntimeStampName) + $modules) {
+    Assert-Check ($script:ReleaseRootFiles -contains $leaf) "the package requires $leaf"
+}
+foreach ($old in 'rexruntime.dll', 'rexgpu-xenos.dll', 'rexruntimerd.dll', 'rexgpu-xenosrd.dll', 'rexbaserd.dll', 'SDL3rd.dll', 'rexkerneld.dll') {
+    Assert-Check ($script:ReleaseRootFiles -notcontains $old -and $script:ReleaseForbiddenNames -contains $old) "the package refuses $old"
+}
+$sdkCmake = [IO.File]::ReadAllText((Join-Path $script:Root 'cmake\Sdk.cmake'))
+Assert-Check ($sdkCmake.Contains('SDK_WINDOWS_MODULES') -and $sdkCmake.Contains('SDK_RELEASE_OMITS') -and $sdkCmake.Contains('IM2_RELEASE_RUNTIME_DLLS')) 'CMake builds the module list from baseline.env'
+Assert-Check ($cmakeText -match 'IM2_RELEASE_RUNTIME_DLLS=\\"\$\{_im2_release_dlls\}\\"') 'the updater is compiled with that list'
+Assert-Check ($config.Contains('ReleaseRuntimeModules()') -and $config.Contains('RuntimePackageProblem(') -and $config.Contains('config.retired_files = RetiredRuntimeFiles()')) 'the updater requires and checks every module'
+Assert-Check ($config -match 'required_staged_files = \{std::string\(kProgramName\), "trg-updater.exe", std::string\(kRuntimeStampName\)\}') 'the updater requires the program, the helper and the runtime stamp'
+$packageCpp = [IO.File]::ReadAllText((Join-Path $script:Root 'src\runtime_package.cpp'))
+$retiredText = ($script:ReleaseRetiredFiles | ForEach-Object { "`"$_`"" }) -join ', '
+Assert-Check ($packageCpp.Contains("return {$retiredText};")) "the updater and the scanner retire the same files: $retiredText"
+$packageScript = [IO.File]::ReadAllText((Join-Path $script:Tools 'package-release.ps1'))
+Assert-Check ($packageScript.Contains('$script:ReleaseRuntimeModules') -and $packageScript.Contains('$RuntimeStampName') -and $packageScript -notmatch "'rexruntime\.dll'|'rexgpu-xenos\.dll'") 'packaging takes the module list from release-check.ps1 and ships the stamp'
+Assert-Check ($packageScript.Contains("Join-Path `$Root 'tools\rexglue\win-amd64'")) 'packaging reads the installed Windows SDK by default'
 foreach ($good in $win.Asset, $win.Sidecar, $lin.Asset, $lin.Sidecar) { Assert-Check (Test-ReleaseAssetName $good) "a release name is accepted: $good" }
 foreach ($bad in '', 'x.zip', '..\IronMan2Recompiled-v0.0.1-windows-x64.zip', 'IronMan2Recompiled-v1.2-windows-x64.zip', 'IronMan2Recompiled-v1.2.3-windows-x64.zip.exe', 'Other-v1.2.3-windows-x64.zip', 'IronMan2Recompiled-v1.2.3-windows-x64.zip.sha256.bak', 'IronMan2Recompiled-v1.2.3-WINDOWS-x64.zip') {
     Assert-Check (-not (Test-ReleaseAssetName $bad)) "a foreign name is refused: '$bad'"
 }
 Assert-Throws { Get-ReleaseNames '1.2' 'windows' } 'Not a release version' 'a malformed version is refused'
 Assert-Throws { Get-ReleaseNames $version 'macos' } 'Unsupported' 'an unknown platform is refused'
+
+# ---- license notices for the runtime that ships
+$thirdParty = [IO.File]::ReadAllText((Join-Path $script:Root 'packaging\licenses\THIRD-PARTY-LICENSES.txt'))
+$thirdPartyLinux = [IO.File]::ReadAllText((Join-Path $script:Root 'packaging\licenses\THIRD-PARTY-LICENSES-LINUX.txt'))
+$sdkVersion = (Read-RuntimeBaseline)['SDK_VERSION']
+Assert-Check ($thirdParty.Contains("ReXGlue SDK $sdkVersion") -and $thirdPartyLinux.Contains("ReXGlue SDK $sdkVersion")) "the notices name the SDK version that ships ($sdkVersion)"
+Assert-Check (-not $thirdParty.Contains('0.10.0') -and -not $thirdPartyLinux.Contains('0.10.0')) 'the notices no longer describe the v0.10.0 runtime'
+foreach ($module in $modules) { Assert-Check ($thirdParty.Contains($module)) "the notices list $module" }
+foreach ($component in 'ExCrypt', 'SHA-2 by Brian Gladman', 'TLSF', 'Dear ImGui fonts: ProggyClean', 'glslang', 'Vulkan Memory Allocator', 'Vulkan-Headers', 'FFmpeg', 'libmspack',
+        'GNU Lesser General Public License version 2.1', 'SDL3', 'Dear ImGui', 'spdlog', 'toml++', 'SIMDe', 'xxHash', 'NVIDIA Image Scaling SDK', 'AMD FidelityFX') {
+    Assert-Check ($thirdParty.Contains("`n$component")) "the notices carry $component"
+}
+foreach ($gone in 'o1heap', 'utfcpp', 'disruptorplus', 'TinySHA1', 'cppDES', 'aes_128', 'Stephan Brumme', 'librexruntime.so', 'librexgpu-xenos.so') {
+    Assert-Check (-not $thirdParty.Contains($gone) -and -not $thirdPartyLinux.Contains($gone)) "the notices drop $gone, which the runtime no longer contains"
+}
+$sdkLicense = Join-Path $script:Root 'tools\rexglue\win-amd64\licenses\LICENSE'
+if (Test-Path -LiteralPath $sdkLicense -PathType Leaf) {
+    $shipped = [IO.File]::ReadAllText((Join-Path $script:Root 'packaging\licenses\ReXGlue-LICENSE.txt')).Replace("`r`n", "`n").TrimEnd()
+    Assert-Check ($shipped -ceq ([IO.File]::ReadAllText($sdkLicense).Replace("`r`n", "`n").TrimEnd())) 'ReXGlue-LICENSE.txt is the license of the installed SDK'
+} else { Write-Host 'NOT RUN: the installed SDK license is absent, so ReXGlue-LICENSE.txt was not compared.' }
 
 # ---- the Linux packaging script, by inspection (it is not run here)
 $linuxScript = [IO.File]::ReadAllText((Join-Path $script:Tools 'package-linux.sh'))
@@ -56,10 +100,25 @@ foreach ($ignoredPath in 'dist/x.zip', 'out/test-history/timings.json') {
 }
 
 # ---- fixtures
-function New-Pe([string]$Path) { Write-TestBytes $Path ([byte[]](0x4D, 0x5A, 0x90, 0x00) + [byte[]](1..80)) }
+function New-Pe([string]$Path, [string]$Text = '') { Write-TestBytes $Path ([byte[]](0x4D, 0x5A, 0x90, 0x00) + [byte[]](1..80) + [Text.Encoding]::ASCII.GetBytes($Text)) }
+
+$fingerprint = Get-TextSha256 'synthetic runtime inputs'
+
+# A runtime stamp as tools/rexruntime-patch.ps1 writes it, recording the modules found in $Folder.
+function Write-FixtureStamp([string]$Folder, [string]$Fingerprint = $fingerprint) {
+    $lines = @('sdk_version=0.13.1', "sdk_commit=$('a' * 40)", "inputs_sha256=$Fingerprint", 'patches=0001-fixture.patch')
+    foreach ($module in $modules) {
+        $path = Join-Path $Folder $module
+        if (Test-Path -LiteralPath $path -PathType Leaf) { $lines += "$(Get-FileSha256 $path)  bin/$module" }
+    }
+    Write-TestFile (Join-Path $Folder $RuntimeStampName) (($lines -join "`n") + "`n")
+}
 
 function New-GoodFolder([string]$Folder) {
-    foreach ($leaf in 'iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexgpu-xenos.dll') { New-Pe (Join-Path $Folder $leaf) }
+    New-Pe (Join-Path $Folder 'iron_man_2.exe') "program built against $fingerprint"
+    New-Pe (Join-Path $Folder 'trg-updater.exe') 'update helper'
+    foreach ($module in $modules) { New-Pe (Join-Path $Folder $module) "patched $module" }
+    Write-FixtureStamp $Folder
     Write-TestFile (Join-Path $Folder 'README.txt') "Readme`r`n"
     Write-TestFile (Join-Path $Folder 'LICENSE') 'license'
     foreach ($leaf in $script:ReleaseLicenseFiles) { Write-TestFile (Join-Path $Folder "licenses\$leaf") 'notice' }
@@ -98,6 +157,36 @@ Use-Scratch {
     Assert-Check ((Get-Problems $folder).Count -eq 0) "a clean package has no problems: $((Get-Problems $folder) -join '|')"
 }
 
+# ---- modular staging: the build folder receives exactly the Release modules and the stamp, as packaging copies them
+Use-Scratch {
+    param($scratch)
+    $sdk = Join-Path $scratch 'sdk'
+    $build = Join-Path $scratch 'build'
+    New-Pe (Join-Path $build 'iron_man_2.exe') "program built against $fingerprint"
+    foreach ($module in $modules) { New-Pe (Join-Path $sdk "bin\$module") "patched $module" }
+    New-Pe (Join-Path $sdk 'bin\rexbaserd.dll') 'development build'
+    Copy-Item -LiteralPath (Join-Path $sdk 'bin') -Destination (Join-Path $scratch 'stamped') -Recurse
+    Write-FixtureStamp (Join-Path $scratch 'stamped')
+    Copy-Item -LiteralPath (Join-Path $scratch "stamped\$RuntimeStampName") -Destination $sdk
+    Assert-Check (@(Test-StagedRuntime $sdk $build 'Release').Count -gt 0) 'an unstaged build folder is reported'
+    Sync-StagedRuntime $sdk $build 'Release'
+    Assert-Check (@(Test-StagedRuntime $sdk $build 'Release').Count -eq 0) "staging copies every Release module and the stamp: $((Test-StagedRuntime $sdk $build 'Release') -join '|')"
+    $staged = @(Get-ChildItem -LiteralPath $build -File | ForEach-Object Name | Sort-Object)
+    $expected = @(@('iron_man_2.exe', $RuntimeStampName) + $modules | Sort-Object)
+    Assert-Check (($staged -join ',') -ceq ($expected -join ',')) "the build folder holds exactly the program, the modules and the stamp: $($staged -join ', ')"
+    New-Pe (Join-Path $build 'rexgpu-xenos-vulkanrd.dll') 'development build'
+    Assert-Check ((@(Test-StagedRuntime $sdk $build 'Release') -join '|') -match 'rexgpu-xenos-vulkanrd.dll \(RelWithDebInfo\).*mixed configuration') 'a development module beside the Release build is a mixed configuration'
+    Remove-Item -LiteralPath (Join-Path $build 'rexgpu-xenos-vulkanrd.dll')
+
+    $package = Join-Path $scratch 'pkg'
+    [IO.Directory]::CreateDirectory($package) | Out-Null
+    foreach ($leaf in @('iron_man_2.exe', $RuntimeStampName) + $modules) { Copy-Item -LiteralPath (Join-Path $build $leaf) -Destination $package }
+    New-Pe (Join-Path $package 'trg-updater.exe') 'update helper'
+    Write-TestFile (Join-Path $package 'README.txt') "Readme`r`n"
+    foreach ($leaf in $script:ReleaseLicenseFiles) { Write-TestFile (Join-Path $package "licenses\$leaf") 'notice' }
+    Assert-Check ((Get-Problems $package).Count -eq 0) "a package made from the staged build is clean: $((Get-Problems $package) -join '|')"
+}
+
 Test-Rejected 'a game folder' { param($f) Write-TestFile (Join-Path $f 'game\xex\default.xex') 'x' } 'forbidden name: game|forbidden file type: game\\xex\\default.xex'
 Test-Rejected 'user data' { param($f) Write-TestFile (Join-Path $f 'user_data\saves\a.sav') 'x' } 'forbidden name: user_data'
 Test-Rejected 'logs' { param($f) Write-TestFile (Join-Path $f 'logs\session.log') 'x' } 'forbidden name: logs'
@@ -114,10 +203,22 @@ Test-Rejected 'a stray folder' { param($f) Write-TestFile (Join-Path $f 'extra\a
 Test-Rejected 'a stray license' { param($f) Write-TestFile (Join-Path $f 'licenses\other.txt') 'x' } 'unexpected item: licenses\\other.txt'
 Test-Rejected 'an odd asset type' { param($f) Write-TestFile (Join-Path $f 'assets\tool.bat') 'x' } 'unexpected asset type'
 Test-Rejected 'a missing executable' { param($f) Remove-Item -LiteralPath (Join-Path $f 'iron_man_2.exe') } 'missing: iron_man_2.exe'
-Test-Rejected 'a missing runtime' { param($f) Remove-Item -LiteralPath (Join-Path $f 'rexruntime.dll') } 'missing: rexruntime.dll'
+Test-Rejected 'a development module' { param($f) New-Pe (Join-Path $f 'rexkernelrd.dll') } 'forbidden name: rexkernelrd.dll'
+Test-Rejected 'a debug module' { param($f) New-Pe (Join-Path $f 'SDL3d.dll') } 'forbidden name: SDL3d.dll'
+Test-Rejected 'the v0.10 runtime beside the modules' { param($f) New-Pe (Join-Path $f 'rexruntime.dll') } 'forbidden name: rexruntime.dll'
+Test-Rejected 'the v0.10 GPU plugin beside the modules' { param($f) New-Pe (Join-Path $f 'rexgpu-xenos.dll') } 'forbidden name: rexgpu-xenos.dll'
+Test-Rejected 'a library the runtime does not use' { param($f) New-Pe (Join-Path $f 'extra.dll') } 'unexpected file: extra.dll'
+Test-Rejected 'a missing module' { param($f) Remove-Item -LiteralPath (Join-Path $f 'rexkernel.dll') } 'missing: rexkernel.dll'
+Test-Rejected 'a missing GPU plugin' { param($f) Remove-Item -LiteralPath (Join-Path $f 'rexgpu-xenos-vulkan.dll') } 'missing: rexgpu-xenos-vulkan.dll'
+Test-Rejected 'a missing runtime stamp' { param($f) Remove-Item -LiteralPath (Join-Path $f $RuntimeStampName) } "missing: $([regex]::Escape($RuntimeStampName))"
+Test-Rejected 'a damaged runtime stamp' { param($f) Write-TestFile (Join-Path $f $RuntimeStampName) "sdk_version=0.13.1`n" } 'is damaged'
+Test-Rejected 'a stale module' { param($f) New-Pe (Join-Path $f 'rexgpu.dll') 'an older patched rexgpu.dll' } 'rexgpu.dll is not the library'
+Test-Rejected 'a stock module' { param($f) New-Pe (Join-Path $f 'rexkernel.dll') 'stock rexkernel.dll' } 'rexkernel.dll is not the library'
+Test-Rejected 'a module the stamp does not record' { param($f) $s = Join-Path $f $RuntimeStampName; Write-TestFile $s (([IO.File]::ReadAllText($s)) -replace '(?m)^.*  bin/rexxam\.dll\n', '') } 'does not record rexxam.dll'
+Test-Rejected 'an incompatible runtime' { param($f) Write-FixtureStamp $f (Get-TextSha256 'other runtime inputs') } 'iron_man_2.exe was not built against the runtime'
 Test-Rejected 'a missing license' { param($f) Remove-Item -LiteralPath (Join-Path $f 'licenses\ReXGlue-LICENSE.txt') } 'missing: licenses\\ReXGlue-LICENSE.txt'
-Test-Rejected 'an empty runtime' { param($f) Write-TestBytes (Join-Path $f 'rexgpu-xenos.dll') ([byte[]]@()) } 'empty: rexgpu-xenos.dll'
-Test-Rejected 'a runtime that is not a Windows executable' { param($f) Write-TestFile (Join-Path $f 'rexruntime.dll') ('text ' * 30) } 'not a Windows executable: rexruntime.dll'
+Test-Rejected 'an empty module' { param($f) Write-TestBytes (Join-Path $f 'rexgpu-xenos-d3d12.dll') ([byte[]]@()) } 'empty: rexgpu-xenos-d3d12.dll'
+Test-Rejected 'a module that is not a Windows executable' { param($f) Write-TestFile (Join-Path $f 'rexbase.dll') ('text ' * 30) } 'not a Windows executable: rexbase.dll'
 Test-Rejected 'a local path in ASCII' { param($f) Write-TestFile (Join-Path $f 'README.txt') 'built at C:\Fixture\Secret\build' } 'local path in file: README.txt'
 Test-Rejected 'a local path in UTF-16' { param($f) [IO.File]::WriteAllBytes((Join-Path $f 'iron_man_2.exe'), [byte[]](0x4D, 0x5A, 0, 0) + [Text.Encoding]::Unicode.GetBytes('x C:\Fixture\Secret\ y')) } 'local path in file: iron_man_2.exe'
 Test-Rejected 'a local path with forward slashes' { param($f) Write-TestFile (Join-Path $f 'README.txt') 'C:/fixture/secret/x' } 'local path in file: README.txt'

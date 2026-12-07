@@ -1,0 +1,196 @@
+# Headless tests
+
+`tools\test.ps1` builds and runs focused headless test groups. No test opens a window, starts the game or uses a real device unless stated.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test.ps1 -Group CrashDiagnostics
+```
+
+The groups `Installer`, `InstallBuildDiagnostics`, `Icons`, `OfflineSave`, `RuntimeMemory`, `GpuStability`, `AudioXma`, `CrashDiagnostics`, `CpuRuntime`, `GpuPerformance`, `DisplayTiming`, `InputController`, `LauncherParity`, `LauncherRobustness`, `SavesProfilesAchievements`, `UpdaterHardening`, `BugReportFeedback`, `LinuxVulkanParity`, `BuildTestReleaseHardening` and `AdvancedGraphics` use `out\build\win-amd64-tests` by default, separate from the game build; `-BuildDir` overrides it. The script loads Visual Studio with Clang, configures the folder when needed and builds the group's tests incrementally before running them. Groups that use the runtime also check the installed runtime and copy its DLLs next to the tests.
+
+## Groups
+
+### Media
+
+`-Group Media -Iso <file>` verifies the media identity read-only.
+
+### InstallBuildDiagnostics
+
+Runs only in temporary folders, with synthetic media. Covers:
+
+- recognition of XDVDFS images, extracted folders, XEX, XEXP, STFS packages (CON, LIVE and PIRS, including Title Updates and DLC), and unknown and truncated files;
+- reading XEX, PE, imports and ordinals, and classifying the version;
+- the locators of the functions used by the frame rate, Skip Intro and ultrawide hooks;
+- blocking unknown versions before copying;
+- read, write, flush, rename and verification failures with the previous game left intact;
+- case collisions, the lock shared with the updater, and the report's limits and privacy.
+
+With `game/xex/default.xex` present, it also checks read-only that every locator finds the supported version.
+
+### Runtime
+
+`-Group Runtime` checks the SDK patch order and the installed runtime.
+
+### ReXGlueSdkMigration
+
+`-Group ReXGlueSdkMigration` (or `-Lote17_5`) checks, by reading files only, the ReXGlue v0.13.1 stack: the active selector, the baseline, the modular runtime layout, the order of the Windows and Linux series, the decision recorded for each v0.10 patch (matched to the carried patch by name), every patch added afterwards, and the spatial upscaler patches. It does not validate the host port or any build. The same group also runs the settings infrastructure checks (registration, duplicates, aliases, defaults, persistence), the achievement toast decision path and the save persistence tests on the real v0.13.1 runtime. The decisions are in [rexglue-v0.13-migration-ledger.md](rexglue-v0.13-migration-ledger.md).
+
+### CpuRuntime
+
+Tests the guest clock, the timer queue, waits, guest interrupt locks, MMIO, WAIT_REG_MEM, fences and vblank on the installed runtime, recompiles PowerPC fixtures with the installed `rexglue`, and checks the patch series and the generated sources.
+
+### GpuPerformance
+
+Without a window or graphics device, tests the GPU helpers of the installed plugin:
+
+- bulk register writes, unchanged constants, valid pages of shared memory, dirty EDRAM tiles and stencil bits;
+- draw and sampler memos, deferred resolve writeback;
+- the bounded D3D12 submission queue with fences and device loss.
+
+It also checks the default values and sources of the GPU options, the patch series and ThinLTO/PGO, and prints informational microbenchmarks.
+
+### DisplayTiming
+
+Without a window or graphics device, tests:
+
+- the guest vblank cadence from 15 to 240 FPS with delays, stalls and sleeps;
+- the D3D12 swap chain frame latency;
+- the presenter's letterbox/pillarbox fit at 4:3, 16:10, 16:9, 21:9 and 32:9;
+- the Vulkan presentation modes for VSync;
+- the experimental frame rate option with the host limiter;
+- the real recompiled functions of the D3D flip callback (under the frame rate hook) and of the game's frame timer;
+- the game's aspect, projection (Hor+ with a fixed vertical FOV) and EDRAM tile rules on the `default.xex` image in `game/analysis` (15 to 240 FPS, stalls and pause; aspect from 4:3 to 32:9);
+- the functions observed by the ultrawide diagnostics;
+- the independence of the window, resolution, internal resolution, aspect and presentation options;
+- the runtime and plugin defaults and the patch series;
+- with the SDK draw utilities, internal resolution at 100%, 75% and 50% at scales 1x to 4x (EDRAM size and scaled resolve buffers, viewport, scissor and half texel, extents, tiles and guest memory of resolves, pitch, mips and texture alignment);
+- deduplication and overlap of EDRAM in the render target diagnostics.
+
+### InputController
+
+Without a window or real devices, tests keyboard remapping and conflicts, option persistence in a temporary folder, Xbox and PlayStation button names, the cursor, focus, the optional SDL controller database and logging of unrecognized devices, controller assignment, rumble (including with several controllers), InputSystem hotplug with simulated drivers, reading the launcher's controllers through the runtime's SDL, and the patch series. On Linux it also navigates the launcher with SDL virtual controllers (Xbox, DualShock 4, DualSense, hotplug, several controllers, dead zones and mapping precedence). Requires the TRG checkout.
+
+### LauncherParity
+
+Without a window or network access, tests the real launcher:
+
+- page order and icons;
+- keyboard, mouse and controller navigation (focus order, links, PLAY, key capture and restored focus);
+- the Play gate, Save, Ctrl+S, Quit and the dialogs;
+- the Play, Achievements and Bug Report pages, and the About links and folders through simulated calls;
+- sizes at 100%, 150% and 225%, and fitting the game window;
+- the Portuguese translations and persistence in a temporary folder;
+- graphics card identity (including identical cards and the real adapter query);
+- Render resolution limits and the conversion of 8x settings;
+- FPS with synthetic time, the title, the counter and the F2 key;
+- Skip intro on the real recompiled functions of the game's video player.
+
+Requires the TRG checkout and the generated sources.
+
+### LauncherRobustness
+
+Without a window, tests:
+
+- the launcher's 60 FPS pacing on 60 to 240 Hz monitors (absolute deadlines, stalls, minimized window and idle mode) and UI loop performance samples;
+- showing the window with the first frame on Windows and Linux, and the position applied before it;
+- background graphics card detection (slow detection, stale result discarded, list kept, failure, shutdown during detection and several threads);
+- graphics failure messages and clearing the chosen card in a temporary folder;
+- monitor refresh (order, primary, resolution, DPI, desktop area, disconnection and identical monitors);
+- the saved window position (negative coordinates, disconnected monitor and extreme values);
+- releasing launcher textures after the frame that uses them;
+- DPI, F11, the controller and the launcher lifecycle, plus the patch series and the installed runtime.
+
+### SavesProfilesAchievements
+
+Without a window, only in temporary folders with synthetic saves, tests:
+
+- creating, re-reading byte for byte and replacing saves through the installed runtime's content and file functions;
+- real faults produced by the operating system against the runtime's `ContentManager` (patch 0191): a refused write (a byte-range lock on Windows, a file size limit on POSIX), a flush refused at `XamContentClose` (a read-only or unreadable new file), a set-aside copy that cannot be discarded or renamed, and a header that cannot be replaced. Each case checks that the fault was hit, that the close reports `ERROR_FUNCTION_FAILED` or the creation is refused, that the previous save has the same SHA-256 afterwards, that nothing stays set aside, that other saves and the achievement store are unchanged and that a retry saves;
+- partial writes and a shortened file;
+- repeated or interrupted recovery, and forced termination of a child process of the test itself during a write;
+- isolation between profiles and titles, deletion, refused names and enumeration;
+- the local profile (sign-in, XUID and profile settings);
+- the real achievements read from the `default.xex` image in `game/analysis` (50 achievements, 1000G, icons, languages and secret ones) and loaded by the runtime from a temporary copy of `game/xex/default.xex`;
+- truncated or corrupted achievement databases;
+- unlocking through the game's XGIUserWriteAchievements with per-title persistence and one-time notices, the summary and the percentage;
+- the `user_data` migration (verified copy that keeps the old folder, Unicode paths, conflicts, failures, incomplete or corrupted copy, interruption, read-only folder and `--user_data_root`).
+
+The `OfflineSave` group runs it too.
+
+### UpdaterHardening
+
+Without a window, only in temporary folders, tests the updater:
+
+- strict selection of the stable release and its packages, SHA-256 files and the address policy;
+- safe ZIP extraction (path traversal, absolute paths, UNC, drive letters, ADS, reserved names, duplicates, case collisions, links, CRC, size and compression bombs);
+- protected data;
+- the install transaction with disk space, files in use, backup, rollback, journal, lock and recovery from an interrupted install;
+- the modular runtime package on synthetic packages: a valid package, a missing module or GPU plugin, a missing or damaged stamp, stale and stock modules, a program built against another runtime, a mix with the v0.10 files, a development module and a v0.10 package, and a v0.10 launcher refusing the modular package without installing anything;
+- an update from a v0.10 install and from a modular install: the v0.10 runtime files removed inside the transaction, restored by rollback and by recovery from an interruption, a file in use refused before anything changes, unknown DLLs and files of the player kept byte for byte, and manifests of the previous format still installed;
+- the controller against a local HTTP server on a free port (404 without a release, timeouts, stalls, redirects, size, automatic retries with `Retry-After`, cancellation and shutdown);
+- on Windows, the real `trg-updater` with a substitute program that only writes a file.
+
+Requires the TRG checkout.
+
+### Launcher, BringUp and Codegen
+
+- `-Group Launcher -TrgDir <checkout>` applies the TRG patch series to a temporary copy.
+- `-Group BringUp -SdkDir <sdk> -TrgDir <checkout>` checks temporary folder cleanup, the development flow without a media argument, the host and the launcher.
+- `-Group Codegen` validates `config/overrides.toml` and `config/discovered-functions.toml` and checks the discovered functions against the generated sources.
+
+### Worker and BugReportFeedback
+
+The `Worker` group requires Node.js with `node:sqlite`.
+
+`-Group BugReportFeedback` runs without a window, only in temporary folders. It tests the Bug Report client (package identical to the preview, privacy filter, discovery and verification of the session dump, history, messages and replies, background tasks) against the real Worker code on 127.0.0.1 on a free port:
+
+- complete report and dump, lost response without a duplicate report, pending state resumed after restarting the client;
+- exact preview against an old and a new service;
+- unknown build diagnostics without a valid installation;
+- dump changed after the report, dump resume, cancellation;
+- fix confirmation, wrong receipt and stale request.
+
+It also runs the Worker's full Node suite (receipts, messages, confirmation, dumps, dashboard, retention and limits with a synthetic clock) and `tools/worker.ps1` with a substitute wrangler, plus the real `DryRun` when wrangler is installed. Nothing is published. See [bug-reports.md](bug-reports.md).
+
+### LinuxVulkanParity
+
+Without a window, graphics device or Linux, only in temporary folders, tests the parity of the Linux/Vulkan path:
+
+- the Linux (117) and Windows (130) patch series applied in order on the SDK baseline;
+- the Vulkan patches for occlusion query pairing, unchanged and bulk constant writes, and the index buffer memo;
+- the exact 2-10-10-10 render target format on Vulkan (falling back to 8 bits when the driver does not accept it);
+- the driver pipeline cache (GPU, driver and title identity, CRC-32, refusal of truncated, corrupted or foreign-GPU files, atomic write, and a location outside the AppImage and the saves);
+- the RenderDoc and Vulkan layer policy (only an already loaded library is used, with `RTLD_NOLOAD` on POSIX) in the prepared Linux tree;
+- removal, from the process's own environment only, of implicit capture and debug Vulkan layers (`VK_INSTANCE_LAYERS`, `VK_LAYER_PATH`, `VK_ADD_LAYER_PATH` and the `VK_LOADER_LAYERS_*` filters), keeping the Steam Overlay and Gamescope layers and allowing requested layers with `IM2_ALLOW_VULKAN_DIAGNOSTIC_LAYERS=1`;
+- the AppImage restart command, the package's 256x256 icon (PNG file, `.DirIcon`, `hicolor` folder and the shortcut's `Icon=`), and the embedded C++ library choice made by `AppRun`;
+- the AppDir rules (`tools/check-appdir.sh`) and the glibc 2.31 baseline (`tools/check-glibc-baseline.sh`) on synthetic AppDirs and ELF files, read with Git for Windows' `readelf`, never through WSL.
+
+Vulkan is disabled in the Windows build of the 0.10.0 runtime. The group also runs the modular Linux runtime scripts (`tools/build-patched-rexruntime.sh --check` and `--list`, the stack selector and staged names) on a synthetic SDK with a stand-in compiler, which is not a Linux build. No Linux binary is built or run by this group: the GLIBC, GLIBCXX and CXXABI symbols and the RUNPATH of the real build, and the Linux build, link and runtime (POSIX waits, shared memory, Vulkan, VSync, headless, AppImage and Steam Deck) are reported as `NOT RUN` and depend on a build and manual tests on Linux.
+
+### AdvancedGraphics
+
+Without a window, graphics device or Linux, only in temporary folders, tests:
+
+- upscaler selection and fallback (FSR 1, CAS and NIS against what the runtime accepts) and the sharpness;
+- guest, render, internal and output sizes with a 16:9 aspect ratio and without double scaling;
+- the presenter's pass chain and its limits;
+- the blocking of temporal upscalers and HDR;
+- MSAA and the render target path against the SDK code;
+- the settings (defaults, restart, migration of old settings, Portuguese texts, and log and Bug Report metadata);
+- patches 0201 to 0204, the DXBC and SPIR-V shader bytecode, the offline compilation of the NIS shader with fxc when installed, and the licenses.
+
+Nothing was built or run on Linux.
+
+### BuildTestReleaseHardening
+
+Without a window, only in temporary folders, tests the build, test and release flow:
+
+- the CPU requirement decision on synthetic CPUID and XGETBV and on the computer's CPU (compiled);
+- shader file integrity (guest microcode limit and truncation, pipeline file identity by description, translator and layout versions, in temporary files, and the sources produced by patches 0198 to 0200);
+- the runtime patch series (platform selection, order, fingerprint, stamp, original SDK files, stale files, staging, mixed configuration, interrupted copy and timestamp preservation), and modular staging of exactly the Release modules and the stamp;
+- incremental builds on fixtures (preserved timestamps, publishing only the changed codegen output with restore on failure, stale configuration cache and a graph without codegen);
+- cross-checking guest symbols (declared, defined and registered), and the absence of AVX in the build files and outside the code dispatched by the standard library in every installed debug ReXGlue module;
+- the test runner (progress bar, ETA with a synthetic clock, history in `out\test-history` without paths, 1 to 4 jobs depending on CPU and RAM without ever waiting, real timeouts that end the process tree, paths with spaces and accents, PowerShell 5.1 and 7);
+- release naming (the single version in `CMakeLists.txt`, the names the updater looks for, SHA-256, the content scanner, ZIP safety and the transactional swap of the package and its hash), one module list for CMake, staging, packaging, the scanner and the updater, and license notices that match the runtime that ships.
+
+Nothing was built or run on Linux, and no real package was generated. `tools\check-cpu-baseline.ps1 -Binary <dll> -Strict` and `tools\check-guest-symbols.ps1` run the same checks manually.

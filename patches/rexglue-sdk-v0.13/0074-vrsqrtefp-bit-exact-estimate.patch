@@ -1,0 +1,13 @@
+diff --git a/src/codegen/config.h b/src/codegen/config.h
+index f37f0b006a2a9fab2751e8e61013588f772ae82b..b29ef4ce1e59b784cc3c8da7e3fbae3626c0050e 100644
+--- a/src/codegen/config.h
++++ b/src/codegen/config.h
+@@ -104,7 +104,7 @@ struct VectorMathConfig {
+   VectorMath vmsum3fp128 = VectorMath::kFast;
+   VectorMath vmsum4fp128 = VectorMath::kFast;
+   VectorMath vrefp = VectorMath::kFast;
+-  VectorMath vrsqrtefp = VectorMath::kFast;
++  VectorMath vrsqrtefp = VectorMath::kExact;
+   VectorMath vexptefp = VectorMath::kFast;
+   VectorMath fres = VectorMath::kFast;
+   VectorMath frsqrte = VectorMath::kFast;

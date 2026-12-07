@@ -5,7 +5,7 @@
 #include <string>
 #include <system_error>
 
-#include <rex/cvar.h>
+#include "settings_fixture.h"
 
 #include "hang_report.h"
 #include "lifecycle.h"
@@ -38,8 +38,8 @@ void WriteText(const std::filesystem::path& file, const std::string& text) {
 }
 
 void UseSettings(bool detailed, bool discard) {
-  CHECK(rex::cvar::SetFlagByName("detailed_logging", detailed ? "true" : "false"));
-  CHECK(rex::cvar::SetFlagByName("iron_man_2_discard_normal_logs", discard ? "true" : "false"));
+  CHECK(im2_test::SetFlag("detailed_logging", detailed ? "true" : "false"));
+  CHECK(im2_test::SetFlag("iron_man_2_discard_normal_logs", discard ? "true" : "false"));
 }
 
 std::filesystem::path ActiveSession(const char* tag, const std::string& text = "session log\n") {
@@ -47,7 +47,8 @@ std::filesystem::path ActiveSession(const char* tag, const std::string& text = "
   iron_man_2::GlobalLifecycle().Reset();
   const std::filesystem::path log = g_sandbox.NewDir(tag) / "iron_man_2_001.log";
   WriteText(log, text);
-  CHECK(rex::cvar::SetFlagByName("log_file", isolation::Utf8(log)));
+  (void)iron_man_2::CloseLogFile();
+  CHECK(iron_man_2::AttachSessionLog(log));
   return log;
 }
 
@@ -234,7 +235,7 @@ int main() {
   TestParentSessionExport();
 
   UseSettings(true, false);
-  CHECK(rex::cvar::SetFlagByName("log_file", ""));
+  (void)iron_man_2::CloseLogFile();
   isolation::ClearSessionLogEnvironment();
   CHECK(g_sandbox.CleanupAll());
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

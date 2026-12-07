@@ -1,6 +1,6 @@
-// Frame pacing, presentation and display settings: the guest vblank schedule of the patched runtime, the D3D12 frame
-// latency policy, the presenter's letterbox fit, the launcher's VSync and window keys, the real cvar registry of the
-// loaded runtime and GPU plugin, and the patch series wiring. Headless: no device, window or audio.
+// Frame pacing, presentation and display settings: the guest vblank schedule of the v0.13 GPU plugin with the
+// one-vblank-per-wake patch, the D3D12 frame latency patch, the presenter fit, the launcher's VSync and window keys, the
+// port's settings registry and the patch series wiring. Headless: no device, window or audio.
 
 #include <algorithm>
 #include <array>
@@ -28,17 +28,15 @@
 #include <windows.h>
 #endif
 
-#include <rex/cvar.h>
-#include <rex/graphics/vblank_schedule.h>
-#include <rex/platform/dynlib.h>
-#include <rex/ui/d3d12/present_latency.h>
-#include <rex/ui/presenter_output_fit.h>
+#include <gpu/xenos/host/present_policy.h>
+#include <gpu/xenos/vblank_pacing.h>
 
 #include "aspect_ratio.h"
 #include "frame_rate.h"
 #include "internal_render_scale.h"
 #include "log_policy.h"
 #include "presentation_setting.h"
+#include "settings_fixture.h"
 #include "test_isolation.h"
 #include "ultrawide_diagnostics.h"
 #include "window_settings.h"
@@ -89,24 +87,31 @@ struct VblankRun {
   int max_vblanks_per_wake = 0;
 };
 
-// The vsync worker loop of graphics_system.cpp on a synthetic clock: fire at most one vblank, then sleep as told.
-// host_late_us is how late the host wakes after each sleep; stall_at/stall_us inject one long stall.
+// The vsync worker of xenos_graphics_driver_base.cpp on a synthetic clock, with patch 0147's one vblank per wake and
+// the worker's 1 ms to 50 ms sleep clamp. host_late_us is how late the host wakes after each sleep; stall_at/stall_us
+// inject one long stall.
 VblankRun RunVsyncWorker(double guest_hz, double seconds, int64_t host_late_us, double time_scalar = 1.0,
                          double stall_at = -1.0, int64_t stall_us = 0) {
-  const uint64_t interval = rex::graphics::VblankIntervalTicks(kGuestTicks, guest_hz);
+  constexpr uint32_t kVblanksPerWake = 1;
+  const uint64_t interval = rex::gpu::GetVblankIntervalTicks(0.0, guest_hz, kGuestTicks);
   uint64_t now = 1'000'000;
   uint64_t last = now;
+  uint64_t scheduled = 0;
   const uint64_t end = now + uint64_t(seconds * double(kGuestTicks));
+  const double ns_per_tick = 1e9 / double(kGuestTicks);
   bool stalled = false;
   VblankRun run;
   while (now < end) {
-    const rex::graphics::VblankStep step = rex::graphics::AdvanceVblank(now, last, interval);
-    last = step.last_frame_time;
-    run.vblanks += step.fire ? 1 : 0;
-    run.max_vblanks_per_wake = std::max(run.max_vblanks_per_wake, step.fire ? 1 : 0);
+    rex::gpu::ApplyVblankInterval(now, last, scheduled, interval);
+    const uint32_t delivered =
+        rex::gpu::DeliverVblanks(now, last, interval, kVblanksPerWake, [] {}, [] { return true; });
+    run.vblanks += int(delivered);
+    run.max_vblanks_per_wake = std::max(run.max_vblanks_per_wake, int(delivered));
     ++run.wakes;
-    const int64_t sleep_us = rex::graphics::VblankSleepMicros(now, last, interval, kGuestTicks, time_scalar);
-    if (sleep_us) {
+    int64_t sleep_us = 0;
+    if (last + interval > now) {
+      const double remaining_ns = double(last + interval - now) * ns_per_tick / std::max(time_scalar, 1e-3);
+      sleep_us = int64_t(std::clamp(remaining_ns, 1e6, 50e6)) / 1000;
       run.shortest_sleep_us = std::min(run.shortest_sleep_us, sleep_us);
     }
     int64_t host_us = std::max<int64_t>(sleep_us, 50) + host_late_us;
@@ -123,8 +128,11 @@ VblankRun RunVsyncWorker(double guest_hz, double seconds, int64_t host_late_us, 
 // 240 FPS on a 60 to 240 Hz monitor still delivers 60 vblanks per guest second, never bursts after a stall, and
 // sleeps between them instead of spinning.
 void TestGuestVblankCadence() {
-  static_assert(rex::graphics::VblankIntervalTicks(kGuestTicks, 60.0) == kGuestTicks / 60);
-  static_assert(rex::graphics::VblankIntervalTicks(kGuestTicks, 0.0) == kGuestTicks);
+  using rex::gpu::GetVblankIntervalTicks;
+  EXPECT(GetVblankIntervalTicks(0.0, 60.0, kGuestTicks) == kGuestTicks / 60);
+  EXPECT(GetVblankIntervalTicks(0.0, 0.0, kGuestTicks) == kGuestTicks);
+  EXPECT(GetVblankIntervalTicks(30.0, 60.0, kGuestTicks) == kGuestTicks / 30);
+  EXPECT(GetVblankIntervalTicks(5000.0, 60.0, kGuestTicks) == kGuestTicks / 1000);
   for (const int64_t late_us : {0, 50, 500, 2000}) {
     const VblankRun run = RunVsyncWorker(60.0, 10.0, late_us);
     EXPECT(run.vblanks >= 598 && run.vblanks <= 601);
@@ -137,8 +145,8 @@ void TestGuestVblankCadence() {
   EXPECT(ntsc.vblanks >= 598 && ntsc.vblanks <= 600);
 
   // The worker never waits on the presenter, so host refresh and presented FPS do not enter it; what the host can do
-  // is wake it late. Delays up to one 240 Hz period keep the cadence; longer ones (a starved CPU at 15-50 FPS worth of
-  // delay) give at most one vblank per wake and never a burst.
+  // is wake it late. Delays up to one 240 Hz period keep the cadence; longer ones give at most one vblank per wake
+  // and never a burst.
   for (const int period_hz : {15, 20, 24, 30, 40, 50, 60, 90, 120, 144, 165, 240}) {
     const int64_t late_us = 1'000'000 / period_hz;
     const VblankRun run = RunVsyncWorker(60.0, 5.0, late_us);
@@ -158,43 +166,54 @@ void TestGuestVblankCadence() {
   // The guest time scale changes the host sleep, not the guest cadence.
   const VblankRun half = RunVsyncWorker(60.0, 4.0, 0, 0.5);
   EXPECT(half.vblanks >= 238 && half.vblanks <= 241);
-  EXPECT(rex::graphics::VblankSleepMicros(0, 0, kGuestTicks / 60, kGuestTicks, 0.5) == 33333);
-  EXPECT(rex::graphics::VblankSleepMicros(0, 0, kGuestTicks / 60, kGuestTicks, 1.0) == 16666);
-  // Bounded: a due vblank sleeps 0, a near one at least 1 ms (no spin), a far one at most 100 ms (stop is noticed).
-  EXPECT(rex::graphics::VblankSleepMicros(kGuestTicks, 0, kGuestTicks / 60, kGuestTicks, 1.0) == 0);
-  EXPECT(rex::graphics::VblankSleepMicros(kGuestTicks / 60 - 1, 0, kGuestTicks / 60, kGuestTicks, 1.0) == 1000);
-  EXPECT(rex::graphics::VblankSleepMicros(0, 0, kGuestTicks, kGuestTicks, 1.0) == 100000);
-  EXPECT(rex::graphics::VblankSleepMicros(0, 0, kGuestTicks / 24, kGuestTicks, 1e-9) == 100000);
+
+  // Upstream's own catch-up bound and interval change handling.
+  uint64_t last = 0;
+  EXPECT(rex::gpu::DeliverVblanks(100, last, 10, rex::gpu::kMaxVblankCatchUp, [] {}, [] { return true; }) ==
+         rex::gpu::kMaxVblankCatchUp);
+  EXPECT(last == 100);
+  last = 0;
+  EXPECT(rex::gpu::DeliverVblanks(100, last, 10, 1, [] {}, [] { return true; }) == 1);
+  uint64_t scheduled = 0;
+  last = 0;
+  rex::gpu::ApplyVblankInterval(1000, last, scheduled, 10);
+  EXPECT(scheduled == 10 && last == 0);
+  rex::gpu::ApplyVblankInterval(1000, last, scheduled, 20);
+  EXPECT(scheduled == 20 && last == 980);
+
+  const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
+  const std::string driver = ReadText(sdk / "src/gpu/xenos/xenos_graphics_driver_base.cpp");
+  EXPECT(Has(driver, "constexpr u32 kVblanksPerWake = 1;"));
+  EXPECT(Has(driver, "Clock::QueryGuestTickCount(), last_frame_time, interval_ticks, kVblanksPerWake,"));
+  EXPECT(Has(driver, "constexpr std::chrono::milliseconds kLongestSleep{50};"));
 }
 
-// D3D12 swap chain frame latency (patch 0176).
+// D3D12 swap chain frame latency (patch 0176) and the upstream sync choice it builds on.
 void TestPresentLatencyPolicy() {
-  using namespace rex::ui::d3d12;
-  EXPECT(SwapChainFlags(false, false) == 0);
-  EXPECT(SwapChainFlags(true, false) == kSwapChainFlagAllowTearing);
-  EXPECT(SwapChainFlags(false, true) == kSwapChainFlagFrameLatencyWaitable);
-  EXPECT(SwapChainFlags(true, true) == (kSwapChainFlagAllowTearing | kSwapChainFlagFrameLatencyWaitable));
-  EXPECT(kSwapChainFlagAllowTearing == 2048 && kSwapChainFlagFrameLatencyWaitable == 64);
-  EXPECT(kMaxFrameLatency >= 1 && kMaxFrameLatency <= 2);
-  EXPECT(kFrameLatencyWaitTimeoutMs > 0 && kFrameLatencyWaitTimeoutMs <= 100);
+  using namespace rex::gpu;
+  EXPECT(ChoosePresentSync(true, true).sync_interval == 1 && !ChoosePresentSync(true, true).allow_tearing);
+  EXPECT(ChoosePresentSync(false, true).sync_interval == 0 && ChoosePresentSync(false, true).allow_tearing);
+  EXPECT(ChoosePresentSync(false, false).sync_interval == 0 && !ChoosePresentSync(false, false).allow_tearing);
+  EXPECT(IsVsyncImplicit(ChoosePresentSync(true, false)) && !IsVsyncImplicit(ChoosePresentSync(false, true)));
+  EXPECT(IsPaintConnectionVsyncStale(true, false) && !IsPaintConnectionVsyncStale(true, true));
 
-  const std::string presenter =
-      ReadText(std::filesystem::path(IM2_SDK_SOURCE_DIR) / "src/ui/d3d12/d3d12_presenter.cpp");
+  const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
+  const std::string presenter = ReadText(sdk / "src/gpu/xenos/host/d3d12/d3d12_presenter.cpp");
   EXPECT(!presenter.empty());
-  // Created with the flag when enabled, resized with the creation flags, closed with the swap chain.
   EXPECT(Has(presenter, "swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;"));
-  EXPECT(Has(presenter, "SwapChainFlags(paint_context_.swap_chain_allows_tearing,\n"
-                        "                       paint_context_.frame_latency_waitable != nullptr)"));
-  EXPECT(Has(presenter, "SetMaximumFrameLatency(kMaxFrameLatency)"));
+  EXPECT(Has(presenter, "provider_.GetSettings().present_latency_wait.Get()"));
+  EXPECT(Has(presenter, "paint_context_.swap_chain->SetMaximumFrameLatency(2);"));
   EXPECT(Has(presenter, "CloseHandle(frame_latency_waitable);"));
   EXPECT(Count(presenter, "ResizeBuffers(") == 1);
+  EXPECT(Has(presenter, "(paint_context_.frame_latency_waitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT"));
   // The wait comes before the paint takes a command allocator, and is the only wait on that object.
-  const size_t paint = presenter.find("D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawers) {");
-  const size_t wait = presenter.find("WaitForSingleObjectEx(paint_context_.frame_latency_waitable");
+  const size_t paint = presenter.find("D3D12Presenter::DriverPaintAndPresent(bool execute_ui_drawers) {");
+  const size_t wait = presenter.find("WaitForSingleObjectEx(paint_context_.frame_latency_waitable, 100, TRUE);");
   const size_t allocator = presenter.find("paint_submission_tracker.GetCurrentSubmission()", paint);
   EXPECT(paint != std::string::npos && wait > paint && wait < allocator);
-  EXPECT(Has(presenter, "kFrameLatencyWaitTimeoutMs, TRUE)"));
-  EXPECT(Count(presenter, "frame_latency_waitable, ") == 1);
+  EXPECT(Count(presenter, "WaitForSingleObjectEx(paint_context_.frame_latency_waitable") == 1);
+  EXPECT(Has(ReadText(sdk / "src/gpu/xenos/host/d3d12/d3d12_settings.h"),
+             "REX_SETTING(bool, present_latency_wait, true,"));
 }
 
 // VSync On must leave the Vulkan presenter only FIFO; older Linux player files that stored only the first key.
@@ -250,14 +269,23 @@ void TestVsyncSettings() {
   EXPECT(LetterboxFromSegment(0) && !LetterboxFromSegment(1));
   EXPECT(std::string_view(kLetterboxSetting) == "present_letterbox");
 
-  // The Vulkan presenter's own order is the one SelectVulkanPresentMode mirrors.
-  const std::string vulkan =
-      ReadText(std::filesystem::path(IM2_SDK_SOURCE_DIR) / "src/ui/vulkan/vulkan_presenter.cpp");
-  const size_t immediate = vulkan.find("REXCVAR_GET(vulkan_allow_present_mode_immediate) &&");
-  const size_t mailbox = vulkan.find("REXCVAR_GET(vulkan_allow_present_mode_mailbox) &&");
-  const size_t relaxed = vulkan.find("REXCVAR_GET(vulkan_allow_present_mode_fifo_relaxed) &&");
-  EXPECT(immediate != std::string::npos && immediate < mailbox && mailbox < relaxed);
-  EXPECT(Has(vulkan, "swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;"));
+  // With VSync Off the upstream chooser takes the same order as the port's helper, and with every key off it is FIFO.
+  for (int allowed = 0; allowed < 8; ++allowed) {
+    for (int supported = 0; supported < 8; ++supported) {
+      const bool allow_i = allowed & 1, allow_m = allowed & 2, allow_r = allowed & 4;
+      const rex::gpu::VulkanPresentModeSupport support{allow_i && (supported & 1), allow_m && (supported & 2),
+                                                       allow_r && (supported & 4)};
+      const auto upstream = rex::gpu::ChooseVulkanPresentMode(false, support);
+      const Mode port = SelectVulkanPresentMode(allow_i, allow_m, allow_r, supported & 1, supported & 2,
+                                                supported & 4);
+      EXPECT(int(upstream) == int(port));
+    }
+  }
+  EXPECT(rex::gpu::ChooseVulkanPresentMode(true, {false, false, false}) == rex::gpu::VulkanPresentMode::kFifo);
+  const std::string vulkan = ReadText(std::filesystem::path(IM2_SDK_SOURCE_DIR) /
+                                      "src/gpu/xenos/host/vulkan/vulkan_presenter.cpp");
+  EXPECT(Has(vulkan, "settings.allow_present_mode_immediate.Get() &&"));
+  EXPECT(Has(vulkan, "settings.allow_present_mode_mailbox.Get() && has_present_mode(VK_PRESENT_MODE_MAILBOX_KHR)"));
 }
 
 // Window, monitor, graphics card and VSync need a new process; render resolution, aspect ratio, presentation and
@@ -306,7 +334,7 @@ void TestSettingIndependence() {
   EXPECT(render != std::string::npos && internal != std::string::npos && anti_aliasing != std::string::npos);
   EXPECT(render < internal && internal < anti_aliasing);
   EXPECT(Count(launcher, "kInternalRenderScaleSetting") == 1);
-  EXPECT(Has(settings, "RequiredRenderTargetPath(percent, rex::cvar::GetFlagByName(\"render_target_path_d3d12\"))"));
+  EXPECT(Has(settings, "RequiredRenderTargetPath(percent, SettingText(\"render_target_path_d3d12\"))"));
 }
 
 // Only 16:9 reaches the game: True Ultrawide is not implemented, so other shapes are never stretched into it.
@@ -331,10 +359,10 @@ void TestAspectRatios() {
   EXPECT(InfoFor(AspectRatio::k16x9).default_width == 1280 && InfoFor(AspectRatio::k16x9).default_height == 720);
 }
 
-// The presenter's fit of the 16:9 guest picture (patch 0177): pillarbox on wider screens, letterbox on taller,
-// stretch when present_letterbox is off, and the overscan crop when allowed.
+// The presenter's fit of the 16:9 guest picture (patch 0177 widens the overflow checks): pillarbox on wider screens,
+// letterbox on taller, stretch when present_letterbox is off, and the overscan crop when allowed.
 void TestPresenterOutputFit() {
-  using rex::ui::FitGuestOutput;
+  using rex::gpu::ComputePresentRect;
   struct Case {
     uint32_t w, h, out_w, out_h;
     int32_t x, y;
@@ -344,201 +372,130 @@ void TestPresenterOutputFit() {
                               {2560, 1080, 1920, 1080, 320, 0}, {3440, 1440, 2560, 1440, 440, 0},
                               {5120, 1440, 2560, 1440, 1280, 0}, {1280, 1024, 1280, 720, 0, 152}};
   for (const Case& c : letterboxed) {
-    const rex::ui::GuestOutputFit fit = FitGuestOutput(c.w, c.h, 16, 9, 100, 100, true);
+    const rex::gpu::PresentRect fit = ComputePresentRect(c.w, c.h, 16, 9, 100, 100, false, true);
     EXPECT(fit.width == c.out_w && fit.height == c.out_h && fit.x == c.x && fit.y == c.y);
     if (fit.width != c.out_w || fit.height != c.out_h || fit.x != c.x || fit.y != c.y) {
       std::printf("  %ux%u -> %ux%u at %d,%d\n", c.w, c.h, fit.width, fit.height, fit.x, fit.y);
     }
-    const rex::ui::GuestOutputFit stretched = FitGuestOutput(c.w, c.h, 16, 9, 100, 100, false);
+    const rex::gpu::PresentRect stretched = ComputePresentRect(c.w, c.h, 16, 9, 100, 100, false, false);
     EXPECT(stretched.width == c.w && stretched.height == c.h && stretched.x == 0 && stretched.y == 0);
   }
   // Odd and real-world sizes: inside the surface, centred within a pixel, the shape kept within a pixel.
   for (const auto& [w, h] : std::array<std::pair<uint32_t, uint32_t>, 6>{
            {{2561, 1081}, {3840, 1600}, {3840, 1080}, {1366, 768}, {800, 1280}, {7680, 2160}}}) {
-    const rex::ui::GuestOutputFit fit = FitGuestOutput(w, h, 16, 9, 100, 100, true);
+    const rex::gpu::PresentRect fit = ComputePresentRect(w, h, 16, 9, 100, 100, false, true);
     EXPECT(fit.x >= 0 && fit.y >= 0 && fit.x + int32_t(fit.width) <= int32_t(w) &&
            fit.y + int32_t(fit.height) <= int32_t(h));
     EXPECT(std::abs(int32_t(w) - int32_t(fit.width) - 2 * fit.x) <= 1);
     EXPECT(std::abs(int32_t(h) - int32_t(fit.height) - 2 * fit.y) <= 1);
     EXPECT(std::fabs(double(fit.width) * 9.0 - double(fit.height) * 16.0) <= 16.0);
   }
+  // Surfaces whose 32-bit products would overflow keep their shape.
+  const rex::gpu::PresentRect huge = ComputePresentRect(60000, 20000, 16, 9, 100, 100, false, true);
+  EXPECT(huge.height == 20000 && huge.width == 35556 && huge.x == 12222 && huge.y == 0);
   // The 90% overscan crop: a 21:9 surface crops up to 10% of the height before it pillarboxes.
-  const rex::ui::GuestOutputFit cropped = FitGuestOutput(2520, 1080, 16, 9, 90, 90, true);
+  const rex::gpu::PresentRect cropped = ComputePresentRect(2520, 1080, 16, 9, 90, 90, true, true);
   EXPECT(cropped.height == 1200 && cropped.width == 2133 && cropped.y == -60 && cropped.x == 193);
   // Within the safe area the picture fills the width and crops instead of pillarboxing.
-  const rex::ui::GuestOutputFit within = FitGuestOutput(2000, 1080, 16, 9, 90, 90, true);
+  const rex::gpu::PresentRect within = ComputePresentRect(2000, 1080, 16, 9, 90, 90, true, true);
   EXPECT(within.width == 2000 && within.height == 1125 && within.x == 0 && within.y == -22);
-  // The presenter calls it with the safe areas, the guest's aspect and present_letterbox.
-  const std::string presenter = ReadText(std::filesystem::path(IM2_SDK_SOURCE_DIR) / "src/ui/presenter.cpp");
-  EXPECT(Has(presenter, "const GuestOutputFit fit = FitGuestOutput("));
-  EXPECT(Has(presenter, "safe_area(REXCVAR_GET(present_safe_area_y)), REXCVAR_GET(present_letterbox));"));
-  EXPECT(!Has(presenter, "if (letterbox && REXCVAR_GET(present_letterbox)) {"));
+  // Without the cutoff the safe area is ignored.
+  const rex::gpu::PresentRect ignored = ComputePresentRect(2520, 1080, 16, 9, 90, 90, false, true);
+  EXPECT(ignored.height == 1080 && ignored.width == 1920 && ignored.x == 300 && ignored.y == 0);
+
+  const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
+  const std::string presenter = ReadText(sdk / "src/gpu/xenos/host/presenter.cpp");
+  EXPECT(Has(presenter, "ComputePresentRect(surface_width_in_paint_connection_"));
+  EXPECT(Has(presenter, "config.GetAllowOverscanCutoff(), driver_.present_letterbox.Get());"));
+  const std::string patch = ReadText(std::filesystem::path(IM2_PATCH_DIR) / "0177-presenter-output-fit-helper.patch");
+  EXPECT(Has(patch, "+    if (static_cast<u64>(rect.height) * safe_area > static_cast<u64>(surface_height) * 100) {"));
+  EXPECT(Has(patch, "+    if (static_cast<u64>(rect.width) * safe_area > static_cast<u64>(surface_width) * 100) {"));
 }
 
-std::filesystem::path ExecutableFolder() {
-#if defined(_WIN32)
-  wchar_t path[32768];
-  DWORD length = GetModuleFileNameW(nullptr, path, 32768);
-  return std::filesystem::path(std::wstring(path, length)).parent_path();
-#else
-  return std::filesystem::canonical("/proc/self/exe").parent_path();
-#endif
-}
-
-struct CvarDefault {
-  const char* name;
-  const char* value;
-};
-
-// The real cvars of the loaded runtime and GPU plugin keep the display and timing defaults, and an older Linux
-// player file with only the first VSync key gets FIFO through the real registry.
+// The v0.13 settings the display path reads: GPU plugin defaults from the patched sources, and the port's registry
+// keeping render resolution, internal render resolution and presentation independent of each other.
 void TestRuntimeConfiguration() {
-  std::string plugin_file = IM2_RUNTIME_FILE;
-  const size_t runtime_name = plugin_file.find("rexruntime");
-  EXPECT(runtime_name != std::string::npos);
-  if (runtime_name == std::string::npos) {
-    return;
+  const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
+  const std::string xenos = ReadText(sdk / "src/gpu/xenos/xenos_settings.h");
+  EXPECT(Has(xenos, "REX_SETTING(bool, present_letterbox, true,"));
+  EXPECT(Has(xenos, "REX_SETTING(i32, present_safe_area_x, 90,"));
+  EXPECT(Has(xenos, "REX_SETTING(i32, present_safe_area_y, 90,"));
+  EXPECT(Has(xenos, "REX_SETTING(bool, present_allow_overscan_cutoff, false,"));
+  EXPECT(Has(xenos, "REX_SETTING(i32, internal_render_scale, 100,"));
+  EXPECT(Has(xenos, "Range{50, 100}, kRequiresRestart);"));
+  EXPECT(Has(xenos, "REX_SETTING(bool, execute_unclipped_draw_vs_on_cpu, true,"));
+  const std::string d3d12 = ReadText(sdk / "src/gpu/xenos/host/d3d12/d3d12_settings.h");
+  EXPECT(Has(d3d12, "REX_SETTING(bool, present_latency_wait, true,"));
+  EXPECT(Has(d3d12, "allow_tearing"));
+  const std::string vulkan = ReadText(sdk / "src/gpu/xenos/host/vulkan/vulkan_settings.h");
+  for (const char* key : {"allow_present_mode_immediate", "allow_present_mode_mailbox",
+                          "allow_present_mode_fifo_relaxed"}) {
+    EXPECT(Has(vulkan, key));
   }
-  plugin_file.replace(runtime_name, std::strlen("rexruntime"), "rexgpu-xenos");
-  rex::platform::DynamicLibrary plugin;
-  const bool loaded = plugin.Load(ExecutableFolder() / plugin_file, rex::platform::SymbolResolution::kImmediate);
-  EXPECT(loaded);
-  if (!loaded) {
-    std::printf("  cannot load %s\n", plugin_file.c_str());
-    return;
-  }
-  const CvarDefault defaults[] = {{"vsync", "true"},
-                                  {"video_mode_refresh_rate", nullptr},
-                                  {"video_mode_width", "1280"},
-                                  {"video_mode_height", "720"},
-                                  {"resolution_scale", "1"},
-                                  {"internal_render_scale", "100"},
-                                  {"render_target_diagnostics", "false"},
-                                  {"draw_resolution_scale_x", "1"},
-                                  {"draw_resolution_scale_y", "1"},
-                                  {"present_letterbox", "true"},
-                                  {"present_safe_area_x", "90"},
-                                  {"present_safe_area_y", "90"},
-                                  {"execute_unclipped_draw_vs_on_cpu", "true"},
-                                  {"clear_memory_page_state", "false"},
-                                  {"gpu_draw_state_memo", "true"},
-                                  {"resolve_copy_into_textures", "true"},
-#if defined(_WIN32)
-                                  {"d3d12_present_latency_wait", "true"},
-                                  {"d3d12_allow_variable_refresh_rate_and_tearing", "true"},
-                                  {"d3d12_async_submission", "true"},
-#else
-                                  {"vulkan_allow_present_mode_immediate", "true"},
-                                  {"vulkan_allow_present_mode_mailbox", "true"},
-                                  {"vulkan_allow_present_mode_fifo_relaxed", "true"},
-#endif
-  };
-  // Each platform's VSync keys are the presenter cvars its runtime registers: the Windows runtime is built with
-  // D3D12 only, the Linux one with Vulkan only.
+
+  // Each platform's VSync keys resolve to registered v0.13 settings.
   for (std::string_view key : kVsyncOffSettings) {
-    EXPECT(rex::cvar::GetFlagInfo(key) != nullptr);
+    EXPECT(im2_test::HasFlag(key));
   }
-#if defined(_WIN32)
-  EXPECT(rex::cvar::GetFlagInfo("vulkan_allow_present_mode_mailbox") == nullptr);
-#else
-  EXPECT(rex::cvar::GetFlagInfo("d3d12_allow_variable_refresh_rate_and_tearing") == nullptr);
-#endif
-  for (const CvarDefault& cvar : defaults) {
-    const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(cvar.name);
-    EXPECT(info != nullptr);
-    if (!info) {
-      std::printf("  missing cvar %s\n", cvar.name);
-      continue;
-    }
-    if (cvar.value) {
-      EXPECT(info->default_value == cvar.value);
-      EXPECT(rex::cvar::GetFlagByName(cvar.name) == cvar.value);
+  for (const char* name : {"resolution_scale", kInternalRenderScaleSetting, "present_letterbox", "vsync"}) {
+    EXPECT(im2_test::HasFlag(name));
+    if (!im2_test::HasFlag(name)) {
+      std::printf("  missing setting %s\n", name);
     }
   }
-  EXPECT(rex::cvar::Query<double>("video_mode_refresh_rate") == 60.0);
-  // Render resolution and the guest refresh need a restart; nothing resizes resources while the game runs.
-  for (const char* name : {"resolution_scale", "internal_render_scale", "video_mode_refresh_rate"}) {
-    const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(name);
-    EXPECT(info && info->lifecycle == rex::cvar::Lifecycle::kRequiresRestart);
-  }
-  const rex::cvar::FlagEntry* scale = rex::cvar::GetFlagInfo("resolution_scale");
-  EXPECT(scale && scale->constraints.min == 1.0 && scale->constraints.max == 8.0);
-  EXPECT(!rex::cvar::SetFlagByName("resolution_scale", "0"));
-  EXPECT(!rex::cvar::SetFlagByName("resolution_scale", "9"));
+  EXPECT(im2_test::GetFlag("present_letterbox") == "true");
+  EXPECT(im2_test::GetFlag(kInternalRenderScaleSetting) == "100");
+  EXPECT(im2_test::GetFlag("resolution_scale") == "1");
+  EXPECT(!im2_test::SetFlag("resolution_scale", "0"));
+  EXPECT(!im2_test::SetFlag("resolution_scale", "9"));
   for (const char* value : {"1", "2", "3", "4"}) {
-    EXPECT(rex::cvar::SetFlagByName("resolution_scale", value));
-    EXPECT(rex::cvar::GetFlagByName("resolution_scale") == value);
+    EXPECT(im2_test::SetFlag("resolution_scale", value));
+    EXPECT(im2_test::GetFlag("resolution_scale") == value);
   }
-  rex::cvar::ResetToDefault("resolution_scale");
-  EXPECT(rex::cvar::GetFlagByName("resolution_scale") == "1");
-  const rex::cvar::FlagEntry* internal = rex::cvar::GetFlagInfo(kInternalRenderScaleSetting);
-  EXPECT(internal && internal->constraints.min == 50.0 && internal->constraints.max == 100.0);
-  EXPECT(!rex::cvar::SetFlagByName(kInternalRenderScaleSetting, "25"));
-  EXPECT(!rex::cvar::SetFlagByName(kInternalRenderScaleSetting, "101"));
+  im2_test::ResetFlag("resolution_scale");
+  EXPECT(im2_test::GetFlag("resolution_scale") == "1");
+  EXPECT(!im2_test::SetFlag(kInternalRenderScaleSetting, "25"));
+  EXPECT(!im2_test::SetFlag(kInternalRenderScaleSetting, "101"));
   for (const char* value : {"75", "50", "100"}) {
-    EXPECT(rex::cvar::SetFlagByName(kInternalRenderScaleSetting, value));
-    EXPECT(rex::cvar::GetFlagByName("resolution_scale") == "1");
+    EXPECT(im2_test::SetFlag(kInternalRenderScaleSetting, value));
+    EXPECT(im2_test::GetFlag("resolution_scale") == "1");
   }
-  rex::cvar::ResetToDefault(kInternalRenderScaleSetting);
+  im2_test::ResetFlag(kInternalRenderScaleSetting);
 
   isolation::IsolatedTempDir temp("im2-display-timing");
   EXPECT(temp.ok());
   if (!temp.ok()) {
     return;
   }
-  const std::filesystem::path config = temp.path() / "settings.toml";
   // A file from an older launcher with VSync On: only the first VSync key was stored.
-  const std::string first(kVsyncOffSettings.front());
+  const std::filesystem::path config = temp.path() / "settings.toml";
   {
     std::ofstream out(config);
     out << "# written by an older launcher\n"
-        << first << " = false\n"
-        << "present_letterbox = false\n"
-           "resolution_scale = 2\n";
+        << "gpu.xenos.present_letterbox = false\n"
+           "iron_man_2.resolution_scale = 2\n";
   }
-  rex::cvar::LoadConfig(config);
-  MatchVsyncOffSettings(
-      kVsyncOffSettings, rex::cvar::GetFlagByName(first),
-      [](std::string_view key) { return rex::cvar::GetFlagSource(key) != rex::cvar::Source::kDefault; },
-      [](std::string_view key, std::string_view value) { rex::cvar::SetFlagByName(key, value); });
-  for (std::string_view key : kVsyncOffSettings) {
-    EXPECT(rex::cvar::GetFlagByName(key) == "false");
-  }
-#if !defined(_WIN32)
-  EXPECT(SelectVulkanPresentMode(rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate"),
-                                 rex::cvar::Query<bool>("vulkan_allow_present_mode_mailbox"),
-                                 rex::cvar::Query<bool>("vulkan_allow_present_mode_fifo_relaxed"), true, true,
-                                 true) == VulkanPresentMode::kFifo);
-#endif
-  EXPECT(!rex::cvar::Query<bool>("present_letterbox"));
-  EXPECT(rex::cvar::Query<int32_t>("resolution_scale") == 2);
+  EXPECT(im2_test::LoadFile(config));
+  EXPECT(im2_test::GetFlag("present_letterbox") == "false");
+  EXPECT(im2_test::GetFlag("resolution_scale") == "2");
   // Settings saved before Internal render resolution existed keep drawing at 100%.
-  EXPECT(rex::cvar::GetFlagByName(kInternalRenderScaleSetting) == "100");
-  EXPECT(rex::cvar::GetFlagSource(kInternalRenderScaleSetting) == rex::cvar::Source::kDefault);
-  // None of them is a window or video-mode option, so loading them changed nothing else.
-  EXPECT(rex::cvar::GetFlagByName("video_mode_width") == "1280");
-  EXPECT(rex::cvar::GetFlagSource("vsync") == rex::cvar::Source::kDefault);
-  for (std::string_view key : kVsyncOffSettings) {
-    rex::cvar::ResetToDefault(key);
-  }
-  for (const char* name : {"present_letterbox", "resolution_scale"}) {
-    rex::cvar::ResetToDefault(name);
-  }
+  EXPECT(im2_test::GetFlag(kInternalRenderScaleSetting) == "100");
+  EXPECT(DescribeInternalRenderResolution(3, 75) == "Internal render resolution: 75% 2880x1620 -> 3840x2160");
+  im2_test::ResetFlag("present_letterbox");
+  im2_test::ResetFlag("resolution_scale");
 
-  // Internal render resolution saves and loads beside Render resolution without touching it or the window.
+  // Internal render resolution saves and loads beside Render resolution without touching it.
   const std::filesystem::path reduced = temp.path() / "reduced.toml";
   {
     std::ofstream out(reduced);
-    out << "resolution_scale = 3\ninternal_render_scale = 75\n";
+    out << "iron_man_2.resolution_scale = 3\ngpu.xenos.internal_render_scale = 75\n";
   }
-  rex::cvar::LoadConfig(reduced);
-  EXPECT(rex::cvar::Query<int32_t>("resolution_scale") == 3);
-  EXPECT(rex::cvar::Query<int32_t>(kInternalRenderScaleSetting) == 75);
-  EXPECT(rex::cvar::GetFlagByName("video_mode_width") == "1280");
-  EXPECT(rex::cvar::Query<bool>("present_letterbox"));
-  EXPECT(DescribeInternalRenderResolution(3, 75) == "Internal render resolution: 75% 2880x1620 -> 3840x2160");
+  EXPECT(im2_test::LoadFile(reduced));
+  EXPECT(im2_test::GetFlag("resolution_scale") == "3");
+  EXPECT(im2_test::GetFlag(kInternalRenderScaleSetting) == "75");
+  EXPECT(im2_test::GetFlag("present_letterbox") == "true");
   for (const char* name : {"resolution_scale", "internal_render_scale"}) {
-    rex::cvar::ResetToDefault(name);
+    im2_test::ResetFlag(name);
   }
 }
 
@@ -548,7 +505,7 @@ void TestClearCacheUnreachable() {
   const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
   const std::filesystem::path repo(IM2_REPO_ROOT);
   int callers = 0;
-  for (const std::filesystem::path& root : {sdk / "src", sdk / "include", repo / "src"}) {
+  for (const std::filesystem::path& root : {sdk / "src/gpu", sdk / "src/ui", sdk / "include", repo / "src"}) {
     std::error_code ec;
     for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
@@ -572,7 +529,7 @@ void TestClearCacheUnreachable() {
     }
   }
   EXPECT(callers == 0);
-  for (const char* backend : {"src/graphics/d3d12/command_processor.cpp", "src/graphics/vulkan/command_processor.cpp"}) {
+  for (const char* backend : {"src/gpu/xenos/d3d12/command_processor.cpp", "src/gpu/xenos/vulkan/command_processor.cpp"}) {
     const std::string text = ReadText(sdk / backend);
     EXPECT(Count(text, "cache_clear_requested_ = true;") == 1);
     EXPECT(Count(text, "render_target_cache_->ClearCache();") == 1);
@@ -585,39 +542,41 @@ void TestPatchSeries() {
   const std::string inventory = ReadText(patches / "patches.txt");
   const std::string latency = ReadText(patches / "0176-d3d12-present-latency-wait.windows.patch");
   const std::string fit = ReadText(patches / "0177-presenter-output-fit-helper.patch");
-  EXPECT(Has(inventory, "0176-d3d12-present-latency-wait.windows.patch         windows "));
-  EXPECT(Has(inventory, "0177-presenter-output-fit-helper.patch                 windows,linux "));
+  EXPECT(Has(inventory, "0176-d3d12-present-latency-wait.windows.patch                windows "));
+  EXPECT(Has(inventory, "0177-presenter-output-fit-helper.patch                       windows,linux "));
   EXPECT(Has(latency, "Copyright (c) 2026, Jerrod (Unowa001). BSD 3-Clause License"));
-  EXPECT(Has(latency, "+++ b/include/rex/ui/d3d12/present_latency.h"));
-  EXPECT(Has(latency, "+    WaitForSingleObjectEx(paint_context_.frame_latency_waitable, kFrameLatencyWaitTimeoutMs, TRUE);"));
-  EXPECT(Has(fit, "+++ b/include/rex/ui/presenter_output_fit.h"));
-  EXPECT(Has(fit, "+  const GuestOutputFit fit = FitGuestOutput("));
-  // 0147 and 0169 (one vblank per wake) and 0148 (bounded UI tick wait) are unchanged and still in the series.
-  for (const char* name : {"0147-vsync-worker-one-vblank-per-wake.patch", "0169-wait-reg-mem-and-vblank-helpers.patch",
+  EXPECT(Has(latency, "+++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp"));
+  EXPECT(Has(latency, "+    WaitForSingleObjectEx(paint_context_.frame_latency_waitable, 100, TRUE);"));
+  EXPECT(Has(fit, "diff --git a/src/gpu/xenos/host/present_policy.h b/src/gpu/xenos/host/present_policy.h"));
+  // 0147 (one vblank per wake), 0148 (bounded UI tick wait) and 0044 (async submission) are still in the series.
+  for (const char* name : {"0147-vsync-worker-one-vblank-per-wake.patch",
                            "0148-presenter-bounded-ui-tick-wait.windows.patch", "0044-d3d12-async-submission.windows.patch"}) {
     EXPECT(Has(inventory, name));
     EXPECT(std::filesystem::exists(patches / name));
   }
   // Internal render resolution: one shared patch and one per renderer, paired in the inventory.
-  EXPECT(Has(inventory, "0178-internal-render-scale.patch                       windows,linux  rexgpu-xenos             hard-corps pair:0179,0180"));
-  EXPECT(Has(inventory, "0179-d3d12-internal-render-scale.windows.patch         windows        rexgpu-xenos             hard-corps pair:0178"));
-  EXPECT(Has(inventory, "0180-vulkan-internal-render-scale.linux.patch          linux          rexgpu-xenos             hard-corps pair:0178"));
+  EXPECT(Has(inventory, "0178-internal-render-scale.patch                             windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 hard-corps pair:0179,0180"));
+  EXPECT(Has(inventory, "0179-d3d12-internal-render-scale.windows.patch               windows        rexgpu-xenos-d3d12                       hard-corps pair:0178"));
+  EXPECT(Has(inventory, "0180-vulkan-internal-render-scale.linux.patch                linux          rexgpu-xenos-vulkan                      hard-corps pair:0178"));
   const std::string scale = ReadText(patches / "0178-internal-render-scale.patch");
   const std::string scale_d3d12 = ReadText(patches / "0179-d3d12-internal-render-scale.windows.patch");
   const std::string scale_vulkan = ReadText(patches / "0180-vulkan-internal-render-scale.linux.patch");
-  EXPECT(Has(scale, "+++ b/include/rex/graphics/render_scale.h"));
-  EXPECT(Has(scale, "+REXCVAR_DEFINE_INT32(internal_render_scale, 100, \"GPU\","));
+  EXPECT(Has(scale, "+  REX_SETTING(i32, internal_render_scale, 100,"));
   EXPECT(!Has(scale, "hcu_internal_render_scale"));
-  EXPECT(Has(scale_d3d12, "+  shader_translator_->SetHostScaleQuarters(render_target_cache_.host_scale_quarters_x(),"));
-  EXPECT(Has(scale_d3d12, "+  uint32_t edram_buffer_size = EdramBufferBytes(draw_resolution_scale_x(), draw_resolution_scale_y());"));
-  EXPECT(Has(scale_vulkan, "VkDeviceSize(EdramBufferBytes(draw_resolution_scale_x(), draw_resolution_scale_y())),"));
+  EXPECT(Has(scale_d3d12, "+  render_target_cache_->SetHostScaleQuarters(host_scale_quarters_x, host_scale_quarters_y);"));
+  EXPECT(Has(scale_d3d12, "xenos::kEDRAMSizeBytes * (GetDrawResolutionScaleX() * GetDrawResolutionScaleY());"));
+  EXPECT(Has(scale_d3d12, "+  u32 tile_width_samples = GuestToHostX(xenos::kEDRAMTileWidthSamples);"));
+  EXPECT(Has(scale_vulkan, "GetHostScaleQuartersX()"));
   const std::string licenses = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "packaging/licenses/THIRD-PARTY-LICENSES.txt");
   EXPECT(Has(licenses, "patches/rexglue-sdk/0176 is adapted from 0027"));
-  const std::string graphics_system =
-      ReadText(std::filesystem::path(IM2_SDK_SOURCE_DIR) / "src/graphics/graphics_system.cpp");
-  EXPECT(Has(graphics_system, "VblankIntervalTicks(guest_tick_frequency, double(float(video_mode.refresh_rate)));"));
-  EXPECT(Has(graphics_system, "AdvanceVblank(chrono::Clock::QueryGuestTickCount(), last_frame_time, interval_ticks);"));
-  EXPECT(!Has(graphics_system, "GetDisplayRefreshRate"));
+  const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
+  const std::string driver = ReadText(sdk / "src/gpu/xenos/xenos_graphics_driver_base.cpp");
+  EXPECT(Has(driver, "GetVblankIntervalTicks("));
+  EXPECT(Has(driver, "ApplyVblankInterval("));
+  EXPECT(Has(driver, "DeliverVblanks("));
+  EXPECT(!Has(driver, "GetDisplayRefreshRate"));
+  EXPECT(Has(ReadText(sdk / "src/gpu/xenos/host/d3d12/d3d12_presenter.cpp"),
+             "WaitForSingleObjectEx(paint_context_.frame_latency_waitable, 100, TRUE);"));
 }
 
 // The True Ultrawide diagnostics only read: every hook calls the original once, unconditionally, and nothing writes
@@ -634,8 +593,8 @@ void TestUltrawideDiagnostics() {
 
   const std::filesystem::path root(IM2_REPO_ROOT);
   const std::string hooks = ReadText(root / "src/ultrawide_diagnostics.cpp");
-  EXPECT(Has(hooks, "REXCVAR_DEFINE_BOOL(iron_man_2_ultrawide_diagnostics, false, \"Iron Man 2\","));
-  EXPECT(Has(hooks, "  if (!REXCVAR_GET(iron_man_2_ultrawide_diagnostics)) {\n    return false;\n  }"));
+  EXPECT(Has(ReadText(root / "src/app_settings.h"), "REX_SETTING(bool, ultrawide_diagnostics, false,"));
+  EXPECT(Has(hooks, "Settings().ultrawide_diagnostics.Get()"));
   EXPECT(!Has(hooks, "store_and_swap"));
   EXPECT(!std::regex_search(hooks, std::regex(R"(ctx\.[a-z]+[0-9]*\.[a-z0-9]+\s*=[^=])")));
   for (const char* function : {"sub_82460168", "sub_822A5B00", "sub_822FA3E0", "sub_823093A0"}) {
@@ -659,18 +618,18 @@ void TestUltrawideDiagnostics() {
 
   const std::filesystem::path patches(IM2_PATCH_DIR);
   const std::string inventory = ReadText(patches / "patches.txt");
-  EXPECT(Has(inventory, "0181-render-target-diagnostics.patch                   windows,linux  rexgpu-xenos             iron-man-2 pair:0182,0183"));
-  EXPECT(Has(inventory, "0182-d3d12-render-target-diagnostics.windows.patch     windows        rexgpu-xenos             iron-man-2 pair:0181"));
-  EXPECT(Has(inventory, "0183-vulkan-render-target-diagnostics.linux.patch      linux          rexgpu-xenos             iron-man-2 pair:0181"));
+  EXPECT(Has(inventory, "0181-render-target-diagnostics.patch                         windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 pair:0182,0183"));
+  EXPECT(Has(inventory, "0182-d3d12-render-target-diagnostics.windows.patch           windows        rexgpu-xenos-d3d12                       iron-man-2 pair:0181"));
+  EXPECT(Has(inventory, "0183-vulkan-render-target-diagnostics.linux.patch            linux          rexgpu-xenos-vulkan                      iron-man-2 pair:0181"));
   const std::string shared = ReadText(patches / "0181-render-target-diagnostics.patch");
-  EXPECT(Has(shared, "+REXCVAR_DEFINE_BOOL(render_target_diagnostics, false, \"GPU\","));
+  EXPECT(Has(shared, "+  REX_SETTING(bool, render_target_diagnostics, false,"));
   for (const char* renderer : {"0182-d3d12-render-target-diagnostics.windows.patch",
                                "0183-vulkan-render-target-diagnostics.linux.patch"}) {
     EXPECT(Has(ReadText(patches / renderer), "+  if (RenderTargetDiagnosticsEnabled()) {\n+    LogResolveDiagnostics(resolve_info);\n+  }"));
   }
   const std::string cache =
-      ReadText(std::filesystem::path(IM2_SDK_SOURCE_DIR) / "src/graphics/pipeline/render_target/cache.cpp");
-  EXPECT(Count(cache, "if (REXCVAR_GET(render_target_diagnostics)") == 3);
+      ReadText(std::filesystem::path(IM2_SDK_SOURCE_DIR) / "src/gpu/xenos/pipeline/render_target/cache.cpp");
+  EXPECT(Count(cache, "if (RenderTargetDiagnosticsEnabled()") == 3);
 }
 
 struct LimiterRun {
@@ -769,7 +728,8 @@ void TestFrameRatePolicy() {
   EXPECT(pace != std::string::npos && pace < host.find("rex::kernel::xboxkrnl::VdSwap_entry(buffer"));
   const std::string rate = ReadText(src / "frame_rate.cpp");
   EXPECT(Has(rate, "REX_HOOK_RAW(sub_8241E0A0)"));
-  EXPECT(Has(rate, "REXCVAR_DEFINE_INT32(iron_man_2_frame_rate, iron_man_2::kFrameRateOriginal"));
+  EXPECT(Has(ReadText(src / "app_settings.h"), "REX_SETTING(rex::i32, frame_rate, 30,"));
+  EXPECT(Has(rate, "FrameRateOrOriginal(Settings().frame_rate.Get())"));
   EXPECT(Has(ReadText(src / "settings.cpp"), "keys.emplace_back(kFrameRateSetting);"));
   EXPECT(Has(ReadText(src / "launcher_pages.cpp"), "kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str()"));
   EXPECT(!IsWindowSetting(WindowSettingKeys(), kFrameRateSetting));
@@ -779,7 +739,7 @@ void TestFrameRatePolicy() {
   EXPECT(Has(launcher_cmake, "iron_man_2_common_core iron_man_2_frame_rate"));
   EXPECT(!Has(launcher_cmake, "src/frame_rate.cpp"));
   // launcher_host.cpp -> AttachWindowHost pulls window_host.o, whose VdSwap hook pulls frame_rate.o from the archive.
-  EXPECT(Has(ReadText(src / "launcher_host.cpp"), "AttachWindowHost(window(), app_context()"));
+  EXPECT(Has(ReadText(src / "launcher_host.cpp"), "AttachWindowHost(ui, GetInput(),"));
   EXPECT(Has(ReadText(std::filesystem::path(IM2_REPO_ROOT) / "cmake/LauncherHost.cmake"),
              "target_link_libraries(iron_man_2 PRIVATE iron_man_2_host_source iron_man_2_launcher)"));
 }

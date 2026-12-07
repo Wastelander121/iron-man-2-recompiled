@@ -3,7 +3,7 @@ $CodegenXex = 'game/xex/default.xex'
 $CodegenOutput = 'generated/default'
 $CodegenStamp = 'generated/codegen-inputs.stamp'
 $CodegenPartition = 'codegen.partition.json'
-$CodegenOutputName = '^(sources\.cmake|codegen\.partition\.json|iron_man_2_(init\.(cpp|h)|register\.cpp|pch\.h|funcs(\.\d+)?\.h|recomp\.\d+\.cpp))$'
+$CodegenOutputName = '^(sources\.cmake|codegen\.(partition\.json|mmio\.json|stamp|build\.stamp)|iron_man_2_(init\.(cpp|h)|register\.cpp|pch\.h|funcs(\.\d+)?\.h|recomp\.\d+\.cpp))$'
 
 function Get-GameIdentity([string]$Root) {
     $header = [IO.File]::ReadAllText((Join-Path $Root 'src/game_manifest.h'))
@@ -43,7 +43,7 @@ function Get-CodegenInputItems([string]$Root) {
 function Get-CodegenInputStamp([string]$Root, [string]$Sdk, $Items) {
     $runtime = Read-RuntimeStamp $Sdk
     $identity = Get-GameIdentity $Root
-    $lines = @('schema=2', "rexglue=$($runtime.Hashes['bin/rexglue.exe'])", "loader_patches=$(Get-RuntimeCodegenPatchSha256)",
+    $lines = @('schema=3', "rexglue=$($runtime.Hashes['bin/rexglue.exe'])", "loader_patches=$(Get-RuntimeCodegenPatchSha256)",
         "image_base=$($identity.ImageBase)", "entry_point=$($identity.EntryPoint)")
     foreach ($key in $Items.Keys) {
         if (-not (Test-Path -LiteralPath $Items[$key] -PathType Leaf)) { throw "Missing codegen input $key. Run tools\prepare-media.ps1 -Iso <file>." }
@@ -61,11 +61,13 @@ function Get-CodegenOutputFiles([string]$Output, $Identity) {
     $sourceFile = Join-Path $Output 'sources.cmake'
     if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) { throw 'Missing generated/default/sources.cmake' }
     $lines = @(Get-Content -LiteralPath $sourceFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
-    if ($lines.Count -lt 5 -or $lines[0] -cne 'set(GENERATED_SOURCES' -or $lines[-1] -cne ')') {
-        throw 'Unexpected sources.cmake format for ReXGlue 0.10.0'
+    $close = [Array]::IndexOf($lines, ')')
+    if ($lines.Count -lt 5 -or $lines[0] -cne 'set(GENERATED_SOURCES' -or $close -lt 2 -or
+        @($lines | Select-Object -Skip ($close + 1) | Where-Object { $_ -cne 'set(GENERATED_PREFIX "iron_man_2")' }).Count) {
+        throw 'Unexpected sources.cmake format for ReXGlue 0.13.1'
     }
     $names = [Collections.Generic.List[string]]::new()
-    foreach ($line in $lines[1..($lines.Count - 2)]) {
+    foreach ($line in $lines[1..($close - 1)]) {
         if ($line -cnotmatch '^\$\{CMAKE_CURRENT_LIST_DIR\}/(iron_man_2_(init|register|recomp\.\d+)\.cpp)$' -or
             $names.Contains($Matches[1])) { throw "Unexpected generated source: $line" }
         $names.Add($Matches[1])
@@ -74,9 +76,11 @@ function Get-CodegenOutputFiles([string]$Output, $Identity) {
     if (-not $parts.Count -or -not $names.Contains('iron_man_2_init.cpp') -or -not $names.Contains('iron_man_2_register.cpp')) {
         throw 'Incomplete generated source list'
     }
-    $names.AddRange([string[]]@('sources.cmake', 'iron_man_2_init.h', 'iron_man_2_pch.h', 'iron_man_2_funcs.h'))
+    $names.AddRange([string[]]@('sources.cmake', 'iron_man_2_init.h', 'iron_man_2_pch.h'))
     foreach ($part in $parts) { $names.Add(($part -replace '_recomp\.(\d+)\.cpp$', '_funcs.$1.h')) }
-    if (Test-Path -LiteralPath (Join-Path $Output $CodegenPartition)) { $names.Add($CodegenPartition) }
+    foreach ($sidecar in $CodegenPartition, 'codegen.mmio.json', 'codegen.stamp', 'codegen.build.stamp') {
+        if (Test-Path -LiteralPath (Join-Path $Output $sidecar)) { $names.Add($sidecar) }
+    }
     foreach ($name in $names) {
         $path = Confirm-LocalPath $Output (Join-Path $Output $name)
         if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
@@ -87,7 +91,7 @@ function Get-CodegenOutputFiles([string]$Output, $Identity) {
     $pch = [IO.File]::ReadAllText((Join-Path $Output 'iron_man_2_pch.h'))
     if ($pch -notmatch "(?m)^#define REX_IMAGE_BASE $($Identity.ImageBase)ull\s*$") { throw 'Unexpected generated image base' }
     $init = [IO.File]::ReadAllText((Join-Path $Output 'iron_man_2_init.cpp'))
-    $table = [regex]::Match($init, '(?s)PPCFuncMapping PPCFuncMappings\[\]\s*=\s*\{(.*?)\};')
+    $table = [regex]::Match($init, '(?s)PPCFuncMapping kPPCFuncMappings\[\]\s*=\s*\{(.*?)\};')
     $entry = [regex]::Match($table.Groups[1].Value, "(?im)^\s*\{\s*$($Identity.EntryPoint),\s*(\w+)\s*\},")
     if (-not $entry.Success -or $entry.Groups[1].Value -eq 'nullptr') { throw "No mapping for guest entry point $($Identity.EntryPoint)" }
     return $names

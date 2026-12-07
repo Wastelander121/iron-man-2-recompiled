@@ -1,0 +1,26 @@
+The presenter's letterbox and pillarbox placement of the guest picture moves, unchanged, into
+presenter_output_fit.h, so the fit a 16:9 picture gets on 4:3, 16:10, 21:9 and 32:9 surfaces, with present_letterbox
+on or off, is tested headless against the code the presenter runs. The overflow checks use 64-bit products.
+
+diff --git a/src/gpu/xenos/host/present_policy.h b/src/gpu/xenos/host/present_policy.h
+index 8956e8ccbe348e223f7a896c30d97fac99a3490c..ac38d32e40b88af8efdd90a7d3b9a94e416efa0d 100644
+--- a/src/gpu/xenos/host/present_policy.h
++++ b/src/gpu/xenos/host/present_policy.h
+@@ -193,7 +193,7 @@ constexpr PresentRect ComputePresentRect(u32 surface_width, u32 surface_height,
+     }
+     rect.height = RescaleUnsigned(surface_width, aspect_y, aspect_x);
+     bool bars = false;
+-    if (rect.height * safe_area > surface_height * 100) {
++    if (static_cast<u64>(rect.height) * safe_area > static_cast<u64>(surface_height) * 100) {
+       rect.height = RescaleUnsigned(surface_height, 100, safe_area);
+       bars = true;
+     }
+@@ -211,7 +211,7 @@ constexpr PresentRect ComputePresentRect(u32 surface_width, u32 surface_height,
+     }
+     rect.width = RescaleUnsigned(surface_height, aspect_x, aspect_y);
+     bool bars = false;
+-    if (rect.width * safe_area > surface_width * 100) {
++    if (static_cast<u64>(rect.width) * safe_area > static_cast<u64>(surface_width) * 100) {
+       rect.width = RescaleUnsigned(surface_width, 100, safe_area);
+       bars = true;
+     }

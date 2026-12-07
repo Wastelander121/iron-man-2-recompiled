@@ -61,7 +61,7 @@ enum class PlayPageAction { kNone, kInstallImage, kUseFolder };
 
 PlayPageAction DrawPlayPage(trg::Ui& ui, const PlayPageInfo& info, trg::Task& install);
 
-using AchievementIcon = std::function<ImTextureID(const rex::system::AchievementInfo&)>;
+using AchievementIcon = std::function<ImTextureID(const rex::Achievement&)>;
 
 // `entries` is null when the installed game files hold no readable achievements.
 void DrawAchievementsPage(trg::Ui& ui, bool installed, const std::vector<AchievementEntry>* entries,

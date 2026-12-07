@@ -1,0 +1,132 @@
+diff --git a/src/base/perf/counter.cpp b/src/base/perf/counter.cpp
+index 07b89de8fa474bc15796e4832796c5c27c07377b..2061fc4a0d6b4cdf6960071c793b619157adbe29 100644
+--- a/src/base/perf/counter.cpp
++++ b/src/base/perf/counter.cpp
+@@ -35,8 +35,11 @@ namespace rex::platform {
+ 
+ namespace {
+ 
++constexpr i64 kFunctionsDispatchedBatch = 1024;
++
+ std::array<std::atomic<i64>, kMaxCounters> g_counters{};
+ std::array<std::atomic<i64>, kMaxCounters> g_snapshot{};
++std::atomic<size_t> g_functions_dispatched_idx{kMaxCounters};
+ 
+ constexpr size_t kNameCapacity = 48;
+ using CounterName = std::array<char, kNameCapacity>;
+@@ -91,6 +94,9 @@ Result<CounterID> RegisterCounter(const char* name, CounterType type) {
+   }
+   g_names[count] = MakeName(name);
+   g_types[count] = type;
++  if (std::strcmp(name, "functions_dispatched") == 0) {
++    g_functions_dispatched_idx.store(count, std::memory_order_release);
++  }
+   g_count.store(count + 1, std::memory_order_release);
+   return static_cast<CounterID>(count);
+ }
+@@ -120,8 +126,18 @@ void SetCounter(CounterID id, i64 value) {
+ 
+ void IncrementCounter(CounterID id, i64 delta) {
+   const size_t idx = static_cast<size_t>(id);
+-  if (idx < kMaxCounters)
+-    g_counters[idx].fetch_add(delta, std::memory_order_relaxed);
++  if (idx >= kMaxCounters)
++    return;
++  if (idx == g_functions_dispatched_idx.load(std::memory_order_relaxed)) [[likely]] {
++    thread_local i64 pending = 0;
++    pending += delta;
++    if (pending >= kFunctionsDispatchedBatch) {
++      g_counters[idx].fetch_add(pending, std::memory_order_relaxed);
++      pending = 0;
++    }
++    return;
++  }
++  g_counters[idx].fetch_add(delta, std::memory_order_relaxed);
+ }
+ 
+ i64 GetCounter(CounterID id) {
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+index 0a70a47c3da78ac7d10c67e0f8c7e05a9ac52093..35c5cf07691e5cc94463b38f07ed981c932a8af3 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -155,6 +155,11 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
+ 
+   vsync_worker_running_ = true;
+   auto thread = guest_interrupts_->StartHostThread("GPU VSync", [this](const std::stop_token&) {
++#if REX_PLATFORM_WIN32
++    if (auto* current = rex::platform::Thread::GetCallingThread()) {
++      current->SetPriority(rex::platform::ThreadPriority::kAboveNormal);
++    }
++#endif
+     f64 refresh_rate_hz = std::max(1.0, static_cast<f64>(title_info_.video_mode.refresh_rate));
+     u64 guest_tick_frequency = Clock::GetGuestTickFrequency();
+     u64 no_vsync_interval_ticks = std::max(static_cast<u64>(1), guest_tick_frequency / 1000);
+@@ -176,11 +181,14 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
+           [this] { MarkVblank(); }, [this] { return vsync_worker_running_.load(); });
+       const u64 current_time = Clock::QueryGuestTickCount();
+       const u64 next_time = last_frame_time + interval_ticks;
+-      const u64 remaining_ticks = next_time > current_time ? next_time - current_time : 0;
+-      rex::platform::SleepFor(std::min<std::chrono::nanoseconds>(
+-          std::chrono::nanoseconds(
+-              static_cast<i64>(static_cast<f64>(remaining_ticks) * nanoseconds_per_tick)),
+-          kLongestSleep));
++      if (next_time <= current_time) {
++        continue;
++      }
++      const f64 remaining_ns = static_cast<f64>(next_time - current_time) * nanoseconds_per_tick /
++                               std::max(Clock::GetGuestTimeScalar(), 1e-3);
++      const auto sleep = std::chrono::nanoseconds{static_cast<i64>(std::clamp(
++          remaining_ns, 1e6, std::chrono::duration<f64, std::nano>{kLongestSleep}.count()))};
++      rex::platform::SleepFor(sleep);
+     }
+   });
+   if (!thread) {
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+index 12b62b44ff5d207ded9031cc3dd86d8bc3da278d..999a7ec591182fad2b6b8f54dd16a751ae742c3f 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -15,6 +15,10 @@
+ #include <cstddef>
+ #include <string>
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
++
+ #include <rex/chrono.h>
+ #include <rex/kernel/xboxkrnl.h>
+ #include <rex/logging/log_category.h>
+@@ -475,6 +479,16 @@ u32 RtlInitializeCriticalSectionAndSpinCount_entry(GuestPtrT<X_RTL_CRITICAL_SECT
+   return RtlInitializeCriticalSectionAndSpinCount(cs, spin_count);
+ }
+ 
++constexpr int kCriticalSectionIdleSpins = 256;
++
++inline void SpinPause() {
++#if defined(__x86_64__) || defined(_M_X64)
++  _mm_pause();
++#elif defined(__aarch64__)
++  __builtin_arm_yield();
++#endif
++}
++
+ void RtlEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
+   u32 cur_thread = KernelThread::GetCallingThread()->GetGuestObject();
+   u32 spin_count = cs->header.absolute * 256;
+@@ -507,6 +521,16 @@ void RtlEnterCriticalSection_entry(GuestPtrT<X_RTL_CRITICAL_SECTION> cs) {
+     }
+   }
+ 
++  // Brief pause-spin before entering kernel wait; only free locks without waiters read -1.
++  for (int i = 0; i < kCriticalSectionIdleSpins; ++i) {
++    if (cs->lock_count.Load(std::memory_order_relaxed) == -1 && TryAcquireLockCount(*cs)) {
++      cs->owning_thread = cur_thread;
++      cs->recursion_count = 1;
++      return;
++    }
++    SpinPause();
++  }
++
+   if (AddLockCount(*cs, 1) != 0) {
+     AcquireContended(cs);
+   }

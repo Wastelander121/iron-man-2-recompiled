@@ -13,13 +13,13 @@
 #include <string>
 #include <vector>
 
-#include <rex/graphics/shader_storage_validation.h>
+#include "gpu/xenos/shader_storage_validation.h"
 
 #include "test_isolation.h"
 
 namespace {
 
-namespace storage = rex::graphics::shader_storage;
+namespace storage = rex::gpu::shader_storage;
 namespace isolation = iron_man_2::test_isolation;
 namespace fs = std::filesystem;
 
@@ -172,13 +172,12 @@ void TestPipelineStorageIdentity() {
 
 void TestPipelineStorageEntryCount() {
   const size_t header = sizeof(storage::PipelineStorageHeader), entry = 208;
-  EXPECT(storage::PipelineStorageEntryCount(-1, header, entry) == 0);
   EXPECT(storage::PipelineStorageEntryCount(0, header, entry) == 0);
-  EXPECT(storage::PipelineStorageEntryCount(int64_t(header) - 1, header, entry) == 0);
-  EXPECT(storage::PipelineStorageEntryCount(int64_t(header), header, entry) == 0);
-  EXPECT(storage::PipelineStorageEntryCount(int64_t(header + entry), header, entry) == 1);
-  EXPECT(storage::PipelineStorageEntryCount(int64_t(header + entry * 3 + entry - 1), header, entry) == 3);
-  EXPECT(storage::PipelineStorageEntryCount(int64_t(header + entry), header, 0) == 0);
+  EXPECT(storage::PipelineStorageEntryCount(uint64_t(header) - 1, header, entry) == 0);
+  EXPECT(storage::PipelineStorageEntryCount(uint64_t(header), header, entry) == 0);
+  EXPECT(storage::PipelineStorageEntryCount(uint64_t(header + entry), header, entry) == 1);
+  EXPECT(storage::PipelineStorageEntryCount(uint64_t(header + entry * 3 + entry - 1), header, entry) == 3);
+  EXPECT(storage::PipelineStorageEntryCount(uint64_t(header + entry), header, 0) == 0);
 }
 
 // Real files: a header written by one build is read back and judged by another.
@@ -396,7 +395,7 @@ void ExpectLoader(const std::string& source, const std::string& translator, cons
   EXPECT(!Has(source, "pipeline_storage_version_swapped"));
   EXPECT(!Has(source, "pipeline_storage_magic ="));
   // The shader file keeps its own format version: a translator change must not discard guest microcode.
-  EXPECT(Has(source, "rex::byte_swap(shader_storage_file_header.version_swapped) == ShaderStoredHeader::kVersion"));
+  EXPECT(Has(source, "shader_storage_file_header.version == ShaderStoredHeader::kVersion"));
 }
 
 void TestPatches() {
@@ -407,20 +406,20 @@ void TestPatches() {
   const std::string inventory = ReadText(patches / "patches.txt");
 
   // The series are kept apart: the helper is shared, each renderer's loader is patched in its own series.
-  EXPECT(FilesOfPatch(shared) == std::vector<std::string>{"include/rex/graphics/shader_storage_validation.h"});
-  EXPECT(FilesOfPatch(d3d12) == std::vector<std::string>{"src/graphics/d3d12/pipeline_cache.cpp"});
-  EXPECT(FilesOfPatch(vulkan) == std::vector<std::string>{"src/graphics/vulkan/pipeline_cache.cpp"});
-  EXPECT(Has(inventory, "0198-shader-storage-validation.patch                       windows,linux  rexgpu-xenos"));
-  EXPECT(Has(inventory, "0199-d3d12-shader-storage-integrity.windows.patch          windows        rexgpu-xenos"));
-  EXPECT(Has(inventory, "0200-vulkan-shader-storage-integrity.linux.patch           linux          rexgpu-xenos"));
+  EXPECT(FilesOfPatch(shared) == std::vector<std::string>{"src/gpu/xenos/shader_storage_validation.h"});
+  EXPECT(FilesOfPatch(d3d12) == std::vector<std::string>{"src/gpu/xenos/d3d12/pipeline_cache.cpp"});
+  EXPECT(FilesOfPatch(vulkan) == std::vector<std::string>{"src/gpu/xenos/vulkan/pipeline_cache.cpp"});
+  EXPECT(Has(inventory, "0198-shader-storage-validation.patch") && Has(inventory, "windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 pair:0199,0200"));
+  EXPECT(Has(inventory, "0199-d3d12-shader-storage-integrity.windows.patch") && Has(inventory, "windows        rexgpu-xenos-d3d12                       iron-man-2 pair:0198"));
+  EXPECT(Has(inventory, "0200-vulkan-shader-storage-integrity.linux.patch") && Has(inventory, "linux          rexgpu-xenos-vulkan                      iron-man-2 pair:0198"));
 
   // Both loaders compare each version on its own and validate before reading.
-  EXPECT(Has(d3d12, "+#include <rex/graphics/shader_storage_validation.h>"));
-  EXPECT(Has(d3d12, "-  const uint32_t pipeline_storage_version_swapped = rex::byte_swap(\n-      std::max(PipelineDescription::kVersion, DxbcShaderTranslator::Modification::kVersion));"));
-  EXPECT(Has(d3d12, "+          DxbcShaderTranslator::Modification::kVersion, sizeof(PipelineDescription),"));
-  EXPECT(Has(vulkan, "+#include <rex/graphics/shader_storage_validation.h>"));
-  EXPECT(Has(vulkan, "-  const uint32_t pipeline_storage_version_swapped = rex::byte_swap(\n-      std::max(PipelineDescription::kVersion, SpirvShaderTranslator::Modification::kVersion));"));
-  EXPECT(Has(vulkan, "+          SpirvShaderTranslator::Modification::kVersion, sizeof(PipelineDescription),"));
+  EXPECT(Has(d3d12, "+#include \"gpu/xenos/shader_storage_validation.h\""));
+  EXPECT(Has(d3d12, "-  const u32 pipeline_storage_version =\n-      std::max(PipelineDescription::kVersion, DXBCShaderTranslator::Modification::kVersion);"));
+  EXPECT(Has(d3d12, "+          DXBCShaderTranslator::Modification::kVersion, sizeof(PipelineDescription),"));
+  EXPECT(Has(vulkan, "+#include \"gpu/xenos/shader_storage_validation.h\""));
+  EXPECT(Has(vulkan, "-  const u32 pipeline_storage_version =\n-      std::max(PipelineDescription::kVersion, SPIRVShaderTranslator::Modification::kVersion);"));
+  EXPECT(Has(vulkan, "+          SPIRVShaderTranslator::Modification::kVersion, sizeof(PipelineDescription),"));
   EXPECT(!Has(d3d12, "+  const uint32_t pipeline_storage_version_swapped"));
   EXPECT(!Has(vulkan, "+  const uint32_t pipeline_storage_version_swapped"));
   // Only the pipeline description file changes identity: the guest microcode file and the driver cache (patch 0196) do not.
@@ -431,19 +430,19 @@ void TestPatches() {
   }
 
   // The helper the test compiles is the helper in the patch.
-  const std::string patched_helper = NewFileFromPatch(shared, "include/rex/graphics/shader_storage_validation.h");
+  const std::string patched_helper = NewFileFromPatch(shared, "src/gpu/xenos/shader_storage_validation.h");
   EXPECT(!patched_helper.empty());
   EXPECT(patched_helper == ReadText(IM2_SHADER_STORAGE_HEADER));
 }
 
 void TestPatchedSources() {
   const fs::path sdk(IM2_SDK_SOURCE_DIR);
-  const std::string helper = ReadText(sdk / "include/rex/graphics/shader_storage_validation.h");
+  const std::string helper = ReadText(sdk / "src/gpu/xenos/shader_storage_validation.h");
   if (helper.empty()) {
     std::printf("  Patched Windows source: NOT RUN (the source tree has not received patch 0198)\n");
   } else {
     EXPECT(helper == ReadText(IM2_SHADER_STORAGE_HEADER));
-    ExpectLoader(ReadText(sdk / "src/graphics/d3d12/pipeline_cache.cpp"), "DxbcShaderTranslator::Modification::kVersion",
+    ExpectLoader(ReadText(sdk / "src/gpu/xenos/d3d12/pipeline_cache.cpp"), "DXBCShaderTranslator::Modification::kVersion",
                  "Direct3D 12");
   }
 
@@ -453,14 +452,14 @@ void TestPatchedSources() {
     return;
   }
   const fs::path tree(linux_root);
-  EXPECT(ReadText(tree / "include/rex/graphics/shader_storage_validation.h") == ReadText(IM2_SHADER_STORAGE_HEADER));
-  ExpectLoader(ReadText(tree / "src/graphics/vulkan/pipeline_cache.cpp"), "SpirvShaderTranslator::Modification::kVersion",
+  EXPECT(ReadText(tree / "src/gpu/xenos/shader_storage_validation.h") == ReadText(IM2_SHADER_STORAGE_HEADER));
+  ExpectLoader(ReadText(tree / "src/gpu/xenos/vulkan/pipeline_cache.cpp"), "SPIRVShaderTranslator::Modification::kVersion",
                "Vulkan");
   // The driver pipeline cache of patch 0196 is untouched.
-  const std::string vulkan = ReadText(tree / "src/graphics/vulkan/pipeline_cache.cpp");
+  const std::string vulkan = ReadText(tree / "src/gpu/xenos/vulkan/pipeline_cache.cpp");
   EXPECT(Has(vulkan, "ReadPipelineCacheFile(driver_pipeline_cache_path_, identity, payload)"));
   EXPECT(Has(vulkan, "WritePipelineCacheFileAtomic("));
-  EXPECT(Has(ReadText(tree / "include/rex/graphics/vulkan/pipeline_cache_blob.h"), "kFormatVersion = 1;"));
+  EXPECT(Has(ReadText(tree / "src/gpu/xenos/vulkan/pipeline_cache_blob.h"), "kFormatVersion = 1;"));
 }
 
 }  // namespace

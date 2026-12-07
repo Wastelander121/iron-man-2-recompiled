@@ -17,10 +17,11 @@ function Get-GuestSymbolInventory([string]$Dir) {
     $declared = @{}
     $defined = @{}
     $registered = New-Object System.Collections.Generic.List[object]
-    $files = @{ Headers = 0; Sources = 0; Registers = 0 }
+    $files = @{ Headers = 0; Sources = 0; Registers = 0; Aggregate = $false }
     foreach ($file in Get-ChildItem -LiteralPath $Dir -File) {
         if ($file.Name -like '*_funcs*.h') {
             $files.Headers++
+            if ($file.Name -like '*_funcs.h') { $files.Aggregate = $true }
             foreach ($m in $declare.Matches([IO.File]::ReadAllText($file.FullName))) { $declared[$m.Groups[1].Value] = $true }
         } elseif ($file.Name -like '*_recomp.*.cpp') {
             $files.Sources++
@@ -68,7 +69,8 @@ function Get-GuestSymbolProblems($Inventory, [int]$Limit = 10) {
     }
     & $add 'defined more than once' @($Inventory.Defined.Keys | Where-Object { $Inventory.Defined[$_].Count -gt 1 } | Sort-Object)
     & $add 'declared but never defined' @($Inventory.Declared.Keys | Where-Object { -not $Inventory.Defined.ContainsKey($_) -and -not (Test-RuntimeImport $_) } | Sort-Object)
-    & $add 'defined but never declared' @($Inventory.Defined.Keys | Where-Object { -not $Inventory.Declared.ContainsKey($_) } | Sort-Object)
+    # ReXGlue 0.13 declares callees in per-partition headers; only an aggregate header lists every definition.
+    if ($Inventory.Files.Aggregate) { & $add 'defined but never declared' @($Inventory.Defined.Keys | Where-Object { -not $Inventory.Declared.ContainsKey($_) } | Sort-Object) }
     & $add 'registered but never defined' @($byName.Keys | Where-Object { -not $Inventory.Defined.ContainsKey($_) -and -not (Test-RuntimeImport $_) } | Sort-Object)
     & $add 'defined but never registered' @($Inventory.Defined.Keys | Where-Object { -not $byName.ContainsKey($_) } | Sort-Object)
     & $add 'registered more than once' $duplicateNames

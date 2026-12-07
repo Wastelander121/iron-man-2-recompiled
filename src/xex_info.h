@@ -17,7 +17,7 @@ namespace iron_man_2::xex {
 using Reader = std::function<bool(uint64_t offset, void* out, size_t length)>;
 // True asks to stop at the next safe point.
 using Cancelled = std::function<bool()>;
-// ReXGlue's lzx_decompress (rex/system/lzx.h), 0 on success. Only the launcher links the runtime that provides it.
+// The ReXGlue SDK's LZX decoder (src/lzx_decoder.h), 0 on success; null where it is not linked.
 using LzxDecompress = int (*)(const void* data, size_t size, void* out, size_t out_size, uint32_t window_size,
                               void* window, size_t window_size_bytes);
 

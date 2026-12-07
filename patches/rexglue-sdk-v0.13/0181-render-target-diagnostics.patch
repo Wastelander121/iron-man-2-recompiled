@@ -1,0 +1,303 @@
+Opt-in render target diagnostics (render_target_diagnostics, off by default) for the True Ultrawide
+investigation: each distinct render target creation, EDRAM ownership change, binding with its viewport and
+scissor, and resolve is logged once at info level, with a fixed limit per kind, from the shared render target
+cache; nothing about rendering changes. The renderers call the resolve log in 0182 and 0183.
+
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index bedd9581a505b423326e121a1f29714b32ce150a..97c820281dc14fa9b87733c06776c0320de46550 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -13,12 +13,14 @@
+ #include <cmath>
+ #include <cstring>
+ #include <iterator>
++#include <string>
+ #include <tuple>
+ #include <unordered_set>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+ #include "gpu/xenos/pipeline/render_target/cache.h"
++#include "gpu/xenos/pipeline/render_target/diagnostics.h"
+ #include <rex/xenos/register.h>
+ #include "gpu/xenos/draw_state.h"
+ #include <rex/xenos/fetch.h>
+@@ -29,6 +31,56 @@
+ 
+ namespace rex::gpu {
+ 
++namespace {
++
++DiagnosticDedup g_created_targets(256);
++DiagnosticDedup g_ownership_changes(256);
++DiagnosticDedup g_bindings(512);
++DiagnosticDedup g_resolves(512);
++
++bool AdmitDiagnostic(DiagnosticDedup& dedup, u64 key, const char* kind) {
++  switch (dedup.Admit(key)) {
++    case DiagnosticDedup::Decision::kLog:
++      return true;
++    case DiagnosticDedup::Decision::kLimitReached:
++      REXGPU_INFO("Render target diagnostics: {} limit reached, no more are logged", kind);
++      return false;
++    default:
++      return false;
++  }
++}
++
++}  // namespace
++
++void RenderTargetCache::LogResolveDiagnostics(const draw_state::ResolveRequest& info) {
++  const bool depth = info.IsCopyingDepth();
++  const draw_state::ResolveEDRAMLayout source = depth ? info.depth_edram_info : info.color_edram_info;
++  const u32 key[] = {info.rb_copy_control.value,       source.packed,
++                     info.coordinate_info.packed,      info.height_div_8,
++                     info.copy_dest_info.value,        info.copy_dest_coordinate_info.packed,
++                     info.copy_dest_base};
++  if (!AdmitDiagnostic(g_resolves, DiagnosticHash(key, std::size(key)), "resolve")) {
++    return;
++  }
++  REXGPU_INFO(
++      "Render target diagnostics: resolve {} src base {} pitch {} {}xMSAA format {} offset {},{} "
++      "size {}x{} -> dest 0x{:08X} format {} pitch {} height {} offset {},{} extent 0x{:08X}+0x{:X} "
++      "clear depth {} color {}",
++      depth ? "depth" : "color", static_cast<u32>(source.base_tiles),
++      static_cast<u32>(source.pitch_tiles),
++      static_cast<u32>(1) << static_cast<u32>(source.msaa_samples), static_cast<u32>(source.format),
++      static_cast<u32>(info.coordinate_info.edram_offset_x_div_8) * 8,
++      static_cast<u32>(info.coordinate_info.edram_offset_y_div_8) * 8,
++      static_cast<u32>(info.coordinate_info.width_div_8) * 8, info.height_div_8 * 8,
++      info.copy_dest_base, static_cast<u32>(info.copy_dest_info.copy_dest_format),
++      static_cast<u32>(info.copy_dest_coordinate_info.pitch_aligned_div_32) * 32,
++      static_cast<u32>(info.copy_dest_coordinate_info.height_aligned_div_32) * 32,
++      static_cast<u32>(info.copy_dest_coordinate_info.offset_x_div_8) * 8,
++      static_cast<u32>(info.copy_dest_coordinate_info.offset_y_div_8) * 8,
++      info.copy_dest_extent_start, info.copy_dest_extent_length, info.IsClearingDepth(),
++      info.IsClearingColor());
++}
++
+ void RenderTargetCache::GetPSIColorClampsAndKeepMasks(xenos::ColorRenderTargetFormat format,
+                                                       u32 write_mask, f32& clamp_rgb_low,
+                                                       f32& clamp_alpha_low, f32& clamp_rgb_high,
+@@ -717,6 +769,9 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
+     ownership_memo_count_ = edram_bases_sorted_count;
+     ownership_memo_generation_ = ownership_generation_;
+   }
++  if (RenderTargetDiagnosticsEnabled()) {
++    LogBindingDiagnostics(edram_bases_sorted, edram_bases_sorted_count, rt_keys, rt_lengths_tiles);
++  }
+ 
+   if (interlock_barrier_only) {
+     return true;
+@@ -1334,6 +1389,16 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(Rend
+           key.is_depth ? "depth" : "color", static_cast<u32>(key.resource_format),
+           static_cast<u32>(key.base_tiles));
+     }
++    if (RenderTargetDiagnosticsEnabled() &&
++        AdmitDiagnostic(g_created_targets, key.key, "render target creation")) {
++      REXGPU_INFO(
++          "Render target diagnostics: created {}x{} {}xMSAA {} format {} pitch {} tiles at EDRAM "
++          "base {} (host {}x{} draw scale, {}/4 host scale){}",
++          width, height, static_cast<u32>(1) << static_cast<u32>(key.msaa_samples),
++          key.is_depth ? "depth" : "color", static_cast<u32>(key.resource_format),
++          key.GetPitchTiles(), static_cast<u32>(key.base_tiles), GetDrawResolutionScaleX(),
++          GetDrawResolutionScaleY(), GetHostScaleQuartersX(), render_target ? "" : ", failed");
++    }
+     render_targets_.emplace(key, std::move(created));
+   }
+   return render_target;
+@@ -1388,6 +1453,77 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
+   return false;
+ }
+ 
++void RenderTargetCache::LogOwnershipDiagnostics(RenderTargetKey dest, RenderTargetKey source,
++                                                u32 start_tiles, u32 end_tiles) {
++  if (!AdmitDiagnostic(g_ownership_changes, (static_cast<u64>(dest.key) << 32) | source.key,
++                       "EDRAM ownership change")) {
++    return;
++  }
++  REXGPU_INFO(
++      "Render target diagnostics: EDRAM tiles {}-{} pass from {} format {} base {} pitch {} "
++      "{}xMSAA to {} format {} base {} pitch {} {}xMSAA",
++      start_tiles, end_tiles, source.is_depth ? "depth" : "color",
++      static_cast<u32>(source.resource_format), static_cast<u32>(source.base_tiles),
++      source.GetPitchTiles(), static_cast<u32>(1) << static_cast<u32>(source.msaa_samples),
++      dest.is_depth ? "depth" : "color", static_cast<u32>(dest.resource_format),
++      static_cast<u32>(dest.base_tiles), dest.GetPitchTiles(),
++      static_cast<u32>(1) << static_cast<u32>(dest.msaa_samples));
++}
++
++void RenderTargetCache::LogBindingDiagnostics(const std::pair<u32, u32>* edram_bases_sorted,
++                                              u32 count, const RenderTargetKey* rt_keys,
++                                              const u32* rt_lengths_tiles) {
++  const xenos::RegisterFile& regs = GetRegisterFile();
++  u32 key[2 * (1 + xenos::kMaxColorRenderTargets) + 9];
++  size_t key_size = 0;
++  for (u32 i = 0; i < count; ++i) {
++    key[key_size++] = rt_keys[edram_bases_sorted[i].second].key;
++    key[key_size++] = rt_lengths_tiles[i];
++  }
++  for (xenos::Register reg :
++       {xenos::Register::PA_CL_VPORT_XSCALE, xenos::Register::PA_CL_VPORT_XOFFSET,
++        xenos::Register::PA_CL_VPORT_YSCALE, xenos::Register::PA_CL_VPORT_YOFFSET,
++        xenos::Register::PA_CL_VTE_CNTL, xenos::Register::PA_SC_WINDOW_OFFSET,
++        xenos::Register::PA_SC_WINDOW_SCISSOR_TL, xenos::Register::PA_SC_WINDOW_SCISSOR_BR,
++        xenos::Register::PA_SC_SCREEN_SCISSOR_BR}) {
++    key[key_size++] = regs[reg];
++  }
++  if (!AdmitDiagnostic(g_bindings, DiagnosticHash(key, key_size), "binding")) {
++    return;
++  }
++  std::string targets;
++  for (u32 i = 0; i < count; ++i) {
++    const u32 slot = edram_bases_sorted[i].second;
++    const RenderTargetKey rt_key = rt_keys[slot];
++    bool overlaps = false;
++    for (u32 j = 0; j < count; ++j) {
++      overlaps |= j != i && EdramRangesOverlap(rt_key.base_tiles, rt_lengths_tiles[i],
++                                               rt_keys[edram_bases_sorted[j].second].base_tiles,
++                                               rt_lengths_tiles[j], xenos::kEDRAMTileCount);
++    }
++    targets += std::format(" [{} format {} base {} length {} pitch {} {}xMSAA{}]",
++                           slot ? "color" + std::to_string(slot - 1) : std::string("depth"),
++                           static_cast<u32>(rt_key.resource_format),
++                           static_cast<u32>(rt_key.base_tiles), rt_lengths_tiles[i],
++                           rt_key.GetPitchTiles(),
++                           static_cast<u32>(1) << static_cast<u32>(rt_key.msaa_samples),
++                           overlaps ? " overlapping" : "");
++  }
++  auto tl = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>();
++  auto br = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>();
++  auto offset = regs.Get<xenos::reg::PA_SC_WINDOW_OFFSET>();
++  REXGPU_INFO(
++      "Render target diagnostics: bound{} viewport scale {},{} offset {},{} vte 0x{:08X} window "
++      "offset {},{} scissor {},{}-{},{} screen scissor br 0x{:08X}",
++      targets, regs.Get<f32>(xenos::Register::PA_CL_VPORT_XSCALE),
++      regs.Get<f32>(xenos::Register::PA_CL_VPORT_YSCALE),
++      regs.Get<f32>(xenos::Register::PA_CL_VPORT_XOFFSET),
++      regs.Get<f32>(xenos::Register::PA_CL_VPORT_YOFFSET), regs[xenos::Register::PA_CL_VTE_CNTL],
++      static_cast<i32>(offset.window_x_offset), static_cast<i32>(offset.window_y_offset),
++      static_cast<i32>(tl.tl_x), static_cast<i32>(tl.tl_y), static_cast<i32>(br.br_x),
++      static_cast<i32>(br.br_y), regs[xenos::Register::PA_SC_SCREEN_SCISSOR_BR]);
++}
++
+ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, u32 start_tiles_base_relative,
+                                         u32 length_tiles,
+                                         std::vector<Transfer>* transfers_append_out,
+@@ -1427,6 +1563,11 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, u32 start_tiles_ba
+         ownership_ranges_.emplace(extent_end, it->second);
+         it->second.end_tiles = extent_end;
+       }
++      if (RenderTargetDiagnosticsEnabled() && !it->second.render_target.IsEmpty() &&
++          it->second.render_target != dest) {
++        LogOwnershipDiagnostics(dest, it->second.render_target, it->first,
++                                std::min(it->second.end_tiles, extent_end));
++      }
+       if (transfers_append_out) {
+         RenderTargetKey transfer_source = it->second.render_target;
+         if (!transfer_source.IsEmpty() && transfer_source != dest) {
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.h b/src/gpu/xenos/pipeline/render_target/cache.h
+index 4ec8ff100abb0d09bacc6f0889cf1d6c1189ea71..3c30c19c7c1b20627d8aa930ee42fe6778dfc28a 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -168,6 +168,9 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+   u32 GetLastUpdateBoundRenderTargets(u32* depth_and_color_formats_out = nullptr) const;
+ 
+  protected:
++  bool RenderTargetDiagnosticsEnabled() const { return settings_.render_target_diagnostics.Get(); }
++  void LogResolveDiagnostics(const draw_state::ResolveRequest& resolve_info);
++
+   RenderTargetCache(const xenos::RegisterFile& register_file, const XenosSettings& settings,
+                     IPhysicalMemory& memory, u32 draw_resolution_scale_x,
+                     u32 draw_resolution_scale_y)
+@@ -678,6 +681,10 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+   void ChangeOwnership(RenderTargetKey dest, u32 start_tiles_base_relative, u32 length_tiles,
+                        std::vector<Transfer>* transfers_append_out,
+                        const Transfer::Rectangle* resolve_clear_cutout = nullptr);
++  void LogOwnershipDiagnostics(RenderTargetKey dest, RenderTargetKey source, u32 start_tiles,
++                               u32 end_tiles);
++  void LogBindingDiagnostics(const std::pair<u32, u32>* edram_bases_sorted, u32 count,
++                             const RenderTargetKey* rt_keys, const u32* rt_lengths_tiles);
+ 
+   u64 edram_dirty_tiles_[xenos::kEDRAMTileCount / 64] = {};
+ 
+diff --git a/src/gpu/xenos/pipeline/render_target/diagnostics.h b/src/gpu/xenos/pipeline/render_target/diagnostics.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..61679c5e1eedc8e340afc6f61e1626cefdbe792a
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/render_target/diagnostics.h
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include <cstddef>
++#include <mutex>
++#include <unordered_set>
++
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++// Opt-in render target diagnostics (render_target_diagnostics): each distinct event is logged once and each kind
++// stops after `limit` distinct events, so a running game never logs one line per frame.
++class DiagnosticDedup {
++ public:
++  enum class Decision { kSkip, kLog, kLimitReached };
++
++  explicit DiagnosticDedup(size_t limit) : limit_(limit) {}
++
++  Decision Admit(u64 key) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (seen_.size() >= limit_) {
++      if (limit_reported_) {
++        return Decision::kSkip;
++      }
++      limit_reported_ = true;
++      return Decision::kLimitReached;
++    }
++    return seen_.insert(key).second ? Decision::kLog : Decision::kSkip;
++  }
++
++ private:
++  std::mutex mutex_;
++  std::unordered_set<u64> seen_;
++  size_t limit_;
++  bool limit_reported_ = false;
++};
++
++constexpr u64 DiagnosticHash(const u32* values, size_t count) {
++  u64 hash = 14695981039346656037ull;
++  for (size_t i = 0; i < count; ++i) {
++    hash = (hash ^ values[i]) * 1099511628211ull;
++  }
++  return hash;
++}
++
++// EDRAM addressing wraps at the end, so a range may continue from tile 0.
++constexpr bool EdramRangesOverlap(u32 a_start, u32 a_length, u32 b_start, u32 b_length, u32 tile_count) {
++  if (!a_length || !b_length) {
++    return false;
++  }
++  if (a_length >= tile_count || b_length >= tile_count) {
++    return true;
++  }
++  const u32 b_from_a = (b_start + tile_count - a_start) % tile_count;
++  const u32 a_from_b = (a_start + tile_count - b_start) % tile_count;
++  return b_from_a < a_length || a_from_b < b_length;
++}
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 196426608326c3a600e5b3708b874a4089acc393..3669977498760eb2b5c56316d31e27dd38486c15 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -117,6 +117,10 @@ class XenosSettings : public SettingOwner {
+               "With resolution scaling, write the memory of a resolve copied into the one "
+               "texture sampling it only when something else needs that memory");
+   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
++  REX_SETTING(bool, render_target_diagnostics, false,
++              "Log each distinct render target, EDRAM ownership change, binding with its viewport "
++              "and scissor, and resolve once, up to a fixed number of each, for diagnosing "
++              "rendering issues");
+ 
+  protected:
+   XenosSettings() : SettingOwner("gpu.xenos") {}

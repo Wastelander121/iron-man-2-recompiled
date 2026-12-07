@@ -44,6 +44,8 @@ struct ManifestEntry {
   std::filesystem::path target;
   std::filesystem::path backup;
   bool existed = false;
+  // A file of an older layout that the install removes instead of replacing.
+  bool retire = false;
 };
 
 std::string RelativePath(const std::filesystem::path& path, const std::filesystem::path& root) {
@@ -97,6 +99,8 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
   std::set<std::string> seen;
   std::string line;
   bool format_seen = false;
+  bool retire_allowed = false;
+  size_t files = 0;
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') {
       line.pop_back();
@@ -105,20 +109,25 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
       continue;
     }
     if (!format_seen) {
-      if (line != kManifestFormat) {
+      if (line != kManifestFormat && line != kManifestFormatWithoutRetired) {
         error = "The update manifest format is not supported.";
         return false;
       }
+      retire_allowed = line == kManifestFormat;
       format_seen = true;
       continue;
     }
-    if (line.size() < 66 || line[64] != ' ' || !IsValidSha256(std::string_view(line).substr(0, 64))) {
+    const bool retire = retire_allowed && line.starts_with(kManifestRetirePrefix);
+    if (!retire &&
+        (line.size() < 66 || line[64] != ' ' || !IsValidSha256(std::string_view(line).substr(0, 64)))) {
       error = "The update manifest is damaged.";
       return false;
     }
     std::string normalized;
     std::string reason;
-    if (!NormalizeRelativePath(std::string_view(line).substr(65), normalized, &reason)) {
+    const std::string_view path_text =
+        std::string_view(line).substr(retire ? kManifestRetirePrefix.size() : size_t{65});
+    if (!NormalizeRelativePath(path_text, normalized, &reason)) {
       error = "The update manifest contains an unsafe path (" + reason + ").";
       return false;
     }
@@ -134,12 +143,16 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
     }
     ManifestEntry entry;
     entry.relative = normalized;
-    entry.sha256 = NormalizeSha256(std::string_view(line).substr(0, 64));
-    entry.source = job.staging_dir / PathFromUtf8(normalized);
+    entry.retire = retire;
     entry.backup = job.backup_dir / PathFromUtf8(normalized);
-    if (!PathIsWithin(entry.source, job.staging_dir) || !IsRegularFile(entry.source)) {
-      error = "The update is missing " + normalized + ".";
-      return false;
+    if (!retire) {
+      entry.sha256 = NormalizeSha256(std::string_view(line).substr(0, 64));
+      entry.source = job.staging_dir / PathFromUtf8(normalized);
+      if (!PathIsWithin(entry.source, job.staging_dir) || !IsRegularFile(entry.source)) {
+        error = "The update is missing " + normalized + ".";
+        return false;
+      }
+      ++files;
     }
     if (!CheckTarget(normalized, job, entry.target, error)) {
       return false;
@@ -150,7 +163,7 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
       return false;
     }
   }
-  if (entries.empty()) {
+  if (files == 0) {
     error = "The update manifest is empty.";
     return false;
   }
@@ -236,6 +249,12 @@ bool Preflight(const UpdateJob& job, std::vector<ManifestEntry>& entries, const 
     } else {
       entry.existed = true;
       existing += std::filesystem::file_size(entry.target, ec);
+    }
+    if (entry.retire) {
+      if (!CheckWritable(entry, error)) {
+        return false;
+      }
+      continue;
     }
     std::string hash_error;
     if (Sha256FileHex(entry.source, hash_error) != entry.sha256) {
@@ -427,7 +446,7 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
     return outcome;
   }
   if (std::none_of(entries.begin(), entries.end(),
-                   [&](const ManifestEntry& entry) { return entry.relative == restart_relative; })) {
+                   [&](const ManifestEntry& entry) { return !entry.retire && entry.relative == restart_relative; })) {
     outcome.error = "The update does not contain the launcher program.";
     outcome.status = InstallStatus::kInvalidJob;
     return outcome;
@@ -449,10 +468,15 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
     return outcome;
   }
 
-  Log(options, "replacing " + std::to_string(entries.size()) + " files");
+  const size_t retiring = static_cast<size_t>(
+      std::count_if(entries.begin(), entries.end(), [](const ManifestEntry& entry) { return entry.retire; }));
+  Log(options, "replacing " + std::to_string(entries.size() - retiring) + " files");
   std::vector<JournalEntry> changed;
   std::string failure;
   for (const ManifestEntry& entry : entries) {
+    if (entry.retire) {
+      continue;
+    }
     if (Interrupted(options, "replace")) {
       outcome.status = InstallStatus::kInterrupted;
       return outcome;
@@ -475,6 +499,29 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
     if (!VerifyInstalled(entry, failure)) {
       break;
     }
+  }
+  for (const ManifestEntry& entry : entries) {
+    if (!failure.empty()) {
+      break;
+    }
+    if (!entry.retire || !entry.existed) {
+      continue;
+    }
+    if (Interrupted(options, "retire")) {
+      outcome.status = InstallStatus::kInterrupted;
+      return outcome;
+    }
+    if (!AppendJournal(Workspace(job), "retire\t" + entry.relative)) {
+      failure = "Cannot write the update journal.";
+      break;
+    }
+    changed.push_back({entry.relative, true});
+    std::error_code ec;
+    if (!std::filesystem::remove(entry.target, ec) || ec) {
+      failure = "Cannot remove " + entry.relative + ".";
+      break;
+    }
+    Log(options, "retired " + entry.relative);
   }
 
   if (!failure.empty()) {
@@ -540,18 +587,25 @@ InstallOutcome RecoverInstall(const UpdateJob& job, const InstallOptions& option
 
   std::vector<JournalEntry> changed;
   for (const std::string& line : JournalLines(Workspace(job))) {
-    if (!line.starts_with("replace\t") || line.size() < 11 || line[9] != '\t' || (line[8] != '0' && line[8] != '1')) {
+    std::string_view path_text;
+    bool existed = true;
+    if (line.starts_with("replace\t") && line.size() >= 11 && line[9] == '\t' && (line[8] == '0' || line[8] == '1')) {
+      path_text = std::string_view(line).substr(10);
+      existed = line[8] == '1';
+    } else if (line.starts_with("retire\t") && line.size() > 7) {
+      path_text = std::string_view(line).substr(7);
+    } else {
       continue;
     }
     std::string relative;
     std::filesystem::path target;
-    if (!NormalizeRelativePath(std::string_view(line).substr(10), relative) || IsProtectedRelativePath(relative) ||
+    if (!NormalizeRelativePath(path_text, relative) || IsProtectedRelativePath(relative) ||
         !CheckTarget(relative, job, target, outcome.error)) {
       outcome.error = "The update journal is damaged.";
       outcome.status = InstallStatus::kRecoveryFailed;
       return outcome;
     }
-    changed.push_back({relative, line[8] == '1'});
+    changed.push_back({relative, existed});
   }
   if (!AppendJournal(Workspace(job), "recovery")) {
     outcome.error = "Cannot write the update journal.";

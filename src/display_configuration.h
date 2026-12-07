@@ -2,10 +2,12 @@
 
 #include <cstdint>
 
-namespace rex::ui {
+namespace iron_man_2 {
 
-// Added by patches/rexglue-sdk/0190-display-configuration-generation.patch: changes whenever SDL reports a display
-// added, removed or moved, or a change of mode, scale, orientation or work area.
+// Changes whenever SDL reports a display added, removed or moved, or a change of mode, scale, orientation or work area.
 uint64_t DisplayConfigurationGeneration();
 
-}  // namespace rex::ui
+void StartDisplayConfigurationWatch();
+void StopDisplayConfigurationWatch();
+
+}  // namespace iron_man_2

@@ -1,0 +1,21 @@
+After a stall (a long frame, a debugger break, the window being dragged) the vsync worker raised every missed vblank
+back to back, flooding the guest vblank interrupt. It now raises at most one per wake and drops the rest of the
+backlog.
+
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+index 147e8c16cd35e18c658cf01be4f5a9f7b2098909..5df74796a0187bed4a0d15d80ea2b5903da151e5 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -177,8 +177,11 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
+               : no_vsync_interval_ticks;
+       ApplyVblankInterval(Clock::QueryGuestTickCount(), last_frame_time, scheduled_interval,
+                           interval_ticks);
++      // One vblank per wake: after a stall the backlog is dropped instead of flooding the guest
++      // vblank interrupt.
++      constexpr u32 kVblanksPerWake = 1;
+       DeliverVblanks(
+-          Clock::QueryGuestTickCount(), last_frame_time, interval_ticks, kMaxVblankCatchUp,
++          Clock::QueryGuestTickCount(), last_frame_time, interval_ticks, kVblanksPerWake,
+           [this] { MarkVblank(); }, [this] { return vsync_worker_running_.load(); });
+       const u64 current_time = Clock::QueryGuestTickCount();
+       const u64 next_time = last_frame_time + interval_ticks;

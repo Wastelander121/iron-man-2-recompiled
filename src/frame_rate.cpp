@@ -1,13 +1,13 @@
 #include "frame_rate.h"
+#include "app_settings.h"
 
 #include <atomic>
 #include <thread>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/logging.h>
-#include <rex/memory/utils.h>
-#include <rex/ppc.h>
+#include <rex/ppc/hook.h>
+#include <rex/logging/log_category.h>
+#include <rex/memory/endian.h>
+#include <rex/ppc/context.h>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -18,9 +18,6 @@
 #endif
 #include <windows.h>
 #endif
-
-REXCVAR_DEFINE_INT32(iron_man_2_frame_rate, iron_man_2::kFrameRateOriginal, "Iron Man 2",
-                     "Experimental frame-rate target: 30 (original), 60, 90, 120, 144, 165 or 240");
 
 namespace iron_man_2 {
 namespace {
@@ -90,7 +87,7 @@ void WaitUntil(LimiterClock::time_point deadline) {
 #endif
 
 int ConfiguredFrameRate() {
-  return FrameRateOrOriginal(REXCVAR_GET(iron_man_2_frame_rate));
+  return FrameRateOrOriginal(Settings().frame_rate.Get());
 }
 
 void PaceGuestFrame() {

@@ -1,0 +1,26 @@
+diff --git a/src/kernel/xma/decoder.cpp b/src/kernel/xma/decoder.cpp
+index 9d6ae973589b8a8e2afc35310c04ef86541be85f..9fdcc1c3fa8a6c71217f46f75034818687af18d1 100644
+--- a/src/kernel/xma/decoder.cpp
++++ b/src/kernel/xma/decoder.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <bit>
+ 
++#include "kernel/audio_thread_priority.h"
+ #include "kernel/xma/context.h"
+ #include "kernel/xma/decoder.h"
+ #include <rex/platform/perf.h>
+@@ -100,6 +101,13 @@ X_STATUS XMADecoder::Setup() {
+ }
+ 
+ void XMADecoder::WorkerThreadMain(const std::stop_token& stop) {
++  if (!RaiseAudioThreadPriority()) {
++#if defined(_WIN32)
++    REXAPU_WARN("XMADecoder: cannot raise thread priority");
++#else
++    REXAPU_DEBUG("XMADecoder: native thread priority raise unavailable");
++#endif
++  }
+   while (!stop.stop_requested()) {
+     bool did_work = false;
+     for (u32 n = 0; n < kContextCount && !stop.stop_requested(); n++) {

@@ -1,0 +1,477 @@
+diff --git a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+index b6cbc10413eceda5c15c0c93fdeaedb0d23bcbd0..32c9ea93d1ac806c210309d01692521e63618908 100644
+--- a/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
++++ b/src/gpu/xenos/host/vulkan/functions/device_1_0.inc
+@@ -53,6 +53,7 @@ REX_VK_FUNCTION(vkCreateFramebuffer)
+ REX_VK_FUNCTION(vkCreateGraphicsPipelines)
+ REX_VK_FUNCTION(vkCreateImage)
+ REX_VK_FUNCTION(vkCreateImageView)
++REX_VK_FUNCTION(vkCreatePipelineCache)
+ REX_VK_FUNCTION(vkCreatePipelineLayout)
+ REX_VK_FUNCTION(vkCreateQueryPool)
+ REX_VK_FUNCTION(vkCreateRenderPass)
+@@ -69,6 +70,7 @@ REX_VK_FUNCTION(vkDestroyFramebuffer)
+ REX_VK_FUNCTION(vkDestroyImage)
+ REX_VK_FUNCTION(vkDestroyImageView)
+ REX_VK_FUNCTION(vkDestroyPipeline)
++REX_VK_FUNCTION(vkDestroyPipelineCache)
+ REX_VK_FUNCTION(vkDestroyPipelineLayout)
+ REX_VK_FUNCTION(vkDestroyQueryPool)
+ REX_VK_FUNCTION(vkDestroyRenderPass)
+@@ -82,6 +84,7 @@ REX_VK_FUNCTION(vkGetBufferMemoryRequirements)
+ REX_VK_FUNCTION(vkGetDeviceQueue)
+ REX_VK_FUNCTION(vkGetFenceStatus)
+ REX_VK_FUNCTION(vkGetImageMemoryRequirements)
++REX_VK_FUNCTION(vkGetPipelineCacheData)
+ REX_VK_FUNCTION(vkInvalidateMappedMemoryRanges)
+ REX_VK_FUNCTION(vkMapMemory)
+ REX_VK_FUNCTION(vkResetCommandPool)
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.cpp b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+index f7588ffa455661c6fd23263b4ebd7af8f4478e70..2b5463188cbfa0595b0016da16050d07acb906d1 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+@@ -463,6 +463,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   device->properties_.deviceID = properties.deviceID;
+   rex::string::CopyTruncating(device->properties_.deviceName, properties.deviceName,
+                               sizeof(device->properties_.deviceName));
++  std::memcpy(device->properties_.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE);
+ 
+   REXUI_INFO(
+       "Vulkan device '{}': API {}.{}.{}, vendor 0x{:04X}, device 0x{:04X}, "
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.h b/src/gpu/xenos/host/vulkan/vulkan_device.h
+index 492691e4b7603a3928e49241b5741cd1c07396cc..cc99e65897066bba40fa62a41dfa5e69ea50d7cd 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.h
+@@ -61,6 +61,7 @@ class VulkanDevice : public rex::NonCopyable {
+     u32 vendorID = 0;
+     u32 deviceID = 0;
+     char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
++    u8 pipelineCacheUUID[VK_UUID_SIZE] = {};
+ 
+     u32 maxImageDimension2D = 4096;
+     u32 maxImageDimension3D = 256;
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index 1823a86205565c8ed782506269613c6333b08585..310038402a7e0c2ec02939a5d5ca09f55366a76a 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -221,6 +221,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   bool edram_fragment_shader_interlock =
+       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
+ 
++  InitializeDriverPipelineCache(cache_root, title_id, edram_fragment_shader_interlock);
++
+   std::vector<PipelineStoredDescription> pipeline_stored_descriptions;
+   std::set<std::pair<u64, u64>> shader_translations_needed;
+   auto pipeline_storage_file_path =
+@@ -510,6 +512,90 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   storage_.write_thread->SetName("Vulkan Storage writer");
+ }
+ 
++void VulkanPipelineCache::InitializeDriverPipelineCache(const std::filesystem::path& cache_root,
++                                                        u32 title_id,
++                                                        bool edram_fragment_shader_interlock) {
++  if (driver_pipeline_cache_ != VK_NULL_HANDLE) {
++    return;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Properties& properties = vulkan_device->GetProperties();
++  PipelineCacheIdentity& identity = driver_pipeline_cache_identity_;
++  identity = {};
++  identity.title_id = title_id;
++  identity.render_target_path = edram_fragment_shader_interlock ? 1 : 0;
++  identity.vendor_id = properties.vendorID;
++  identity.device_id = properties.deviceID;
++  identity.driver_version = properties.driverVersion;
++  std::memcpy(identity.pipeline_cache_uuid.data(), properties.pipelineCacheUUID,
++              identity.pipeline_cache_uuid.size());
++  driver_pipeline_cache_path_ =
++      PipelineCacheFilePath(cache_root / "shaders" / "vulkan-driver", identity);
++  driver_pipeline_cache_loaded_size_ = 0;
++
++  std::vector<u8> payload;
++  PipelineCacheBlobStatus status =
++      ReadPipelineCacheFile(driver_pipeline_cache_path_, identity, payload);
++  if (status != PipelineCacheBlobStatus::kOk && status != PipelineCacheBlobStatus::kMissing) {
++    REXGPU_WARN("VulkanPipelineCache: The driver pipeline cache is not used ({}) and will be rebuilt",
++                PipelineCacheBlobStatusName(status));
++  }
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  VkPipelineCacheCreateInfo create_info = {};
++  create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++  create_info.initialDataSize = payload.size();
++  create_info.pInitialData = payload.empty() ? nullptr : payload.data();
++  VkResult result =
++      dfn.vkCreatePipelineCache(device, &create_info, nullptr, &driver_pipeline_cache_);
++  if (result != VK_SUCCESS && !payload.empty()) {
++    REXGPU_WARN("VulkanPipelineCache: The driver refused the saved pipeline cache ({})",
++                static_cast<i32>(result));
++    payload.clear();
++    create_info.initialDataSize = 0;
++    create_info.pInitialData = nullptr;
++    result = dfn.vkCreatePipelineCache(device, &create_info, nullptr, &driver_pipeline_cache_);
++  }
++  if (result != VK_SUCCESS) {
++    driver_pipeline_cache_ = VK_NULL_HANDLE;
++    return;
++  }
++  driver_pipeline_cache_loaded_size_ = payload.size();
++  if (!payload.empty()) {
++    REXGPU_INFO("VulkanPipelineCache: Loaded {} bytes of the driver pipeline cache",
++                payload.size());
++  }
++}
++
++void VulkanPipelineCache::ShutdownDriverPipelineCache() {
++  if (driver_pipeline_cache_ == VK_NULL_HANDLE) {
++    return;
++  }
++  const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
++  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
++  const VkDevice device = vulkan_device->GetDevice();
++  size_t data_size = 0;
++  if (dfn.vkGetPipelineCacheData(device, driver_pipeline_cache_, &data_size, nullptr) ==
++          VK_SUCCESS &&
++      data_size && data_size <= pipeline_cache_blob::kMaxPayloadSize &&
++      data_size != driver_pipeline_cache_loaded_size_) {
++    std::vector<u8> data(data_size);
++    VkResult result =
++        dfn.vkGetPipelineCacheData(device, driver_pipeline_cache_, &data_size, data.data());
++    if ((result == VK_SUCCESS || result == VK_INCOMPLETE) && data_size) {
++      if (WritePipelineCacheFileAtomic(
++              driver_pipeline_cache_path_,
++              BuildPipelineCacheBlob(driver_pipeline_cache_identity_, data.data(), data_size))) {
++        REXGPU_INFO("VulkanPipelineCache: Saved {} bytes of the driver pipeline cache", data_size);
++      } else {
++        REXGPU_WARN("VulkanPipelineCache: Failed to save the driver pipeline cache");
++      }
++    }
++  }
++  dfn.vkDestroyPipelineCache(device, driver_pipeline_cache_, nullptr);
++  driver_pipeline_cache_ = VK_NULL_HANDLE;
++}
++
+ void VulkanPipelineCache::ShutdownShaderStorage() {
+   storage_.Shutdown();
+ }
+@@ -586,6 +672,7 @@ void VulkanPipelineCache::Shutdown() {
+   creation_completion_event_.reset();
+ 
+   ShutdownShaderStorage();
++  ShutdownDriverPipelineCache();
+ 
+   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+@@ -3090,7 +3177,7 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+   VkPipeline pipeline;
+-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
++  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, driver_pipeline_cache_, 1,
+                                                          &pipeline_create_info, nullptr, &pipeline);
+   if (create_result != VK_SUCCESS) {
+     u64 ps_hash = creation_arguments.pixel_shader
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.h b/src/gpu/xenos/vulkan/pipeline_cache.h
+index c0524366df3b34efaa9b36f85ccce30b442d23b3..2a510500e065bbfd9a71c86f4289858fcf14984c 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.h
++++ b/src/gpu/xenos/vulkan/pipeline_cache.h
+@@ -42,6 +42,7 @@
+ #include <rex/platform/sync.h>
+ #include "gpu/xenos/primitive_processor.h"
+ #include <rex/xenos/register.h>
++#include "gpu/xenos/vulkan/pipeline_cache_blob.h"
+ #include "gpu/xenos/vulkan/render_target_cache.h"
+ #include "gpu/xenos/vulkan/shader.h"
+ #include <rex/xenos/packet.h>
+@@ -416,6 +417,16 @@ class VulkanPipelineCache {
+   void StorageWriteThread();
+   gpu::ShaderStorage<Shader, PipelineStoredDescription> storage_;
+ 
++  // Driver pipeline cache, persisted per title, render target path and device; created in
++  // InitializeShaderStorage (VK_NULL_HANDLE until then, and when the driver refuses it).
++  void InitializeDriverPipelineCache(const std::filesystem::path& cache_root, u32 title_id,
++                                     bool edram_fragment_shader_interlock);
++  void ShutdownDriverPipelineCache();
++  VkPipelineCache driver_pipeline_cache_ = VK_NULL_HANDLE;
++  std::filesystem::path driver_pipeline_cache_path_;
++  PipelineCacheIdentity driver_pipeline_cache_identity_;
++  size_t driver_pipeline_cache_loaded_size_ = 0;
++
+   mutable std::mutex creation_request_lock_;
+   std::condition_variable creation_request_cond_;
+   std::priority_queue<PipelineCreationArguments, std::vector<PipelineCreationArguments>,
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache_blob.h b/src/gpu/xenos/vulkan/pipeline_cache_blob.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..24450e95bcc40f1e2185623e25e5187bbe37cc37
+--- /dev/null
++++ b/src/gpu/xenos/vulkan/pipeline_cache_blob.h
+@@ -0,0 +1,269 @@
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <system_error>
++#include <vector>
++
++#include <rex/types.h>
++
++namespace rex::gpu::vulkan {
++
++// The driver pipeline cache is only reused on the exact device, driver, title and render target path
++// that wrote it.
++struct PipelineCacheIdentity {
++  u32 title_id = 0;
++  u32 render_target_path = 0;
++  u32 vendor_id = 0;
++  u32 device_id = 0;
++  u32 driver_version = 0;
++  std::array<u8, 16> pipeline_cache_uuid = {};
++  std::array<u8, 16> device_uuid = {};
++
++  bool operator==(const PipelineCacheIdentity& other) const {
++    return title_id == other.title_id && render_target_path == other.render_target_path &&
++           vendor_id == other.vendor_id && device_id == other.device_id &&
++           driver_version == other.driver_version &&
++           pipeline_cache_uuid == other.pipeline_cache_uuid && device_uuid == other.device_uuid;
++  }
++};
++
++enum class PipelineCacheBlobStatus {
++  kOk,
++  kMissing,
++  kEmpty,
++  kTooSmall,
++  kBadMagic,
++  kBadVersion,
++  kBadHeader,
++  kIdentityMismatch,
++  kSizeMismatch,
++  kChecksumMismatch,
++  kTooLarge,
++  kReadFailed,
++};
++
++inline const char* PipelineCacheBlobStatusName(PipelineCacheBlobStatus status) {
++  switch (status) {
++    case PipelineCacheBlobStatus::kOk:
++      return "ok";
++    case PipelineCacheBlobStatus::kMissing:
++      return "missing";
++    case PipelineCacheBlobStatus::kEmpty:
++      return "empty";
++    case PipelineCacheBlobStatus::kTooSmall:
++      return "truncated header";
++    case PipelineCacheBlobStatus::kBadMagic:
++      return "not a pipeline cache file";
++    case PipelineCacheBlobStatus::kBadVersion:
++      return "unsupported format version";
++    case PipelineCacheBlobStatus::kBadHeader:
++      return "corrupt header";
++    case PipelineCacheBlobStatus::kIdentityMismatch:
++      return "written for another device, driver or title";
++    case PipelineCacheBlobStatus::kSizeMismatch:
++      return "truncated or extended payload";
++    case PipelineCacheBlobStatus::kChecksumMismatch:
++      return "corrupt payload";
++    case PipelineCacheBlobStatus::kTooLarge:
++      return "payload above the size limit";
++    case PipelineCacheBlobStatus::kReadFailed:
++      return "read failed";
++  }
++  return "unknown";
++}
++
++namespace pipeline_cache_blob {
++
++constexpr u32 kMagic = 0x43505856;  // "VXPC"
++constexpr u32 kFormatVersion = 1;
++constexpr size_t kHeaderSize = 80;
++constexpr u64 kMaxPayloadSize = u64{256} << 20;
++
++inline u32 Crc32(const u8* data, size_t size) {
++  u32 crc = ~u32{0};
++  for (size_t i = 0; i < size; ++i) {
++    crc ^= data[i];
++    for (int bit = 0; bit < 8; ++bit) {
++      crc = (crc >> 1) ^ (0xEDB88320u & (~(crc & 1) + 1));
++    }
++  }
++  return ~crc;
++}
++
++inline void Put32(u8* destination, u32 value) {
++  for (int i = 0; i < 4; ++i) destination[i] = static_cast<u8>(value >> (8 * i));
++}
++inline void Put64(u8* destination, u64 value) {
++  for (int i = 0; i < 8; ++i) destination[i] = static_cast<u8>(value >> (8 * i));
++}
++inline u32 Get32(const u8* source) {
++  u32 value = 0;
++  for (int i = 0; i < 4; ++i) value |= static_cast<u32>(source[i]) << (8 * i);
++  return value;
++}
++inline u64 Get64(const u8* source) {
++  u64 value = 0;
++  for (int i = 0; i < 8; ++i) value |= static_cast<u64>(source[i]) << (8 * i);
++  return value;
++}
++
++}  // namespace pipeline_cache_blob
++
++// Layout (little endian): magic, format version, header size, title, render target path, vendor,
++// device, driver version, pipeline cache UUID, device UUID, payload size, payload CRC-32, header
++// CRC-32, then the payload.
++inline std::vector<u8> BuildPipelineCacheBlob(const PipelineCacheIdentity& identity,
++                                                   const void* payload, size_t payload_size) {
++  using namespace pipeline_cache_blob;
++  std::vector<u8> blob(kHeaderSize + payload_size);
++  u8* header = blob.data();
++  Put32(header + 0, kMagic);
++  Put32(header + 4, kFormatVersion);
++  Put32(header + 8, static_cast<u32>(kHeaderSize));
++  Put32(header + 12, identity.title_id);
++  Put32(header + 16, identity.render_target_path);
++  Put32(header + 20, identity.vendor_id);
++  Put32(header + 24, identity.device_id);
++  Put32(header + 28, identity.driver_version);
++  std::memcpy(header + 32, identity.pipeline_cache_uuid.data(), 16);
++  std::memcpy(header + 48, identity.device_uuid.data(), 16);
++  Put64(header + 64, static_cast<u64>(payload_size));
++  if (payload_size) {
++    std::memcpy(header + kHeaderSize, payload, payload_size);
++  }
++  Put32(header + 72, Crc32(header + kHeaderSize, payload_size));
++  Put32(header + 76, Crc32(header, 76));
++  return blob;
++}
++
++inline PipelineCacheBlobStatus ParsePipelineCacheBlob(const PipelineCacheIdentity& expected,
++                                                      const u8* data, size_t size,
++                                                      const u8** payload_out,
++                                                      size_t* payload_size_out) {
++  using namespace pipeline_cache_blob;
++  *payload_out = nullptr;
++  *payload_size_out = 0;
++  if (!data || size == 0) {
++    return PipelineCacheBlobStatus::kEmpty;
++  }
++  if (size < kHeaderSize) {
++    return PipelineCacheBlobStatus::kTooSmall;
++  }
++  if (Get32(data + 0) != kMagic) {
++    return PipelineCacheBlobStatus::kBadMagic;
++  }
++  if (Get32(data + 4) != kFormatVersion) {
++    return PipelineCacheBlobStatus::kBadVersion;
++  }
++  if (Get32(data + 8) != kHeaderSize || Get32(data + 76) != Crc32(data, 76)) {
++    return PipelineCacheBlobStatus::kBadHeader;
++  }
++  PipelineCacheIdentity stored;
++  stored.title_id = Get32(data + 12);
++  stored.render_target_path = Get32(data + 16);
++  stored.vendor_id = Get32(data + 20);
++  stored.device_id = Get32(data + 24);
++  stored.driver_version = Get32(data + 28);
++  std::memcpy(stored.pipeline_cache_uuid.data(), data + 32, 16);
++  std::memcpy(stored.device_uuid.data(), data + 48, 16);
++  if (!(stored == expected)) {
++    return PipelineCacheBlobStatus::kIdentityMismatch;
++  }
++  u64 payload_size = Get64(data + 64);
++  if (payload_size > kMaxPayloadSize) {
++    return PipelineCacheBlobStatus::kTooLarge;
++  }
++  if (payload_size != static_cast<u64>(size - kHeaderSize)) {
++    return PipelineCacheBlobStatus::kSizeMismatch;
++  }
++  if (payload_size == 0) {
++    return PipelineCacheBlobStatus::kEmpty;
++  }
++  if (Get32(data + 72) != Crc32(data + kHeaderSize, static_cast<size_t>(payload_size))) {
++    return PipelineCacheBlobStatus::kChecksumMismatch;
++  }
++  *payload_out = data + kHeaderSize;
++  *payload_size_out = static_cast<size_t>(payload_size);
++  return PipelineCacheBlobStatus::kOk;
++}
++
++// One file per title, render target path and device; the identity inside is still checked.
++inline std::filesystem::path PipelineCacheFilePath(const std::filesystem::path& directory,
++                                                   const PipelineCacheIdentity& identity) {
++  char name[64];
++  std::snprintf(name, sizeof(name), "%08X.%s.%04X-%04X.vkpc", identity.title_id,
++                identity.render_target_path ? "fsi" : "fbo", identity.vendor_id & 0xFFFF,
++                identity.device_id & 0xFFFF);
++  return directory / name;
++}
++
++inline PipelineCacheBlobStatus ReadPipelineCacheFile(const std::filesystem::path& path,
++                                                     const PipelineCacheIdentity& expected,
++                                                     std::vector<u8>& payload_out) {
++  using namespace pipeline_cache_blob;
++  payload_out.clear();
++  std::error_code error;
++  if (!std::filesystem::is_regular_file(path, error)) {
++    return PipelineCacheBlobStatus::kMissing;
++  }
++  u64 file_size = std::filesystem::file_size(path, error);
++  if (error) {
++    return PipelineCacheBlobStatus::kReadFailed;
++  }
++  if (file_size > kMaxPayloadSize + kHeaderSize) {
++    return PipelineCacheBlobStatus::kTooLarge;
++  }
++  std::vector<u8> file(static_cast<size_t>(file_size));
++  std::ifstream stream(path, std::ios::binary);
++  if (file_size) {
++    stream.read(reinterpret_cast<char*>(file.data()), static_cast<std::streamsize>(file.size()));
++    if (!stream || static_cast<size_t>(stream.gcount()) != file.size()) {
++      return PipelineCacheBlobStatus::kReadFailed;
++    }
++  }
++  const u8* payload = nullptr;
++  size_t payload_size = 0;
++  PipelineCacheBlobStatus status =
++      ParsePipelineCacheBlob(expected, file.data(), file.size(), &payload, &payload_size);
++  if (status == PipelineCacheBlobStatus::kOk) {
++    payload_out.assign(payload, payload + payload_size);
++  }
++  return status;
++}
++
++// The new file replaces the old one only when it is completely written, so a crash or a second
++// writer leaves either whole file, never a mix.
++inline bool WritePipelineCacheFileAtomic(const std::filesystem::path& path,
++                                         const std::vector<u8>& blob) {
++  static std::atomic<u64> counter{0};
++  std::error_code error;
++  std::filesystem::create_directories(path.parent_path(), error);
++  std::filesystem::path temporary = path;
++  temporary += ".tmp" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
++               "-" + std::to_string(counter.fetch_add(1));
++  {
++    std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
++    stream.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
++    stream.flush();
++    if (!stream) {
++      stream.close();
++      std::filesystem::remove(temporary, error);
++      return false;
++    }
++  }
++  std::filesystem::rename(temporary, path, error);
++  if (error) {
++    std::filesystem::remove(temporary, error);
++    return false;
++  }
++  return true;
++}
++
++}  // namespace rex::gpu::vulkan

@@ -4,8 +4,7 @@
 
 namespace iron_man_2 {
 
-// The log file this run is writing: the configured `log_file`, or the target of the logger's file
-// sink. Empty when file logging is not active.
+// The session log file this run is writing. Empty when none is attached.
 std::filesystem::path ActiveLogFile();
 
 }  // namespace iron_man_2

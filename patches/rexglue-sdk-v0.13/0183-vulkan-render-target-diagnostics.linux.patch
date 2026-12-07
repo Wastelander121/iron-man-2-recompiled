@@ -1,0 +1,16 @@
+Vulkan resolves feed the render target diagnostics of 0181.
+
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 892784a5b051d92e280418f5942d1bc9a929495a..b6cd208ef115ec9091b16a1671cbd2eaa5e071bf 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1077,6 +1077,9 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+                                   IsFixedRGBA16TruncatedToMinus1To1(), resolve_info)) {
+     return false;
+   }
++  if (RenderTargetDiagnosticsEnabled()) {
++    LogResolveDiagnostics(resolve_info);
++  }
+ 
+   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
+     return true;

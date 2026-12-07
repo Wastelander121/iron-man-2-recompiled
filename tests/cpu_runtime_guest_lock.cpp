@@ -7,14 +7,14 @@
 #include <thread>
 #include <vector>
 
-#include <rex/thread.h>
-#include <rex/thread/global_critical_region_polling.h>
+#include <rex/kernel/heap.h>
+#include <rex/platform/sync.h>
 
 #include "cpu_runtime_guest_lock.h"
 
 using namespace std::chrono_literals;
-using rex::thread::Event;
-using rex::thread::WaitResult;
+using rex::platform::Event;
+using rex::platform::WaitResult;
 
 namespace {
 
@@ -34,20 +34,35 @@ constexpr auto kBound = 5000ms;
 constexpr u64 kInterruptsEnabled = 0x8000;
 
 bool WaitOk(Event* event, std::chrono::milliseconds timeout = kBound) {
-  return rex::thread::Wait(event, false, timeout) == WaitResult::kSuccess;
+  return rex::platform::Wait(event, false, timeout) == WaitResult::kSuccess;
+}
+
+// Each guest thread has its own context: the generated code keeps the interrupt bit in ctx.msr.
+PPCContext& ThreadContext() {
+  thread_local PPCContext context = [] {
+    PPCContext created{};
+    created.msr = kInterruptsEnabled;
+    return created;
+  }();
+  return context;
+}
+
+int Depth() {
+  return ppc_interrupt_depth_().depth;
 }
 
 // The sequences generated for `mtmsrd r13` / `mtmsrd rX` / `mfmsr rD`.
 void GuestDisableInterrupts() {
-  std::atomic_thread_fence(std::memory_order_seq_cst);
+  PPCContext& ctx = ThreadContext();
   REX_ENTER_GLOBAL_LOCK();
 }
 void GuestEnableInterrupts() {
-  std::atomic_thread_fence(std::memory_order_seq_cst);
+  PPCContext& ctx = ThreadContext();
+  ctx.msr |= kInterruptsEnabled;
   REX_LEAVE_GLOBAL_LOCK();
 }
 u64 GuestReadMsr() {
-  std::atomic_thread_fence(std::memory_order_seq_cst);
+  PPCContext& ctx = ThreadContext();
   return REX_CHECK_GLOBAL_LOCK();
 }
 
@@ -55,13 +70,13 @@ void TestNestingAndThreadState() {
   std::printf("[guest-lock] generated interrupt lock thread state (0132)\n");
   EXPECT(GuestReadMsr() == kInterruptsEnabled);
   GuestDisableInterrupts();
-  EXPECT(GuestReadMsr() == 0);
+  EXPECT(GuestReadMsr() == 0 && Depth() == 1);
   GuestDisableInterrupts();
-  EXPECT(GuestReadMsr() == 0);
+  EXPECT(GuestReadMsr() == 0 && Depth() == 2);
   GuestEnableInterrupts();
-  EXPECT(GuestReadMsr() == 0);
+  EXPECT(Depth() == 1);
   GuestEnableInterrupts();
-  EXPECT(GuestReadMsr() == kInterruptsEnabled);
+  EXPECT(GuestReadMsr() == kInterruptsEnabled && Depth() == 0);
 
   // Another thread's section is invisible to this thread's MSR but excludes it.
   auto entered = Event::CreateManualResetEvent(false);
@@ -80,7 +95,7 @@ void TestNestingAndThreadState() {
     acquired->Set();
     GuestEnableInterrupts();
   });
-  EXPECT(rex::thread::Wait(acquired.get(), false, 20ms) == WaitResult::kTimeout);
+  EXPECT(rex::platform::Wait(acquired.get(), false, 20ms) == WaitResult::kTimeout);
   release->Set();
   EXPECT(WaitOk(acquired.get()));
   holder.join();
@@ -96,21 +111,23 @@ void TestNestingAndThreadState() {
 }
 
 void TestHostInterplay() {
-  std::printf("[guest-lock] interplay with host critical region and polling acquire (0132, 0168)\n");
-  // Guest section inside a host region on the same thread (recursive).
+  std::printf("[guest-lock] interplay with the host watch lock (0132, 0168)\n");
+  rex::kernel::GuestAddressSpace memory;
+  EXPECT(memory.Initialize());
+  // A guest section inside a host watch lock on the same thread.
   {
-    auto host = rex::thread::global_critical_region::AcquireDirect();
+    auto host = memory.LockWatches();
     GuestDisableInterrupts();
     EXPECT(GuestReadMsr() == 0);
     GuestEnableInterrupts();
   }
-  // A long host hold makes the guest fall back from polling to blocking, then acquire.
+  // The two locks are independent: a host watch lock held by another thread never blocks a guest section.
   {
     auto held = Event::CreateManualResetEvent(false);
     auto release = Event::CreateManualResetEvent(false);
     auto acquired = Event::CreateManualResetEvent(false);
     std::thread host([&] {
-      auto lock = rex::thread::global_critical_region::AcquireDirect();
+      auto lock = memory.LockWatches();
       held->Set();
       WaitOk(release.get());
     });
@@ -120,13 +137,12 @@ void TestHostInterplay() {
       acquired->Set();
       GuestEnableInterrupts();
     });
-    EXPECT(rex::thread::Wait(acquired.get(), false, 20ms) == WaitResult::kTimeout);
-    release->Set();
     EXPECT(WaitOk(acquired.get()));
+    release->Set();
     host.join();
     guest.join();
   }
-  // A guest section excludes the host's polling acquire (write-watch fault path).
+  // And a guest section never blocks the host: a write-watch fault takes the watch lock from inside a section.
   {
     auto entered = Event::CreateManualResetEvent(false);
     auto release = Event::CreateManualResetEvent(false);
@@ -139,12 +155,11 @@ void TestHostInterplay() {
     });
     EXPECT(WaitOk(entered.get()));
     std::thread host([&] {
-      auto lock = rex::thread::AcquireGlobalCriticalRegionPolling();
+      auto lock = memory.LockWatches();
       acquired->Set();
     });
-    EXPECT(rex::thread::Wait(acquired.get(), false, 20ms) == WaitResult::kTimeout);
-    release->Set();
     EXPECT(WaitOk(acquired.get()));
+    release->Set();
     guest.join();
     host.join();
   }
@@ -165,7 +180,7 @@ void TestContention() {
         GuestDisableInterrupts();
         ++counter;
         GuestEnableInterrupts();
-        if (GuestReadMsr() != 0) {
+        if (Depth() != 1) {
           ++msr_errors;
         }
         GuestEnableInterrupts();
@@ -197,7 +212,7 @@ void TestContextLayout() {
   EXPECT(offsetof(PPCContext, v127) - offsetof(PPCContext, v64) == 63 * sizeof(PPCVRegister));
   EXPECT(offsetof(PPCContext, cr4) - offsetof(PPCContext, cr2) == 2 * sizeof(PPCCRRegister));
   EXPECT(offsetof(PPCContext, v0) % 16 == 0);
-  EXPECT(PPCContext::kNonVolatileSaveSize == 1616);
+  EXPECT(PPCContext::kNonVolatileSaveSize == 1620);
   std::printf("  sizeof(PPCContext)=%zu lr=%zu xer=%zu msr=%zu cr0=%zu fpscr=%zu f0=%zu v0=%zu\n", sizeof(PPCContext),
               offsetof(PPCContext, lr), offsetof(PPCContext, xer), offsetof(PPCContext, msr),
               offsetof(PPCContext, cr0), offsetof(PPCContext, fpscr), offsetof(PPCContext, f0),

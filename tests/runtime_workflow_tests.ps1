@@ -3,10 +3,11 @@
 . (Join-Path $script:Tools 'rexruntime-patch.ps1')
 
 # The real series: names and numbers valid on both platforms, nothing fewer than before.
+$minimum = if ((Get-RexglueStackName $script:Root) -ceq 'rexglue-sdk') { @(128, 115) } else { @(100, 87) }
 $windows = @(Get-RuntimePatchFiles 'windows')
 $linux = @(Get-RuntimePatchFiles 'linux')
-Assert-Check ($windows.Count -ge 128) "Windows patch inventory did not shrink (now $($windows.Count))"
-Assert-Check ($linux.Count -ge 115) "Linux patch inventory did not shrink (now $($linux.Count))"
+Assert-Check ($windows.Count -ge $minimum[0]) "Windows patch inventory did not shrink (now $($windows.Count))"
+Assert-Check ($linux.Count -ge $minimum[1]) "Linux patch inventory did not shrink (now $($linux.Count))"
 Assert-Check (@($windows | Where-Object { $_.Name -like '*.linux.patch' }).Count -eq 0) 'no Linux-only patch is selected on Windows'
 Assert-Check (@($linux | Where-Object { $_.Name -like '*.windows.patch' }).Count -eq 0) 'no Windows-only patch is selected on Linux'
 $real = Read-RuntimeBaseline
@@ -171,6 +172,27 @@ Use-Scratch {
     Assert-Throws { Get-RuntimeDllNames 'Debug' } 'Unsupported' 'Debug is not a staged runtime configuration'
 
     $script:RuntimePatchDir = $realPatchDir
+}
+
+# PGO stays off for the modular stack until its own profile exists, and the v0.10 profile is never picked up.
+Use-Scratch {
+    param($scratch)
+    $stack = Get-RexglueStackName $script:Root
+    if ($stack -ceq 'rexglue-sdk') { return }
+    $fixtureRoot = Join-Path $scratch 'pgo-root'
+    foreach ($leaf in 'build-common.ps1', 'rexruntime-patch.ps1') { Write-TestFile (Join-Path $fixtureRoot "tools\$leaf") ([IO.File]::ReadAllText((Join-Path $script:Tools $leaf))) }
+    Write-TestFile (Join-Path $fixtureRoot 'patches\rexglue-sdk-stack.env') "ACTIVE_SDK_STACK=$stack`n"
+    Write-TestFile (Join-Path $fixtureRoot "patches\$stack\baseline.env") ([IO.File]::ReadAllText((Join-Path $script:Root "patches\$stack\baseline.env")))
+    $profileDir = Join-Path $fixtureRoot 'patches\rexglue-sdk-pgo'
+    Write-TestFile (Join-Path $profileDir 'rexgpu-xenos.profdata') 'a profile collected from the v0.10.0 plugin'
+    $probe = ". '$(Join-Path $fixtureRoot 'tools\build-common.ps1')'; . '$(Join-Path $fixtureRoot 'tools\rexruntime-patch.ps1')'; `$p = Get-RuntimePgo; Write-Output ('MODE=' + `$p.Mode); Write-Output ('PROFILE=' + `$p.Profile)"
+    $hostPath = (Get-Process -Id $PID).Path
+    $old = (& $hostPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $probe) -join '|'
+    Assert-Check ($old -match 'MODE=off\|PROFILE=$') "the v0.10 profile is not used by the modular stack ($old)"
+    $version = (Read-RuntimeBaseline).SDK_VERSION
+    Write-TestFile (Join-Path $profileDir "rexgpu-xenos-$version.profdata") 'a profile collected from this SDK'
+    $own = (& $hostPath -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $probe) -join '|'
+    Assert-Check ($own -match 'MODE=use [0-9a-f]{64}' -and $own -match "rexgpu-xenos-$([regex]::Escape($version))\.profdata") "the plugin's own profile is used once it exists ($own)"
 }
 
 Complete-Tests 'runtime_workflow_tests'

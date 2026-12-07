@@ -1,15 +1,6 @@
-set(IM2_REXGLUE_SDK_DIR "" CACHE PATH "ReXGlue SDK 0.10.0 prefix")
 set(IM2_TRG_LAUNCHER_DIR "" CACHE PATH "Pinned TRG Launcher checkout")
 set(IM2_BUG_REPORT_URL "" CACHE STRING "Iron Man 2 Bug Report WebSocket URL")
 
-if(NOT IM2_REXGLUE_SDK_DIR)
-    if(WIN32)
-        set(IM2_REXGLUE_SDK_DIR "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64")
-    else()
-        set(IM2_REXGLUE_SDK_DIR "${PROJECT_SOURCE_DIR}/tools/rexglue/linux-amd64")
-    endif()
-endif()
-find_package(rexglue 0.10.0 EXACT REQUIRED CONFIG PATHS "${IM2_REXGLUE_SDK_DIR}" NO_DEFAULT_PATH)
 find_package(Git REQUIRED)
 
 if(NOT IM2_TRG_LAUNCHER_DIR)
@@ -63,13 +54,13 @@ if(NOT EXISTS "${_trg_patched}/.patch-stamp")
 endif()
 
 add_library(iron_man_2_imgui INTERFACE)
-target_link_libraries(iron_man_2_imgui INTERFACE rex::runtime)
+target_link_libraries(iron_man_2_imgui INTERFACE im2::sdk)
 set(TRG_LAUNCHER_IMGUI_TARGET iron_man_2_imgui CACHE STRING "" FORCE)
 set(TRG_LAUNCHER_STANDALONE OFF CACHE BOOL "" FORCE)
 set(TRG_LAUNCHER_BUILD_DEMO OFF CACHE BOOL "" FORCE)
 set(TRG_LAUNCHER_FETCH_DEPS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${_trg_patched}" trg-launcher EXCLUDE_FROM_ALL)
-set_target_properties(trg_launcher PROPERTIES CXX_STANDARD 17)
+set_target_properties(trg_launcher PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(trg_launcher PRIVATE _CRT_SECURE_NO_WARNINGS)
 get_directory_property(_trg_version DIRECTORY "${_trg_patched}" DEFINITION PROJECT_VERSION)
 
@@ -85,9 +76,10 @@ add_custom_command(OUTPUT "${_icon_code}"
     VERBATIM)
 
 add_library(iron_man_2_launcher STATIC
-    src/achievement_toast.cpp
     src/achievements_overlay.cpp
+    src/achievement_toast_settings.cpp
     src/controller_db.cpp
+    src/display_configuration.cpp
     src/frame_counter.cpp
     src/graphics_adapters.cpp
     src/guest_functions.cpp
@@ -99,6 +91,7 @@ add_library(iron_man_2_launcher STATIC
     src/input_summary.cpp
     src/launcher.cpp
     src/launcher_achievements.cpp
+    src/launcher_pacing.cpp
     src/launcher_pages.cpp
     src/legacy_settings.cpp
     src/localization/pt_br_ui_text.cpp
@@ -114,6 +107,8 @@ add_library(iron_man_2_launcher STATIC
     src/runtime_sdl.cpp
     src/sdl_pads.cpp
     src/settings.cpp
+    src/settings_file.cpp
+    src/ui_texture.cpp
     src/update_config.cpp
     src/updater/github_release.cpp
     src/updater/json.cpp
@@ -130,7 +125,7 @@ add_library(iron_man_2_launcher STATIC
     "${_icon_code}")
 target_include_directories(iron_man_2_launcher PUBLIC src)
 target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_common_logging iron_man_2_common_core iron_man_2_frame_rate
-    iron_man_2_ultrawide_diagnostics iron_man_2_skip_intro iron_man_2_installer rex::runtime trg::launcher)
+    iron_man_2_ultrawide_diagnostics iron_man_2_skip_intro iron_man_2_installer iron_man_2_lzx im2::sdk trg::launcher)
 target_link_libraries(iron_man_2_launcher PRIVATE Threads::Threads)
 if(WIN32)
     set_source_files_properties(src/updater/third_party/miniz/miniz.c PROPERTIES
@@ -140,8 +135,7 @@ target_compile_definitions(iron_man_2_launcher PRIVATE
     "IM2_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
     "IM2_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
     "IM2_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
-    "IM2_TRG_VERSION=\"${_trg_version}\""
-    "IM2_RUNTIME_FILE=\"$<TARGET_FILE_NAME:rex::runtime>\"")
+    "IM2_TRG_VERSION=\"${_trg_version}\"")
 
 if(IM2_BUG_REPORT_URL)
     string(TOLOWER "${IM2_BUG_REPORT_URL}" _incident_url)

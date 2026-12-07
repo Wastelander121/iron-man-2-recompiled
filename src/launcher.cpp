@@ -1,4 +1,5 @@
 #include "launcher.h"
+#include "lzx_decoder.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -15,20 +16,16 @@
 
 #include <imgui.h>
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
-#include <rex/system/lzx.h>
-#include <rex/ui/image_decode.h>
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/imgui_drawer.h>
-#include <rex/ui/immediate_drawer.h>
+#include <rex/logging/log_category.h>
+#include <rex/platform/file.h>
+#include <rex/ui/ui_system.h>
 #include <rex/version.h>
 
 #include "trg/headers.h"
 #include "trg/launcher.h"
 #include "trg/platform.h"
 
+#include "app_settings.h"
 #include "display_changes.h"
 #include "display_configuration.h"
 #include "dpi.h"
@@ -43,6 +40,8 @@
 #include "launcher_achievements.h"
 #include "launcher_assets.h"
 #include "launcher_frame_rate.h"
+#include "launcher_pacing.h"
+#include "launcher_startup.h"
 #include "launcher_pages.h"
 #include "launcher_quit.h"
 #include "localization/active_language.h"
@@ -52,10 +51,12 @@
 #include "page_icons.h"
 #include "platform.h"
 #include "play_gate.h"
-#include "port_version.h"
 #include "retained_resources.h"
+#include "port_version.h"
 #include "session_lifecycle.h"
+#include "setting_access.h"
 #include "settings.h"
+#include "ui_texture.h"
 #include "update_config.h"
 #include "updater/update_ui.h"
 #include "window_host.h"
@@ -85,8 +86,9 @@ trg::Theme LauncherTheme() {
   return theme;
 }
 
-trg::HeaderPainter LauncherHeader(ImTextureID art, float aspect) {
-  return [art, aspect](const trg::HeaderContext& c) {
+trg::HeaderPainter LauncherHeader(std::function<ImTextureID()> art_id, float aspect) {
+  return [art_id, aspect](const trg::HeaderContext& c) {
+    const ImTextureID art = art_id();
     c.draw->AddRectFilledMultiColor(c.min, c.max, IM_COL32(16, 18, 28, 255), IM_COL32(103, 29, 36, 255),
                                     IM_COL32(49, 24, 28, 255), IM_COL32(8, 10, 18, 255));
     const float width = c.max.x - c.min.x;
@@ -113,33 +115,26 @@ trg::HeaderPainter LauncherHeader(ImTextureID art, float aspect) {
   };
 }
 
-std::unique_ptr<rex::ui::ImmediateTexture> LoadLauncherImage(rex::ui::ImmediateDrawer* drawer, const char* file,
-                                                             bool whiten_transparent = false) {
-  if (!drawer) {
-    return nullptr;
-  }
-  const std::filesystem::path path = LauncherImagePath(rex::filesystem::GetExecutableFolder(), file);
+DecodedImage LoadLauncherImage(const char* file, bool whiten_transparent = false) {
+  const std::filesystem::path path = LauncherImagePath(rex::platform::GetExecutableFolder(), file);
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     REXLOG_WARN("Launcher image not found: {}", file);
-    return nullptr;
+    return {};
   }
   const std::vector<uint8_t> encoded((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  int width = 0;
-  int height = 0;
-  std::vector<uint8_t> pixels = rex::ui::DecodeImageRGBA(encoded.data(), encoded.size(), width, height);
-  if (pixels.empty() || width <= 0 || height <= 0) {
+  DecodedImage image = DecodePng(encoded.data(), encoded.size());
+  if (!image.ok()) {
     REXLOG_WARN("Launcher image could not be decoded: {}", file);
-    return nullptr;
+    return {};
   }
   if (whiten_transparent) {
     // Transparent texels are white too, so linear filtering does not darken the icon edge.
-    for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
-      if (pixels[i + 3] == 0) pixels[i] = pixels[i + 1] = pixels[i + 2] = 255;
+    for (size_t i = 0; i + 3 < image.rgba.size(); i += 4) {
+      if (image.rgba[i + 3] == 0) image.rgba[i] = image.rgba[i + 1] = image.rgba[i + 2] = 255;
     }
   }
-  return drawer->CreateTexture(uint32_t(width), uint32_t(height), rex::ui::ImmediateTextureFilter::kLinear, false,
-                               pixels.data());
+  return image;
 }
 
 trg::Fonts g_fonts;
@@ -164,22 +159,21 @@ const char* TranslateLauncherText(const char* english) { return Tr(english); }
 class LauncherDialog;
 LauncherDialog* g_dialog = nullptr;
 
-class LauncherDialog final : public rex::ui::ImGuiDialog {
+class LauncherDialog final : public rex::ui::DialogBase {
  public:
-  LauncherDialog(rex::ui::ImGuiDrawer* drawer, LauncherPaths paths, GameSettings& settings,
-                 LauncherCallbacks callbacks)
-      : ImGuiDialog(drawer),
+  LauncherDialog(rex::ui::IUISystem& ui, LauncherPaths paths, GameSettings& settings, LauncherCallbacks callbacks)
+      : ui_(ui),
         paths_(std::move(paths)),
         cb_(std::move(callbacks)),
         settings_(settings),
         monitors_(ListMonitors()),
         graphics_(GraphicsAdapters().Poll()) {
     g_dialog = this;
-    opened_at_ = ImGui::GetTime();
+    reveal_.Begin(NowMonotonicNs());
     RecoverInterruptedInstall(paths_.game_dir);
     game_files_ = CheckAndLogGameFiles(paths_.game_dir);
-    header_art_ = LoadLauncherImage(paths_.immediate_drawer, "header-art.png");
-    sponsor_icon_ = LoadLauncherImage(paths_.immediate_drawer, "sponsor-heart.png", true);
+    header_image_ = LoadLauncherImage("header-art.png");
+    sponsor_image_ = LoadLauncherImage("sponsor-heart.png", true);
     trg::SetTranslator(&TranslateLauncherText);
     localization::SetActiveLanguage(settings_.Get(kUiLanguageSetting, kLanguageDefault));
     incident_page_ = std::make_unique<IncidentPage>(IncidentPlaces());
@@ -187,8 +181,9 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     launcher_ = std::make_unique<trg::Launcher>(MakeConfig());
     updater_ = std::make_unique<trg::update::UpdateController>(MakeUpdateConfig(PortFolder()));
     updater_->StartCheck();
-    ApplyFrameRate(kLauncherFrameRate);
     SetLauncherHandlesF11(true);
+    SetGameInputGate(true);
+    PushCursorOverlay();
     // The first frame is drawn at the size the window is shown at, so showing it does not resize the swap chain.
     if (void* window = WindowHandle(); window && !WindowVisible(window)) {
       PlaceHiddenWindow(window, PlanPreShow(SavedLauncherPlacement(), WorkAreas()));
@@ -200,16 +195,40 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     if (g_dialog == this) {
       g_dialog = nullptr;
     }
-    ApplyFrameRate(0);
     SetLauncherHandlesF11(false);
-    DeferredRelease& resources = LauncherResources();
-    resources.Add(std::move(header_art_));
-    resources.Add(std::move(sponsor_icon_));
-    for (auto& [key, slot] : page_icons_) {
-      resources.Add(std::move(slot.texture));
-    }
-    resources.Add(std::move(achievements_));
+    SetGameInputGate(false);
+    PopCursorOverlay();
   }
+
+  void NotifyMinimized(bool minimized) {
+    minimized_ = minimized;
+    if (!minimized) {
+      pacer_.WakeUp();
+      loop_monitor_.Reset();
+    }
+  }
+
+  void NotifyResized() {
+    last_resize_ns_ = NowMonotonicNs();
+    pacer_.WakeUp();
+  }
+
+  // The window is closing from its title bar or Alt+F4, before the last move or resize has settled.
+  void FlushPlacementOnClose() {
+    if (done_ || skip_finish_save_ || !startup_) {
+      return;
+    }
+    if (!WindowFullscreen() && !fullscreen_gate_.Pending()) {
+      if (const auto state = QueryWindowState(WindowHandle())) {
+        placement_.Observe(*state, false, ImGui::GetTime());
+      }
+    }
+    SavePlacement(placement_.Flush());
+  }
+
+  bool NeedsContinuousPaint() const override { return !minimized_ && !frame_rate_.idle(); }
+
+  bool WantsExclusiveInput() const override { return true; }
 
   void FileDropped(const std::filesystem::path& path) {
     if (done_ || starting_ || install_.running()) {
@@ -221,10 +240,37 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     StartInstall(path);
   }
 
- protected:
-  void OnDraw(ImGuiIO& io) override {
+ public:
+  // Returns false once the launcher is finished: the UI system then destroys it. The play and quit callbacks run
+  // inside the last frame that returns true and only record the choice.
+  bool Draw(ImGuiIO& io) override {
     if (done_) {
-      return;
+      if (!closed_) {
+        closed_ = true;
+        CloseLauncher(io);
+      }
+      return false;
+    }
+    graveyard_.clear();
+    GateUnfocusedMouse(io);
+    EnsureTextures();
+    DrawLauncherFrame(io);
+    return true;
+  }
+
+ private:
+  void DrawLauncherFrame(ImGuiIO& io) {
+    const int64_t frame_start_ns = NowMonotonicNs();
+    const int64_t present_gap_ns =
+        last_frame_end_ns_ > 0 && frame_start_ns >= last_frame_end_ns_ ? frame_start_ns - last_frame_end_ns_ : 0;
+    if (!reveal_.revealed()) {
+      if (submitted_frames_ >= 1 && reveal_.OnFramePresented()) {
+        SetWindowStartupCloak(WindowHandle(), false);
+        REXLOG_INFO("Launcher startup: window revealed after the first presented frame");
+      } else if (reveal_.CheckTimeout(frame_start_ns)) {
+        SetWindowStartupCloak(WindowHandle(), false);
+        REXLOG_WARN("Launcher startup: window revealed by the safety timeout");
+      }
     }
     localization::SetActiveLanguage(settings_.Get(kUiLanguageSetting, kLanguageDefault));
     UpdateFrameRate(io);
@@ -276,6 +322,61 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       case trg::Result::kNone:
         break;
     }
+    const int64_t frame_end_ns = NowMonotonicNs();
+    last_frame_end_ns_ = frame_end_ns;
+    ++submitted_frames_;
+    reveal_.OnFrameSubmitted();
+    if (!minimized_) {
+      const LauncherFrameTimes times{frame_end_ns - frame_start_ns, 0, present_gap_ns};
+      const bool resize_active = last_resize_ns_ > 0 && frame_end_ns >= last_resize_ns_ &&
+                                 frame_end_ns - last_resize_ns_ < 500 * kLauncherNsPerMs;
+      const PresentStallReport stall = stall_tracker_.Observe(
+          frame_end_ns, {reveal_.revealed() ? "launcher_interactive" : "first_frame", "launcher",
+                         GraphicsBackendName(), WindowFullscreen() ? "fullscreen" : "windowed", present_gap_ns,
+                         resize_active, false});
+      if (stall.should_log) {
+        REXLOG_WARN("{}", stall.line);
+      }
+      if (const auto sample = loop_monitor_.RecordFrame(frame_end_ns, times, QueryCurrentThreadCpuTimeNs())) {
+        if (DetailedLoggingEnabled() || sample->first || sample->excessive_rate || sample->present_stall) {
+          REXLOG_INFO("{}", FormatLauncherLoopSample(GraphicsBackendName(), *sample));
+        }
+      }
+    }
+  }
+
+  // Textures need the ImGui context, so they are created in Draw rather than the constructor.
+  void EnsureTextures() {
+    if (!header_tex_ && header_image_.ok()) {
+      header_tex_ = UiTexture::Create(header_image_);
+    }
+    if (!sponsor_tex_ && sponsor_image_.ok()) {
+      sponsor_tex_ = UiTexture::Create(sponsor_image_);
+    }
+    if (launcher_) {
+      launcher_->config().sponsor.icon = sponsor_tex_ ? sponsor_tex_->Id() : ImTextureID{};
+    }
+  }
+
+  // Runs inside the last frame, with the ImGui context current.
+  void CloseLauncher(ImGuiIO& io) {
+    pacer_.RequestShutdown();
+    reveal_.OnCancel();
+    SetWindowStartupCloak(WindowHandle(), false);
+    if (updater_) {
+      updater_->Cancel();
+      if (updater_->Busy()) {
+        updater_.release();
+      }
+    }
+    gamepad_.Release(io);
+    io.ConfigFlags = (io.ConfigFlags & ~kNavFlags) | saved_nav_flags_;
+    io.BackendFlags = (io.BackendFlags & ~ImGuiBackendFlags_HasGamepad) | saved_has_gamepad_;
+    header_tex_.reset();
+    sponsor_tex_.reset();
+    page_icons_.clear();
+    graveyard_.clear();
+    achievements_.reset();
   }
 
   // Every PLAY (mouse, Enter, Xbox Start) ends here. The one save happens here; StartGame never saves.
@@ -321,24 +422,8 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     ImGui::GetForegroundDrawList()->AddText(font, size, pos, ImGui::GetColorU32(kAccent), kText);
   }
 
-  // Runs inside the last frame; the in-game overlays share this ImGui context.
-  void OnClose() override {
-    if (updater_) {
-      updater_->Cancel();
-      if (updater_->Busy()) {
-        updater_.release();
-      }
-    }
-    ImGuiIO& io = GetIO();
-    gamepad_.Release(io);
-    io.ConfigFlags = (io.ConfigFlags & ~kNavFlags) | saved_nav_flags_;
-    io.BackendFlags = (io.BackendFlags & ~ImGuiBackendFlags_HasGamepad) | saved_has_gamepad_;
-  }
-
- private:
   void Finish(std::function<void()> action, bool starting_game = false) {
     done_ = true;
-    ApplyFrameRate(0);
     SetLauncherHandlesF11(false);
     if (updater_) {
       updater_->Cancel();
@@ -351,7 +436,6 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       SavePlacement(placement_.Flush());
     }
     REXLOG_INFO("{}", starting_game ? "Launcher closed, starting the game" : "Launcher closed");
-    Close();
     if (action) {
       action();
     }
@@ -361,23 +445,13 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
 
   bool WindowFullscreen() const { return cb_.window_fullscreen && cb_.window_fullscreen(); }
 
-  // 0 lifts the limit, so the game's own pacing is untouched.
-  void ApplyFrameRate(int rate) {
-    if (rate == applied_rate_) {
-      return;
-    }
-    applied_rate_ = rate;
-    rex::cvar::SetFlagByName(kUiFrameRateLimitCvar, std::to_string(rate));
-    SetWakeOnInput(rate == kLauncherIdleFrameRate);
-  }
-
   void UpdateFrameRate(const ImGuiIO& io) {
     bool input = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseWheel != 0.0f ||
                  io.MouseWheelH != 0.0f || io.InputQueueCharacters.Size > 0 || ImGui::IsAnyMouseDown();
     for (int key = ImGuiKey_NamedKey_BEGIN; !input && key < ImGuiKey_NamedKey_END; ++key) {
       input = ImGui::IsKeyDown(ImGuiKey(key));
     }
-    ApplyFrameRate(frame_rate_.Update(ImGui::GetTime(), input, starting_ || install_.running()));
+    frame_rate_.Update(ImGui::GetTime(), input, starting_ || install_.running());
   }
 
   // A window kept hidden until its first frame is placed once it is shown, when the pre-show placement has run.
@@ -541,30 +615,30 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   }
 
   void DrawPlayBackdrop(ImDrawList* draw, ImVec2 min, ImVec2 max) const {
-    if (!header_art_) {
+    if (!header_tex_) {
       return;
     }
     const float width = std::floor((max.x - min.x) * 0.55f);
-    const float height = std::floor(width * float(header_art_->height) / float(header_art_->width));
-    draw->AddImageRounded(ImTextureRef(reinterpret_cast<ImTextureID>(header_art_.get())),
+    const float height = std::floor(width * float(header_tex_->height()) / float(header_tex_->width()));
+    draw->AddImageRounded(header_tex_->Ref(),
                           ImVec2(max.x - width, max.y - height), max, ImVec2(0, 0), ImVec2(1, 1),
                           IM_COL32(255, 255, 255, 22), ImGui::GetStyle().ChildRounding, ImDrawFlags_RoundCornersBottomRight);
   }
 
   struct PageIconSlot {
     bool tried = false;
-    std::unique_ptr<rex::ui::ImmediateTexture> texture;
+    std::unique_ptr<UiTexture> texture;
   };
 
   ImTextureID PageIconTexture(LauncherPage page, int physical_pixels) {
-    if (!paths_.immediate_drawer || physical_pixels <= 0) {
+    if (physical_pixels <= 0) {
       return ImTextureID{};
     }
     if (const auto dropped = page_icon_sizes_.Use(physical_pixels)) {
       for (auto it = page_icons_.begin(); it != page_icons_.end();) {
         if (it->first.second == *dropped) {
-          // Possibly already in this frame's draw lists.
-          LauncherResources().Add(std::move(it->second.texture));
+          // Possibly already in this frame's draw lists; released with the next frame.
+          graveyard_.push_back(std::move(it->second.texture));
           it = page_icons_.erase(it);
         } else {
           ++it;
@@ -576,15 +650,17 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       slot.tried = true;
       const std::vector<uint8_t> rgba = RenderPageIcon(page, physical_pixels);
       if (!rgba.empty()) {
-        slot.texture = paths_.immediate_drawer->CreateTexture(uint32_t(physical_pixels), uint32_t(physical_pixels),
-                                                              rex::ui::ImmediateTextureFilter::kLinear, false,
-                                                              rgba.data());
+        DecodedImage image;
+        image.rgba = rgba;
+        image.width = physical_pixels;
+        image.height = physical_pixels;
+        slot.texture = UiTexture::Create(image);
       }
       if (!slot.texture) {
         REXLOG_WARN("Launcher sidebar icon unavailable: page {} at {} px", static_cast<int>(page), physical_pixels);
       }
     }
-    return slot.texture ? reinterpret_cast<ImTextureID>(slot.texture.get()) : ImTextureID{};
+    return slot.texture ? slot.texture->Id() : ImTextureID{};
   }
 
   trg::LauncherConfig MakeConfig() {
@@ -602,11 +678,10 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
         {"v" + PortVersion() + "   \xC2\xB7   ", ""},
         {"BY SAULOB", kAuthorUrl},
     };
-    c.branding.background = LauncherHeader(header_art_ ? reinterpret_cast<ImTextureID>(header_art_.get())
-                                                      : ImTextureID{},
-                                           header_art_ ? float(header_art_->width) / float(header_art_->height) : 3.0f);
-    c.sponsor = {"Sponsor on GitHub", kSponsorUrl,
-                 sponsor_icon_ ? reinterpret_cast<ImTextureID>(sponsor_icon_.get()) : ImTextureID{}};
+    c.branding.background = LauncherHeader(
+        [this] { return header_tex_ ? header_tex_->Id() : ImTextureID{}; },
+        header_image_.ok() ? float(header_image_.width) / float(header_image_.height) : 3.0f);
+    c.sponsor = {"Sponsor on GitHub", kSponsorUrl, ImTextureID{}};
     for (const LauncherPageSpec& spec : kLauncherPages) {
       c.pages.push_back(MakePage(spec));
     }
@@ -665,7 +740,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
           };
           DiagnosticsContext context;
           context.port_version = PortVersion();
-          context.lzx = &lzx_decompress;
+          context.lzx = &SdkLzxDecompress;
           outcome->result = ImportGame(source, game_dir, hooks, context);
           if (outcome->result.ok()) {
             outcome->files = CheckGameFiles(game_dir).state;
@@ -691,7 +766,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   }
 
   void PollGraphics() {
-    if (!graphics_probe_started_ && GraphicsProbeDue(++frames_shown_, ImGui::GetTime() - opened_at_)) {
+    if (!graphics_probe_started_ && GraphicsProbeDue(++frames_shown_, double(NowMonotonicNs() - opened_ns_) / double(kLauncherNsPerSecond))) {
       graphics_probe_started_ = true;
       GraphicsAdapters().Start();
     }
@@ -701,7 +776,7 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   // Lists the displays again only when the runtime saw them change. The monitor choice keeps naming the same display;
   // when that display is gone the change is shown and left for Save or Play, never saved here.
   void WatchDisplays() {
-    if (!display_watch_.Changed(rex::ui::DisplayConfigurationGeneration())) {
+    if (!display_watch_.Changed(DisplayConfigurationGeneration())) {
       return;
     }
     std::vector<MonitorInfo> monitors = ListMonitors();
@@ -827,13 +902,12 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
       }
       if (!achievements_ && !achievements_tried_) {
         achievements_tried_ = true;
-        achievements_ = std::make_unique<LauncherAchievements>(paths_.game_dir, paths_.user_dir, language,
-                                                               paths_.immediate_drawer);
+        achievements_ = std::make_unique<LauncherAchievements>(paths_.game_dir, paths_.user_dir, language);
       }
     }
     const bool readable = installed && achievements_ && achievements_->ok();
     DrawAchievementsPage(ui, installed, readable ? &achievements_->entries() : nullptr,
-                         [this](const rex::system::AchievementInfo& info) { return achievements_->Icon(info); });
+                         [this](const rex::Achievement& info) { return achievements_->Icon(info); });
   }
 
   IncidentPage::Places IncidentPlaces() const {
@@ -867,18 +941,31 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
     return facts;
   }
 
+  rex::ui::IUISystem& ui_;
   LauncherPaths paths_;
   LauncherCallbacks cb_;
   GameSettings& settings_;
   GameFiles::State game_files_ = GameFiles::kMissing;
   std::vector<MonitorInfo> monitors_;
-  DisplayChangeWatch display_watch_{rex::ui::DisplayConfigurationGeneration()};
+  DisplayChangeWatch display_watch_{DisplayConfigurationGeneration()};
   GraphicsAdapterSnapshot graphics_;
   bool graphics_probe_started_ = false;
   int frames_shown_ = 0;
-  double opened_at_ = 0.0;
-  std::unique_ptr<rex::ui::ImmediateTexture> header_art_;
-  std::unique_ptr<rex::ui::ImmediateTexture> sponsor_icon_;
+  int64_t opened_ns_ = NowMonotonicNs();
+  DecodedImage header_image_;
+  DecodedImage sponsor_image_;
+  std::unique_ptr<UiTexture> header_tex_;
+  std::unique_ptr<UiTexture> sponsor_tex_;
+  std::vector<std::unique_ptr<UiTexture>> graveyard_;
+  WindowRevealController reveal_;
+  LauncherFramePacer pacer_;
+  LauncherLoopMonitor loop_monitor_;
+  PresentStallTracker stall_tracker_;
+  int64_t last_frame_end_ns_ = 0;
+  int64_t last_resize_ns_ = 0;
+  int submitted_frames_ = 0;
+  bool minimized_ = false;
+  bool closed_ = false;
   std::unique_ptr<trg::Launcher> launcher_;
   ImGuiGamepad gamepad_;
   bool nav_taken_ = false;
@@ -894,7 +981,6 @@ class LauncherDialog final : public rex::ui::ImGuiDialog {
   bool restore_when_windowed_ = false;
   bool waiting_for_show_ = false;
   LauncherFrameRate frame_rate_;
-  int applied_rate_ = 0;
   bool leave_requested_ = false;
   bool leave_gave_up_ = false;
   double leave_started_ = 0.0;
@@ -935,16 +1021,14 @@ void LoadLauncherFonts(ImFontAtlas* atlas, float density) {
   g_fonts.bold = load(fonts.bold);
 }
 
-void UpdateLauncherFonts(rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer* immediate_drawer, float density) {
-  if (!drawer || !immediate_drawer || !g_fonts.regular) {
+void UpdateLauncherFonts(float density) {
+  if (!g_fonts.regular) {
     return;
   }
   density = ValidDpiScale(density);
   if (std::abs(density - g_font_density) < 0.001f) {
     return;
   }
-
-  ImGuiIO& io = drawer->GetIO();
   for (ImFont* font : {g_fonts.regular, g_fonts.semibold, g_fonts.bold}) {
     if (!font) {
       continue;
@@ -959,10 +1043,9 @@ void UpdateLauncherFonts(rex::ui::ImGuiDrawer* drawer, rex::ui::ImmediateDrawer*
       source->RasterizerDensity = density;
     }
   }
-  io.Fonts->TexIsBuilt = false;
-  // The drawer holds the uploaded atlas until the immediate drawer is replaced.
-  drawer->SetImmediateDrawer(nullptr);
-  drawer->SetImmediateDrawer(immediate_drawer);
+  if (ImFontAtlas* atlas = g_fonts.regular->OwnerAtlas) {
+    atlas->TexIsBuilt = false;
+  }
   g_font_density = density;
 }
 
@@ -980,10 +1063,10 @@ bool g_skipped_once = false;
 
 bool ShouldShowLauncher(const std::filesystem::path& game_dir) {
   RecoverInterruptedInstall(game_dir);
-  g_skipped_once = REXCVAR_GET(iron_man_2_skip_launcher);
-  rex::cvar::ResetToDefault("iron_man_2_skip_launcher");
+  g_skipped_once = Settings().skip_launcher.Get();
+  ResetSetting("iron_man_2.skip_launcher");
   return LauncherWanted(CheckAndLogGameFiles(game_dir) == GameFiles::kReady, g_skipped_once, ShiftHeld(),
-                        REXCVAR_GET(iron_man_2_launcher));
+                        Settings().launcher.Get());
 }
 
 bool ShiftHeldAfterWindowOpened() {
@@ -1011,18 +1094,38 @@ std::pair<int, int> LauncherWindowSize() {
 
 void PrepareLauncherWindow() {
   const auto [width, height] = LauncherWindowSize();
-  rex::cvar::SetFlagByName("fullscreen", "false");
-  rex::cvar::SetFlagByName("window_width", std::to_string(width));
-  rex::cvar::SetFlagByName("window_height", std::to_string(height));
+  const float scale = MonitorForSetting(1).scale;
+  SetSettingText("ui.fullscreen", "false");
+  SetSettingText("ui.window_width", std::to_string(ScaleLogicalToPhysical(width, scale)));
+  SetSettingText("ui.window_height", std::to_string(ScaleLogicalToPhysical(height, scale)));
   // Monitor 0 lets SDL centre the window on the primary display, whatever the display order.
-  rex::cvar::SetFlagByName("monitor", "0");
+  SetSettingText("ui.monitor", "0");
+  RequestPreShowStartupCloak(true);
   const WindowPlacement saved = SavedLauncherPlacement();
   InstallPreShowPlacement(PlanPreShow(saved, WorkAreas()), saved);
 }
 
-void ShowLauncher(rex::ui::ImGuiDrawer* drawer, LauncherPaths paths, GameSettings& settings,
-                  LauncherCallbacks callbacks) {
-  new LauncherDialog(drawer, std::move(paths), settings, std::move(callbacks));
+std::unique_ptr<rex::ui::IDialog> CreateLauncher(rex::ui::IUISystem& ui, LauncherPaths paths,
+                                                 GameSettings& settings, LauncherCallbacks callbacks) {
+  return std::make_unique<LauncherDialog>(ui, std::move(paths), settings, std::move(callbacks));
+}
+
+void NotifyLauncherWindowMinimized(bool minimized) {
+  if (g_dialog) {
+    g_dialog->NotifyMinimized(minimized);
+  }
+}
+
+void NotifyLauncherWindowResized() {
+  if (g_dialog) {
+    g_dialog->NotifyResized();
+  }
+}
+
+void FlushLauncherPlacement() {
+  if (g_dialog) {
+    g_dialog->FlushPlacementOnClose();
+  }
 }
 
 void LauncherFileDropped(const std::filesystem::path& path) {

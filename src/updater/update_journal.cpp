@@ -112,7 +112,7 @@ UpdateInstallLock::~UpdateInstallLock() {
 }
 
 bool WriteManifest(const std::filesystem::path& file, const std::vector<std::string>& files,
-                   const std::vector<std::string>& hashes, std::string& error) {
+                   const std::vector<std::string>& hashes, const std::vector<std::string>& retired, std::string& error) {
   if (files.size() != hashes.size() || files.empty()) {
     error = "Cannot write the update manifest.";
     return false;
@@ -124,6 +124,13 @@ bool WriteManifest(const std::filesystem::path& file, const std::vector<std::str
       return false;
     }
     text += NormalizeSha256(hashes[i]) + " " + files[i] + "\n";
+  }
+  for (const std::string& name : retired) {
+    if (name.empty() || name.find_first_of("\r\n") != std::string::npos) {
+      error = "Cannot write the update manifest.";
+      return false;
+    }
+    text += std::string(kManifestRetirePrefix) + name + "\n";
   }
   std::ofstream out(file, std::ios::binary | std::ios::trunc);
   out.write(text.data(), std::streamsize(text.size()));

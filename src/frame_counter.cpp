@@ -5,11 +5,11 @@
 
 #include <imgui.h>
 
-#include <rex/cvar.h>
-#include <rex/ui/imgui_dialog.h>
-#include <rex/ui/keybinds.h>
+#include <rex/input_keys.h>
+#include <rex/ui/ui_system.h>
 
 #include "corner_overlay.h"
+#include "setting_access.h"
 #include "settings.h"
 
 namespace iron_man_2 {
@@ -19,19 +19,34 @@ constexpr ImU32 kPanelColor = IM_COL32(22, 14, 16, 190);
 constexpr ImU32 kBorderColor = IM_COL32(249, 184, 84, 255);
 constexpr ImU32 kTextColor = IM_COL32(255, 255, 255, 255);
 
-class FrameCounterOverlay final : public rex::ui::ImGuiDialog {
+class FrameCounterOverlay final : public rex::ui::DialogBase, public rex::ui::IUIEventListener {
  public:
-  explicit FrameCounterOverlay(rex::ui::ImGuiDrawer* drawer) : ImGuiDialog(drawer) {}
-
- protected:
-  void OnDraw(ImGuiIO&) override {
+  bool Draw(ImGuiIO&) override {
     const GuestFrameStats stats = GetGuestFrameStats();
-    if (!FrameCounterVisible(REXCVAR_GET(iron_man_2_show_frame_counter), stats)) {
+    if (FrameCounterVisible(Settings().show_frame_counter.Get(), stats)) {
+      DrawCornerText(FrameCounterText(stats), FrameCounterSlot());
+    }
+    return true;
+  }
+
+  void OnUIEvent(const rex::ui::UIEvent&) override {}
+
+  // F2 never reaches the title.
+  void OnInputEvent(rex::InputEvent& event) override {
+    if (event.type != rex::InputEvent::Type::kKeyDown || event.key != rex::VirtualKey::kF2 ||
+        event.modifiers != rex::KeyModifiers::kNone) {
       return;
     }
-    DrawCornerText(FrameCounterText(stats), FrameCounterSlot());
+    event.handled = true;
+    if (!event.repeat) {
+      SetSettingText("iron_man_2_show_frame_counter", Settings().show_frame_counter.Get() ? "false" : "true");
+    }
   }
 };
+
+FrameCounterOverlay g_overlay;
+rex::ScopeGuard g_dialog_guard;
+rex::ScopeGuard g_listener_guard;
 
 }  // namespace
 
@@ -47,15 +62,14 @@ void DrawCornerText(const std::string& text, int slot) {
   draw->AddText(font, size, ImVec2(panel.text_x, panel.text_y), kTextColor, text.c_str());
 }
 
-void RegisterFrameCounterBind() {
-  rex::ui::RegisterBind(kFrameCounterBind, "F2", "Toggle frame counter", [] {
-    rex::cvar::SetFlagByName("iron_man_2_show_frame_counter", REXCVAR_GET(iron_man_2_show_frame_counter) ? "false" : "true");
-  });
+void CreateFrameCounter(rex::ui::IUISystem& ui) {
+  g_dialog_guard = ui.AddDialog(g_overlay);
+  g_listener_guard = ui.AddEventListener(g_overlay);
 }
 
-void CreateFrameCounter(rex::ui::ImGuiDrawer* drawer) {
-  new FrameCounterOverlay(drawer);  // retained by the drawer for the session
-  RegisterFrameCounterBind();
+void DestroyFrameCounter() {
+  g_listener_guard = {};
+  g_dialog_guard = {};
 }
 
 }  // namespace iron_man_2

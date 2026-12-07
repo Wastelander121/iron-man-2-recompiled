@@ -1,0 +1,36 @@
+Return the default source for an unset or empty title-specific profile setting.
+
+diff --git a/src/xam/xam_user.cpp b/src/xam/xam_user.cpp
+index bdeed794d883073e8ec99a25ebc96b9b8a42eb7a..8bf3f625fd23b88b2e2ac25f65ceb5ef23b0e85b 100644
+--- a/src/xam/xam_user.cpp
++++ b/src/xam/xam_user.cpp
+@@ -154,6 +154,20 @@ struct X_USER_READ_PROFILE_SETTINGS {
+ };
+ REX_STATIC_ASSERT_SIZE(X_USER_READ_PROFILE_SETTINGS, 8);
+ 
++// Titles tell a stored title-specific setting (source 2) from an unset one (source 1, default).
++u32 ProfileSettingSource(const rex::xam::UserProfile::Setting* setting) {
++  if (!setting) {
++    return 0;
++  }
++  if (!setting->IsTitleSpecific()) {
++    return setting->is_set ? 1 : 0;
++  }
++  const bool empty_binary =
++      setting->type == rex::xam::UserProfile::Setting::Type::kBinary &&
++      static_cast<const rex::xam::UserProfile::BinarySetting*>(setting)->value.empty();
++  return setting->is_set && !empty_binary ? 2 : 1;
++}
++
+ u32 XamUserReadProfileSettingsEx([[maybe_unused]] u32 title_id, u32 user_index, u32 xuid_count,
+                                  be_u64* xuids, u32 setting_count, be_u32* setting_ids,
+                                  [[maybe_unused]] u32 unk, be_u32* buffer_size_ptr, u8* buffer,
+@@ -232,7 +246,7 @@ u32 XamUserReadProfileSettingsEx([[maybe_unused]] u32 title_id, u32 user_index,
+       }
+ 
+       std::memset(out_setting, 0, sizeof(rex::xam::X_USER_PROFILE_SETTING));
+-      out_setting->from = !setting || !setting->is_set ? 0 : setting->IsTitleSpecific() ? 2 : 1;
++      out_setting->from = ProfileSettingSource(setting);
+       if (by_xuid) {
+         out_setting->xuid = xuid;
+       } else {

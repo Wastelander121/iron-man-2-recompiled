@@ -14,6 +14,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <map>
 #include <string>
 #include <thread>
 #include <utility>
@@ -30,6 +31,7 @@
 #include <winioctl.h>
 #endif
 
+#include "runtime_package_fixture.h"
 #include "test_isolation.h"
 #include "updater/github_release.h"
 #include "updater/install_transaction.h"
@@ -499,7 +501,7 @@ Install MakeInstall(const std::string& name, bool write_manifest = true) {
   }
   std::string error;
   if (write_manifest) {
-    CHECK(WriteManifest(result.workspace / "manifest.txt", result.files, hashes, error));
+    CHECK(WriteManifest(result.workspace / "manifest.txt", result.files, hashes, {}, error));
   }
   result.job.parent_pid = 1234;
   result.job.install_dir = result.install;
@@ -733,8 +735,220 @@ void TestJournalStates() {
         IsTerminal(JournalState::kRolledBack) && IsTerminal(JournalState::kRecovered));
   CHECK(!IsTerminal(JournalState::kRecoveryAttempted));
   std::string error;
-  CHECK(!WriteManifest(workspace / "m.txt", {"a"}, {"zz"}, error));
-  CHECK(!WriteManifest(workspace / "m.txt", {}, {}, error));
+  CHECK(!WriteManifest(workspace / "m.txt", {"a"}, {"zz"}, {}, error));
+  CHECK(!WriteManifest(workspace / "m.txt", {}, {}, {}, error));
+  CHECK(!WriteManifest(workspace / "m.txt", {"a"}, {Sha256Hex("a")}, {"b\nc"}, error));
+  CHECK(WriteManifest(workspace / "m.txt", {"a"}, {Sha256Hex("a")}, {"b.dll"}, error));
+  CHECK(ReadFile(workspace / "m.txt") ==
+        std::string(kManifestFormat) + "\n" + Sha256Hex("a") + " a\n" + std::string(kManifestRetirePrefix) + "b.dll\n");
+}
+
+using runtime_package_fixture::Files;
+
+// Files a player may keep beside the program; an update never touches them, DLLs included.
+const Files kUserFiles = {{"custom.dll", "a library the player added"},
+                          {"mods/extra.dll", "a mod"},
+                          {"rexruntime.dll.bak", "the player's own copy"},
+                          {"user-notes/rexgpu-xenos.dll", "a copy in a folder of the player's"}};
+
+std::map<std::string, std::string> Tree(const std::filesystem::path& root) {
+  std::map<std::string, std::string> tree;
+  std::error_code ec;
+  for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    if (it->is_regular_file(ec)) {
+      std::string relative = Utf8Path(it->path().lexically_relative(root));
+      std::replace(relative.begin(), relative.end(), '\\', '/');
+      tree[relative] = ReadFile(it->path());
+    }
+  }
+  return tree;
+}
+
+// An install laid out as `installed` plus player data, and a staged update of `staged` that retires `retired`.
+Install MakeLayoutInstall(const std::string& name, const Files& installed, const Files& staged,
+                          const std::vector<std::string>& retired) {
+  static int counter = 0;
+  Install result;
+  result.workspace = g_temp / (std::string(kWorkspacePrefix) + "layout-" + std::to_string(++counter));
+  result.install = NewDir("layout-" + name);
+  std::filesystem::create_directories(result.workspace / "staging");
+  std::filesystem::create_directories(result.workspace / "backup");
+  for (const Files* files : {&installed, &kUserFiles}) {
+    for (const auto& [path, content] : *files) {
+      WriteFile(result.install / PathFromUtf8(path), content);
+    }
+  }
+  for (const auto& [path, content] : kProtected) {
+    WriteFile(result.install / PathFromUtf8(path), content);
+  }
+  std::vector<std::string> hashes;
+  for (const auto& [path, content] : staged) {
+    WriteFile(result.workspace / "staging" / PathFromUtf8(path), content);
+    result.files.push_back(path);
+    hashes.push_back(Sha256Hex(content));
+  }
+  std::string error;
+  CHECK(WriteManifest(result.workspace / "manifest.txt", result.files, hashes, retired, error));
+  result.job.parent_pid = 1234;
+  result.job.install_dir = result.install;
+  result.job.staging_dir = result.workspace / "staging";
+  result.job.backup_dir = result.workspace / "backup";
+  result.job.manifest_file = result.workspace / "manifest.txt";
+  result.job.restart_executable = result.install / "iron_man_2.exe";
+  result.job.log_file = result.workspace / "trg-updater.log";
+  return result;
+}
+
+// The install after a committed update: the staged files, the player's files, and nothing that was retired.
+std::map<std::string, std::string> Expected(const std::map<std::string, std::string>& before, const Files& staged,
+                                            const std::vector<std::string>& retired) {
+  std::map<std::string, std::string> expected = before;
+  for (const std::string& name : retired) {
+    expected.erase(name);
+  }
+  for (const auto& [path, content] : staged) {
+    expected[path] = content;
+  }
+  return expected;
+}
+
+bool HasJournalLine(const Install& install, const std::string& line) {
+  const std::vector<std::string> lines = JournalLines(install.workspace);
+  return std::find(lines.begin(), lines.end(), line) != lines.end();
+}
+
+void TestRetiredRuntime() {
+  std::printf("install transaction: v0.10 install to the modular runtime\n");
+  const std::vector<std::string> modules = iron_man_2::ReleaseRuntimeModules();
+  const std::vector<std::string> retired = iron_man_2::RetiredRuntimeFiles();
+  const Files v010 = runtime_package_fixture::MonolithicPackage();
+  const Files modular = runtime_package_fixture::Package(modules);
+  CHECK(!modules.empty() && retired.size() == 2);
+
+  Install old = MakeLayoutInstall("from-v010", v010, modular, retired);
+  const std::map<std::string, std::string> before = Tree(old.install);
+  std::vector<std::string> log;
+  InstallOptions options;
+  options.log = [&log](std::string_view line) { log.emplace_back(line); };
+  CHECK(InstallFiles(old.job, options, false).status == InstallStatus::kSuccess);
+  CHECK(Tree(old.install) == Expected(before, modular, retired));
+  for (const std::string& name : retired) {
+    CHECK(!std::filesystem::exists(old.install / name));
+    CHECK(HasJournalLine(old, "retire\t" + name));
+    CHECK(std::find(log.begin(), log.end(), "retired " + name) != log.end());
+  }
+  CHECK(ReadFile(old.install / "custom.dll") == "a library the player added");
+  CHECK(ReadFile(old.install / "user-notes" / "rexgpu-xenos.dll") == "a copy in a folder of the player's");
+  CHECK(ProtectedIntact(old) && NoTemporaries(old.install));
+  CHECK(ReadJournalState(old.workspace) == JournalState::kCommitted);
+
+  // A modular install has nothing to retire; a retired name that is absent is skipped, not an error.
+  Files next = modular;
+  for (auto& [path, content] : next) {
+    if (path != std::string(iron_man_2::kRuntimeStampName)) {
+      content += " (next)";
+    }
+  }
+  Install current = MakeLayoutInstall("modular", modular, next, retired);
+  const std::map<std::string, std::string> current_before = Tree(current.install);
+  CHECK(InstallFiles(current.job, {}, false).status == InstallStatus::kSuccess);
+  CHECK(Tree(current.install) == Expected(current_before, next, retired));
+  CHECK(!HasJournalLine(current, "retire\trexruntime.dll"));
+  CHECK(ProtectedIntact(current));
+
+  std::printf("install transaction: interrupted retirement restores the whole previous install\n");
+  for (const char* point : {"retire", "verified"}) {
+    Install install = MakeLayoutInstall(std::string("retire-interrupted-") + point, v010, modular, retired);
+    const std::map<std::string, std::string> original = Tree(install.install);
+    int retires = 0;
+    InstallOptions interrupt;
+    interrupt.interrupt = [&](std::string_view at) {
+      if (at == "retire") {
+        ++retires;
+      }
+      return at == point && (at != "retire" || retires == 2);
+    };
+    CHECK(InstallFiles(install.job, interrupt, false).status == InstallStatus::kInterrupted);
+    CHECK(!std::filesystem::exists(install.install / retired.front()));
+    CHECK(ReadJournalState(install.workspace) == JournalState::kOpen);
+    CHECK(RecoverInstall(install.job, {}).status == InstallStatus::kRecovered);
+    CHECK(Tree(install.install) == original);
+    CHECK(ReadJournalState(install.workspace) == JournalState::kRecovered);
+  }
+
+#if defined(_WIN32)
+  std::printf("install transaction: a retired file that cannot be removed rolls everything back\n");
+  Install held = MakeLayoutInstall("retire-held", v010, modular, retired);
+  const std::map<std::string, std::string> held_before = Tree(held.install);
+  HANDLE holder = INVALID_HANDLE_VALUE;
+  size_t replaced = 0;
+  InstallOptions hold;
+  hold.replace = [&](const std::filesystem::path& from, const std::filesystem::path& to) {
+    // After preflight, a program opens the second retired file the way a loaded DLL is held.
+    if (++replaced == modular.size()) {
+      holder = CreateFileW((held.install / retired.back()).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+  };
+  const InstallOutcome failed = InstallFiles(held.job, hold, false);
+  CHECK(holder != INVALID_HANDLE_VALUE);
+  if (holder != INVALID_HANDLE_VALUE) {
+    CloseHandle(holder);
+  }
+  CHECK(failed.status == InstallStatus::kInstallFailedRolledBack);
+  CHECK(failed.error.find("Cannot remove " + retired.back()) != std::string::npos);
+  CHECK(HasJournalLine(held, "retire\t" + retired.front()));
+  CHECK(Tree(held.install) == held_before);
+  CHECK(ReadJournalState(held.workspace) == JournalState::kRolledBack);
+
+  Install busy = MakeLayoutInstall("retire-busy", v010, modular, retired);
+  const std::map<std::string, std::string> busy_before = Tree(busy.install);
+  const HANDLE running = CreateFileW((busy.install / retired.back()).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  CHECK(running != INVALID_HANDLE_VALUE);
+  const InstallOutcome refused = InstallFiles(busy.job, {}, false);
+  CloseHandle(running);
+  CHECK(refused.status == InstallStatus::kPreflightFailed);
+  CHECK(refused.error.find("still using " + retired.back()) != std::string::npos);
+  CHECK(Tree(busy.install) == busy_before);
+  CHECK(ReadJournalState(busy.workspace) == JournalState::kNone);
+#endif
+}
+
+void TestRetireManifest() {
+  std::printf("install transaction: retire lines in the manifest\n");
+  const Files staged = {{"iron_man_2.exe", "new launcher"}};
+  const std::string file_line = Sha256Hex("new launcher") + " iron_man_2.exe\n";
+  const std::string retire = std::string(kManifestRetirePrefix);
+  const std::vector<std::pair<std::string, std::string>> refused = {
+      {"format 2 has no retire lines", std::string(kManifestFormatWithoutRetired) + "\n" + file_line + retire +
+                                           "rexruntime.dll\n"},
+      {"retires a file it installs", std::string(kManifestFormat) + "\n" + file_line + retire + "iron_man_2.exe\n"},
+      {"retires player data", std::string(kManifestFormat) + "\n" + file_line + retire + "user_data/a.dll\n"},
+      {"retires outside the install", std::string(kManifestFormat) + "\n" + file_line + retire + "../a.dll\n"},
+      {"retires and installs nothing", std::string(kManifestFormat) + "\n" + retire + "rexruntime.dll\n"},
+  };
+  int index = 0;
+  for (const auto& [label, manifest] : refused) {
+    Install install = MakeLayoutInstall("retire-manifest-" + std::to_string(++index),
+                                        runtime_package_fixture::MonolithicPackage(), staged, {});
+    const std::map<std::string, std::string> before = Tree(install.install);
+    WriteFile(install.job.manifest_file, manifest);
+    const InstallOutcome outcome = InstallFiles(install.job, {}, false);
+    if (outcome.status != InstallStatus::kInvalidJob) {
+      std::printf("  manifest accepted: %s\n", label.c_str());
+    }
+    CHECK(outcome.status == InstallStatus::kInvalidJob);
+    CHECK(Tree(install.install) == before);
+  }
+
+  // A manifest an older launcher wrote is still installed.
+  Install older = MakeLayoutInstall("format-2", runtime_package_fixture::MonolithicPackage(), staged, {});
+  WriteFile(older.job.manifest_file, std::string(kManifestFormatWithoutRetired) + "\n" + file_line);
+  CHECK(InstallFiles(older.job, {}, false).status == InstallStatus::kSuccess);
+  CHECK(ReadFile(older.install / "iron_man_2.exe") == "new launcher");
+  CHECK(ReadFile(older.install / "rexruntime.dll") == "MZ v0.10 runtime");
 }
 
 }  // namespace
@@ -766,6 +980,8 @@ int main() {
   TestPreflight();
   TestInvalidJobs();
   TestRecovery();
+  TestRetiredRuntime();
+  TestRetireManifest();
 
   if (!g_sandbox.CleanupAll()) {
     std::printf("FAIL: the sandbox could not be removed\n");

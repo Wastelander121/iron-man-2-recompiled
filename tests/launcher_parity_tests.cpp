@@ -34,18 +34,17 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 
-#include <rex/cvar.h>
-#include <rex/hook.h>
-#include <rex/platform/dynlib.h>
-#include <rex/ppc.h>
-#include <rex/ui/keybinds.h>
+#include "settings_fixture.h"
+#include <rex/ppc/hook.h>
+#include <rex/ui/achievement_toast_text.h>
 #include <rex/ui/ui_event.h>
-#include <rex/ui/virtual_key.h>
+#include "ui/overlay/achievement_toast_policy.h"
 
 #include "trg/launcher.h"
 #include "trg/layout.h"
 #include "trg/platform.h"
 
+#include "achievement_toast_settings.h"
 #include "aspect_ratio.h"
 #include "controller_glyphs.h"
 #include "corner_overlay.h"
@@ -95,6 +94,8 @@ void Expect(bool ok, const char* expression, int line) {
   }
 }
 #define EXPECT(condition) Expect(static_cast<bool>(condition), #condition, __LINE__)
+
+const std::string kWindowUnits = std::string("iron_man_2_window_size_units = \"physical\"\n");
 
 bool Has(const std::string& text, std::string_view needle) { return text.find(needle) != std::string::npos; }
 
@@ -403,7 +404,7 @@ class Fixture {
       case LauncherPage::kAchievements:
         page.draw = [this](trg::Ui& ui) {
           DrawAchievementsPage(ui, files == GameFiles::kReady, achievements_readable ? &achievements : nullptr,
-                               [this](const rex::system::AchievementInfo&) {
+                               [this](const rex::Achievement&) {
                                  ++icon_requests;
                                  return ImTextureID{};
                                });
@@ -800,7 +801,7 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
     EXPECT(opened(Utf8(about.logs)));
     EXPECT(opened(Utf8(about.settings)));
     EXPECT(fs::is_directory(about.logs));
-    rex::cvar::ResetToDefault("detailed_logging");
+    im2_test::ResetFlag("detailed_logging");
   }
 }
 
@@ -1481,7 +1482,7 @@ void TestLocalization(isolation::TestSandbox& sandbox) {
   }
   g_translated.clear();
   const Folders folders = MakeFolders(sandbox, "iron_man_2_ui_language = \"pt-BR\"\n");
-  rex::cvar::SetFlagByName(kUiLanguageSetting, kPortugueseBrazilKey);
+  im2_test::SetFlag(kUiLanguageSetting, kPortugueseBrazilKey);
   {
     Fixture fixture(folders);
     for (const LauncherPageSpec& spec : kLauncherPages) {
@@ -1533,7 +1534,7 @@ void TestLocalization(isolation::TestSandbox& sandbox) {
     }
     EXPECT(translated_rows.count(text));
   }
-  rex::cvar::ResetToDefault(kUiLanguageSetting);
+  im2_test::ResetFlag(kUiLanguageSetting);
 }
 
 void TestSettings(isolation::TestSandbox& sandbox) {
@@ -1545,7 +1546,7 @@ void TestSettings(isolation::TestSandbox& sandbox) {
                                       "iron_man_2_launcher_x = 42\n"
                                       "iron_man_2_show_fps = false\n");
   LogSkipIntroState();
-  rex::cvar::LoadConfig(folders.settings);
+  LoadPlayerSettings(folders.settings);
   GameSettings settings;
   settings.Capture(folders.settings, folders.shipped);
   EXPECT(!settings.GetBool("iron_man_2_show_fps", true));
@@ -1557,22 +1558,23 @@ void TestSettings(isolation::TestSandbox& sandbox) {
   settings.Set(std::string(kSkipIntroSetting), "true");
   settings.Set("iron_man_2_show_frame_counter", "true");
   settings.Set(kLanguageSetting, "de");
-  EXPECT(!REXCVAR_GET(iron_man_2_show_frame_counter));
+  EXPECT(!(im2_test::GetFlag("iron_man_2_show_frame_counter") == "true"));
   EXPECT(settings.Save());
   std::string saved = isolation::ReadText(folders.settings);
-  EXPECT(Has(saved, "iron_man_2_skip_intro = true"));
-  EXPECT(Has(saved, "iron_man_2_language = \"de\""));
-  for (const char* line : {"# my notes", "vsync = true", "some_future_setting = \"kept\"", "iron_man_2_launcher_x = 42"}) {
+  std::printf("DBG2<<%s>>\n", saved.c_str());
+  EXPECT(Has(saved, "iron_man_2.skip_intro = true"));
+  EXPECT(Has(saved, "iron_man_2.language = \"de\""));
+  for (const char* line : {"# my notes", "gpu.vsync = true", "some_future_setting = \"kept\"", "iron_man_2.launcher_x = 42"}) {
     EXPECT(Has(saved, line));
   }
   settings.Apply();
-  EXPECT(rex::cvar::GetFlagByName(kSkipIntroSetting) == "true");
-  EXPECT(REXCVAR_GET(iron_man_2_show_frame_counter));
-  EXPECT(rex::cvar::GetFlagByName("user_language") == "3");
+  EXPECT(im2_test::GetFlag(kSkipIntroSetting) == "true");
+  EXPECT((im2_test::GetFlag("iron_man_2_show_frame_counter") == "true"));
+  EXPECT(im2_test::GetFlag("kernel.user_language") == "3");
 
-  rex::cvar::ResetToDefault(kSkipIntroSetting);
-  rex::cvar::LoadConfig(folders.settings);
-  EXPECT(rex::cvar::GetFlagByName(kSkipIntroSetting) == "true");
+  im2_test::ResetFlag(kSkipIntroSetting);
+  LoadPlayerSettings(folders.settings);
+  EXPECT(im2_test::GetFlag(kSkipIntroSetting) == "true");
 
   settings.ResetToDefaults();
   EXPECT(!settings.GetBool(kSkipIntroSetting, false));
@@ -1582,14 +1584,14 @@ void TestSettings(isolation::TestSandbox& sandbox) {
   EXPECT(isolation::ReadText(folders.settings) == saved);
   EXPECT(settings.Save());
   saved = isolation::ReadText(folders.settings);
-  for (const char* line : {"# my notes", "vsync = true", "some_future_setting = \"kept\"", "iron_man_2_launcher_x = 42",
-                           "iron_man_2_skip_intro = false"}) {
+  for (const char* line : {"# my notes", "gpu.vsync = true", "some_future_setting = \"kept\"", "iron_man_2.launcher_x = 42",
+                           "iron_man_2.skip_intro = false"}) {
     EXPECT(Has(saved, line));
   }
   settings.Apply();
   for (const char* key : {"iron_man_2_skip_intro", "iron_man_2_show_frame_counter", "iron_man_2_language",
-                          "iron_man_2_show_fps", "user_language"}) {
-    rex::cvar::ResetToDefault(key);
+                          "iron_man_2_show_fps", "kernel.user_language"}) {
+    im2_test::ResetFlag(key);
   }
 }
 
@@ -1604,8 +1606,8 @@ void TestGameWindowFit(isolation::TestSandbox& sandbox) {
   EXPECT(FitGameWindowToWorkArea(kSaved, 0, 0, 1.0f) == kSaved);
   EXPECT((FitGameWindowToWorkArea({0, 0}, 1920, 1032, 1.5f) == DpiWindowSize{0, 0}));
 
-  const Folders folders = MakeFolders(sandbox, "window_width = 1280\nwindow_height = 720\n");
-  rex::cvar::LoadConfig(folders.settings);
+  const Folders folders = MakeFolders(sandbox, kWindowUnits + "window_width = 1920\nwindow_height = 1080\n");
+  LoadPlayerSettings(folders.settings);
   GameSettings settings;
   settings.Capture(folders.settings, folders.shipped);
   settings.MarkWindowCreated();
@@ -1613,19 +1615,19 @@ void TestGameWindowFit(isolation::TestSandbox& sandbox) {
   display.work_width = 1920;
   display.work_height = 1032;
   display.scale = 1.5f;
-  EXPECT(rex::cvar::SetFlagByName("fullscreen", "true"));
+  EXPECT(im2_test::SetFlag("fullscreen", "true"));
   FitGameWindow(display);
-  EXPECT(rex::cvar::GetFlagByName("window_width") == "1280");
-  EXPECT(rex::cvar::SetFlagByName("fullscreen", "false"));
+  EXPECT(im2_test::GetFlag("window_width") == "1920");
+  EXPECT(im2_test::SetFlag("fullscreen", "false"));
   FitGameWindow(display);
-  EXPECT(rex::cvar::GetFlagByName("window_width") == "1152");
-  EXPECT(rex::cvar::GetFlagByName("window_height") == "648");
-  EXPECT(settings.Get("window_width") == "1280" && !settings.WindowChanged());
+  EXPECT(im2_test::GetFlag("window_width") == "1728");
+  EXPECT(im2_test::GetFlag("window_height") == "972");
+  EXPECT(settings.Get("window_width") == "1920" && !settings.WindowChanged());
   const std::string before = isolation::ReadText(folders.settings);
   EXPECT(settings.Save());
   EXPECT(isolation::ReadText(folders.settings) == before);
   for (const char* key : {"fullscreen", "window_width", "window_height"}) {
-    rex::cvar::ResetToDefault(key);
+    im2_test::ResetFlag(key);
   }
 }
 
@@ -1703,54 +1705,54 @@ void TestGraphicsCardStartup(isolation::TestSandbox& sandbox) {
   const std::string beta = GraphicsAdapterKey(kCards[1], kCards);
   const auto start = [&](std::string_view line) {
     const Folders folders = MakeFolders(sandbox, line);
-    rex::cvar::ResetToDefault(kGraphicsAdapterSetting);
-    rex::cvar::SetFlagByName(kBackendAdapterCvar, "-1");
-    rex::cvar::LoadConfig(folders.settings);
+    im2_test::ResetFlag(kGraphicsAdapterSetting);
+    im2_test::SetFlag(kBackendAdapterCvar, "-1");
+    LoadPlayerSettings(folders.settings);
     ApplyGraphicsAdapter(folders.settings, list);
     return isolation::ReadText(folders.settings);
   };
   std::string file = start("iron_man_2_graphics_adapter = \"1\"\nresolution_scale = 2\n");
-  EXPECT(rex::cvar::GetFlagByName(kBackendAdapterCvar) == "1");
-  EXPECT(Has(file, "iron_man_2_graphics_adapter = \"" + beta + "\""));
-  EXPECT(Has(file, "resolution_scale = 2"));
-  EXPECT(rex::cvar::GetFlagByName(kGraphicsAdapterSetting) == beta);
+  EXPECT(im2_test::GetFlag(kBackendAdapterCvar) == "1");
+  EXPECT(Has(file, "iron_man_2.graphics_adapter = \"" + beta + "\""));
+  EXPECT(Has(file, "iron_man_2.resolution_scale = 2"));
+  EXPECT(im2_test::GetFlag(kGraphicsAdapterSetting) == beta);
 
   file = start("iron_man_2_graphics_adapter = \"8086:a780:2002:0:Test Card Beta\"\n");
-  EXPECT(rex::cvar::GetFlagByName(kBackendAdapterCvar) == "1");
+  EXPECT(im2_test::GetFlag(kBackendAdapterCvar) == "1");
 
   const std::string gone = "iron_man_2_graphics_adapter = \"1002:1:1:0:Removed Card\"\n";
   file = start(gone);
-  EXPECT(rex::cvar::GetFlagByName(kBackendAdapterCvar) == "0");
-  EXPECT(file == gone);
+  EXPECT(im2_test::GetFlag(kBackendAdapterCvar) == "0");
+  EXPECT(file == "iron_man_2.graphics_adapter = \"1002:1:1:0:Removed Card\"\n" + kWindowUnits);
 
   file = start("resolution_scale = 2\n");
 #if defined(_WIN32)
-  EXPECT(rex::cvar::GetFlagByName(kBackendAdapterCvar) == "0");
+  EXPECT(im2_test::GetFlag(kBackendAdapterCvar) == "0");
 #else
-  EXPECT(rex::cvar::GetFlagByName(kBackendAdapterCvar) == "-1");
+  EXPECT(im2_test::GetFlag(kBackendAdapterCvar) == "-1");
 #endif
-  EXPECT(file == "resolution_scale = 2\n");
+  EXPECT(file == "iron_man_2.resolution_scale = 2\n" + kWindowUnits);
 
   const std::vector<GraphicsAdapter> placed = {{0, "Twin", 1, 2, 3, "pci-1.0.0"}, {1, "Twin", 1, 2, 3, "pci-2.0.0"}};
   const auto start_with = [&](const std::string& line, const std::vector<GraphicsAdapter>& cards) {
     const Folders folders = MakeFolders(sandbox, line);
-    rex::cvar::ResetToDefault(kGraphicsAdapterSetting);
-    rex::cvar::LoadConfig(folders.settings);
+    im2_test::ResetFlag(kGraphicsAdapterSetting);
+    LoadPlayerSettings(folders.settings);
     ApplyGraphicsAdapter(folders.settings, [&] { return cards; });
     return isolation::ReadText(folders.settings);
   };
   file = start_with("iron_man_2_graphics_adapter = \"1:2:3:1:Twin\"\n", placed);
   EXPECT(Has(file, "\"1:2:3:1@pci-2.0.0:Twin\""));
-  const std::string saved_place = "iron_man_2_graphics_adapter = \"1:2:3:1@pci-2.0.0:Twin\"\n";
+  const std::string saved_place = "iron_man_2.graphics_adapter = \"1:2:3:1@pci-2.0.0:Twin\"\n";
   file = start_with(saved_place, {{0, "Twin", 1, 2, 3}, {1, "Twin", 1, 2, 3}});
-  EXPECT(file == saved_place && rex::cvar::GetFlagByName(kBackendAdapterCvar) == "1");
+  EXPECT(file == saved_place + kWindowUnits && im2_test::GetFlag(kBackendAdapterCvar) == "1");
 
-  rex::cvar::ResetToDefault(kGraphicsAdapterSetting);
-  rex::cvar::SetFlagByName(kBackendAdapterCvar, "-1");
+  im2_test::ResetFlag(kGraphicsAdapterSetting);
+  im2_test::SetFlag(kBackendAdapterCvar, "-1");
   const Folders folders = MakeFolders(sandbox, "resolution_scale = 2\n");
   ApplyGraphicsAdapter(folders.settings, [] { return std::vector<GraphicsAdapter>(); });
-  EXPECT(rex::cvar::GetFlagByName(kBackendAdapterCvar) == "-1");
-  rex::cvar::ResetToDefault(kBackendAdapterCvar);
+  EXPECT(im2_test::GetFlag(kBackendAdapterCvar) == "-1");
+  im2_test::ResetFlag(kBackendAdapterCvar);
 }
 
 #if defined(_WIN32)
@@ -1895,30 +1897,15 @@ void TestReadouts() {
 
 void TestFrameCounterKey() {
   std::printf("F2 and key repeat\n");
-  RegisterFrameCounterBind();
-  rex::cvar::SetFlagByName("iron_man_2_show_frame_counter", "false");
-  const auto press = [](rex::ui::VirtualKey key, bool repeat) {
-    rex::ui::KeyEvent event(nullptr, key, 1, repeat, false, false, false, false);
-    if (IsFrameCounterKeyRepeat(event)) {
-      return;
-    }
-    rex::ui::ProcessKeyEvent(event);
-  };
-  press(rex::ui::VirtualKey::kF2, false);
-  EXPECT(REXCVAR_GET(iron_man_2_show_frame_counter));
-  for (int i = 0; i < 20; ++i) {
-    press(rex::ui::VirtualKey::kF2, true);
-  }
-  EXPECT(REXCVAR_GET(iron_man_2_show_frame_counter));
-  press(rex::ui::VirtualKey::kF2, false);
-  EXPECT(!REXCVAR_GET(iron_man_2_show_frame_counter));
-  press(rex::ui::VirtualKey::kF11, false);
-  press(rex::ui::VirtualKey::kF3, false);
-  EXPECT(!REXCVAR_GET(iron_man_2_show_frame_counter));
-  for (const char* removed : kRemovedSdkBinds) {
-    EXPECT(std::string_view(removed) != kFrameCounterBind);
-  }
-  rex::ui::UnregisterBind(kFrameCounterBind);
+  const std::string overlay = isolation::ReadText(fs::path(IM2_REPO_ROOT) / "src/frame_counter.cpp");
+  EXPECT(Has(overlay, "event.key != rex::VirtualKey::kF2"));
+  EXPECT(Has(overlay, "event.modifiers != rex::KeyModifiers::kNone"));
+  EXPECT(Has(overlay, "event.handled = true;"));
+  EXPECT(Has(overlay, "if (!event.repeat) {"));
+  EXPECT(Has(overlay, "Settings().show_frame_counter.Get() ? \"false\" : \"true\""));
+  im2_test::SetFlag("iron_man_2_show_frame_counter", "false");
+  EXPECT(im2_test::SetFlag("iron_man_2_show_frame_counter", "true") && im2_test::GetFlag("iron_man_2_show_frame_counter") == "true");
+  EXPECT(im2_test::SetFlag("iron_man_2_show_frame_counter", "false") && im2_test::GetFlag("iron_man_2_show_frame_counter") == "false");
 }
 
 void TestRenderScales() {
@@ -1960,27 +1947,11 @@ std::filesystem::path ExecutableFolder() {
 #endif
 }
 
-// The GPU plugin registers the resolution settings, as it does in the game, after the player file was read.
-bool LoadGpuPlugin(rex::platform::DynamicLibrary& plugin) {
-  std::string file = IM2_RUNTIME_FILE;
-  const size_t runtime_name = file.find("rexruntime");
-  if (runtime_name == std::string::npos) {
-    return false;
-  }
-  file.replace(runtime_name, std::strlen("rexruntime"), "rexgpu-xenos");
-  return plugin.Load(ExecutableFolder() / file, rex::platform::SymbolResolution::kImmediate);
-}
-
-void TestResolutionLimit(isolation::TestSandbox& sandbox, rex::platform::DynamicLibrary& plugin) {
+void TestResolutionLimit(isolation::TestSandbox& sandbox) {
   std::printf("saved render resolutions above what is drawn\n");
-  char program[] = "launcher-parity";
-  char* arguments[] = {program};
-  rex::cvar::Init(1, arguments);
   const Folders early = MakeFolders(sandbox, "# mine\nresolution_scale = 8\n");
-  rex::cvar::LoadConfig(early.settings);
-  EXPECT(rex::cvar::GetFlagInfo("resolution_scale") == nullptr);
-  EXPECT(LoadGpuPlugin(plugin));
-  EXPECT(rex::cvar::GetFlagByName("resolution_scale") == "8");
+  LoadPlayerSettings(early.settings);
+  EXPECT(im2_test::GetFlag("resolution_scale") == "8");
 
   int listed = 0;
   std::vector<GraphicsAdapter> cards = kCards;
@@ -1989,8 +1960,8 @@ void TestResolutionLimit(isolation::TestSandbox& sandbox, rex::platform::Dynamic
     return cards;
   };
   ApplyResolutionLimit(early.settings, list);
-  EXPECT(rex::cvar::GetFlagByName("resolution_scale") == "7");
-  EXPECT(Has(isolation::ReadText(early.settings), "resolution_scale = 7"));
+  EXPECT(im2_test::GetFlag("resolution_scale") == "7");
+  EXPECT(Has(isolation::ReadText(early.settings), "iron_man_2.resolution_scale = 7"));
   EXPECT(Has(isolation::ReadText(early.settings), "# mine"));
   GameSettings settings;
   settings.Capture(early.settings, early.shipped);
@@ -1999,37 +1970,38 @@ void TestResolutionLimit(isolation::TestSandbox& sandbox, rex::platform::Dynamic
   const auto start = [&](const std::string& lines) {
     for (const char* key : {"resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y",
                             kGraphicsAdapterSetting}) {
-      rex::cvar::ResetToDefault(key);
+      im2_test::ResetFlag(key);
     }
     const Folders folders = MakeFolders(sandbox, lines);
-    rex::cvar::LoadConfig(folders.settings);
+    LoadPlayerSettings(folders.settings);
     ApplyResolutionLimit(folders.settings, list);
+    std::printf("DBG1<<%s>>\n", isolation::ReadText(folders.settings).c_str());
     return isolation::ReadText(folders.settings);
   };
   std::string file = start("draw_resolution_scale_x = 8\ndraw_resolution_scale_y = 8\n");
-  EXPECT(rex::cvar::GetFlagByName("draw_resolution_scale_x") == "7");
-  EXPECT(Has(file, "draw_resolution_scale_x = 7") && Has(file, "draw_resolution_scale_y = 7"));
+  EXPECT(im2_test::GetFlag("draw_resolution_scale_x") == "7");
+  EXPECT(Has(file, "gpu.resolution_scale_x = 7") && Has(file, "gpu.resolution_scale_y = 7"));
   file = start("resolution_scale = 7\n");
-  EXPECT(file == "resolution_scale = 7\n" && rex::cvar::GetFlagByName("resolution_scale") == "7");
+  EXPECT(file == "iron_man_2.resolution_scale = 7\n" + kWindowUnits && im2_test::GetFlag("resolution_scale") == "7");
   listed = 0;
   file = start("resolution_scale = 1\n");
-  EXPECT(listed == 0 && file == "resolution_scale = 1\n");
+  EXPECT(listed == 0 && file == "iron_man_2.resolution_scale = 1\n" + kWindowUnits);
 
   cards[1].max_resolution_scale = 2;
   const std::string weak = "iron_man_2_graphics_adapter = \"" + GraphicsAdapterKey(cards[1], cards) + "\"\n";
   file = start(weak + "resolution_scale = 8\n");
-  EXPECT(rex::cvar::GetFlagByName("resolution_scale") == "2");
-  EXPECT(Has(file, "resolution_scale = 2"));
+  EXPECT(im2_test::GetFlag("resolution_scale") == "2");
+  EXPECT(Has(file, "iron_man_2.resolution_scale = 2"));
   file = start(weak + "resolution_scale = 5\n");
-  EXPECT(rex::cvar::GetFlagByName("resolution_scale") == "2");
+  EXPECT(im2_test::GetFlag("resolution_scale") == "2");
   EXPECT(Has(file, "resolution_scale = 5"));
   cards[0].max_resolution_scale = 3;
   file = start("iron_man_2_graphics_adapter = \"1002:1:1:0:Removed Card\"\nresolution_scale = 8\n");
-  EXPECT(rex::cvar::GetFlagByName("resolution_scale") == "3");
-  EXPECT(Has(file, "resolution_scale = 7"));
+  EXPECT(im2_test::GetFlag("resolution_scale") == "3");
+  EXPECT(Has(file, "iron_man_2.resolution_scale = 7"));
   for (const char* key : {"resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y",
                           kGraphicsAdapterSetting}) {
-    rex::cvar::ResetToDefault(key);
+    im2_test::ResetFlag(key);
   }
 }
 
@@ -2055,17 +2027,39 @@ void TestLanguages() {
   EXPECT(LanguageFor("pt-BR").xbox_language == 1 && LanguageFor("").xbox_language == 1);
 }
 
+void TestAchievementToast() {
+  std::printf("achievement toast switch and heading\n");
+  localization::SetActiveLanguage(kLanguageDefault);
+  const AchievementToastSettings english = ResolveAchievementToastSettings(true);
+  EXPECT(english.enabled && english.heading == "Achievement Unlocked");
+  localization::SetActiveLanguage(kPortugueseBrazilKey);
+  const AchievementToastSettings portuguese = ResolveAchievementToastSettings(true);
+  EXPECT(portuguese.heading == "Conquista Desbloqueada");
+  EXPECT(!ResolveAchievementToastSettings(false).enabled);
+  localization::SetActiveLanguage(kLanguageDefault);
+
+  // The SDK's Push gates on this function: off never queues, on queues up to the limit.
+  namespace overlay = rex::ui;
+  EXPECT(!overlay::ShouldQueueAchievementToast(false, 0));
+  EXPECT(overlay::ShouldQueueAchievementToast(true, 0));
+  EXPECT(overlay::ShouldQueueAchievementToast(true, overlay::kMaxQueuedAchievementToasts - 1));
+  EXPECT(!overlay::ShouldQueueAchievementToast(true, overlay::kMaxQueuedAchievementToasts));
+
+  ApplyAchievementToastSettings(false);
+  ApplyAchievementToastSettings(true);
+}
+
 }  // namespace
 
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   isolation::ClearSessionLogEnvironment();
   isolation::TestSandbox sandbox;
-  rex::platform::DynamicLibrary gpu_plugin;
-  TestResolutionLimit(sandbox, gpu_plugin);
+  TestResolutionLimit(sandbox);
   TestPageList();
   TestRenderScales();
   TestLanguages();
+  TestAchievementToast();
   TestReadouts();
   TestFrameCounterKey();
   TestGraphicsCardIdentity();

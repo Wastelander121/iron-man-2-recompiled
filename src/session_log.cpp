@@ -26,7 +26,8 @@
 #include <unistd.h>
 #endif
 
-#include <rex/logging.h>
+#include <rex/logging/logger.h>
+#include <rex/logging/log_category.h>
 
 #include "active_log.h"
 #include "lifecycle.h"
@@ -176,7 +177,7 @@ std::filesystem::path DiscardableSessionLog() {
   if (file.empty()) {
     return {};
   }
-  rex::FlushLogging();
+  REX_LOGGER().Flush();
   std::error_code ec;
   if (!std::filesystem::exists(file, ec) || ec ||
       ShouldPreserveSessionLog(GlobalLifecycle().exit_classification(), DetailedLoggingEnabled(),
@@ -264,13 +265,12 @@ void FinalizeSessionLog() {
   if (file.empty()) {
     return;
   }
-  ReleaseMinimalLogFilter();
-  rex::ShutdownLogging();
+  CloseLogFile();
   DeleteSessionLog(file);
 }
 
 void PrepareHardExit() {
-  rex::FlushLogging();
+  REX_LOGGER().Flush();
 }
 
 // For the window close, where guest threads still log: logging stays up while the file is closed and removed.
@@ -310,7 +310,7 @@ void BeginSessionLogHandoff() {
     return;
   }
 
-  rex::FlushLogging();
+  REX_LOGGER().Flush();
   g_handed_off.store(true, std::memory_order_release);
   const std::string sid = CurrentSessionId();
 #if defined(_WIN32)

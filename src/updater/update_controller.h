@@ -62,6 +62,10 @@ struct UpdateConfig {
   std::filesystem::path restart_executable;
   std::vector<std::string> restart_arguments;
   std::vector<std::string> required_staged_files;
+  // Checks the extracted package beyond the required files; returns why it must not be installed, or nothing.
+  std::function<std::string(const std::filesystem::path& content_root)> validate_staging;
+  // Files of an older layout that the install removes, with a backup, when the installation still has them.
+  std::vector<std::string> retired_files;
   bool install_supported = false;
   std::string install_unsupported_reason;
   std::optional<std::filesystem::path> release_json_override;

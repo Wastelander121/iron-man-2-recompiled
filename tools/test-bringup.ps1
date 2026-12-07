@@ -126,7 +126,7 @@ set(GENERATED_SOURCES
         }
         [IO.File]::WriteAllText((Join-Path $metadata 'iron_man_2_pch.h'), "#define REX_IMAGE_BASE $($identity.ImageBase)ull")
         $init = Join-Path $metadata 'iron_man_2_init.cpp'
-        $table = "PPCFuncMapping PPCFuncMappings[] = {
+        $table = "PPCFuncMapping kPPCFuncMappings[] = {
     { $($identity.EntryPoint), entry_from_metadata },
 };"
         [IO.File]::WriteAllText($init, $table)
@@ -168,7 +168,7 @@ set(GENERATED_SOURCES
             throw 'Publication changed an unchanged file or failed to remove a stamped obsolete output.'
         }
         [IO.File]::WriteAllText($stamp, (Get-CodegenStampText 'test input' $metadata $names))
-        [IO.File]::AppendAllText((Join-Path $metadata 'iron_man_2_funcs.h'), ' changed')
+        [IO.File]::AppendAllText((Join-Path $metadata 'iron_man_2_funcs.0.h'), ' changed')
         Assert-Rejected { Assert-CodegenOutputStamp $stamp 'test input' $metadata $identity } '*stale*'
         [IO.File]::WriteAllText($init, $table.Replace($identity.EntryPoint, '0x00000001'))
         Assert-Rejected { Assert-CodegenOutputStamp $stamp 'test input' $metadata $identity } '*No mapping for guest entry point*'
@@ -183,7 +183,8 @@ set(GENERATED_SOURCES
         [IO.File]::WriteAllText((Join-Path $sdk $RuntimeStampName), 'expected fingerprint')
         [IO.File]::WriteAllText((Join-Path $stage $RuntimeStampName), 'stale fingerprint')
         if (-not (@(Test-StagedRuntime $sdk $stage 'Release') -match 'rexruntime-patch.txt')) { throw 'Stale staged fingerprint was accepted.' }
-        $plugin = Join-Path $stage 'rexgpu-xenos.dll'
+        $plugin = Join-Path $stage (@(Get-RuntimeDllNames 'Release') | Where-Object { $_ -like 'rexgpu-xenos-*' } | Select-Object -First 1)
+        if (-not (Test-Path -LiteralPath $plugin -PathType Leaf)) { throw 'The staging fixture has no GPU plugin.' }
         $pluginTime = [IO.File]::GetLastWriteTimeUtc($plugin)
         Sync-StagedRuntime $sdk $stage 'Release'
         if (@(Test-StagedRuntime $sdk $stage 'Release').Count) { throw 'Matching staged fingerprint was rejected.' }

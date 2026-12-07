@@ -14,7 +14,7 @@
 
 #include <toml++/toml.hpp>
 
-#include <rex/logging.h>
+#include <rex/logging/log_category.h>
 
 #include "trg/settings.h"
 
@@ -43,38 +43,10 @@
 #include "updater/sha256.h"
 
 #include "platform.h"
-
-REXCVAR_DEFINE_BOOL(iron_man_2_launcher, true, "Iron Man 2",
-                    "Show the launcher before the game starts (hold Shift at start to force it)");
-REXCVAR_DEFINE_BOOL(iron_man_2_skip_launcher, false, "Iron Man 2",
-                    "Skip the launcher once (set when the launcher restarts the game)");
-REXCVAR_DEFINE_BOOL(iron_man_2_show_fps, true, "Iron Man 2", "Show the frame rate in the window title");
-REXCVAR_DEFINE_BOOL(iron_man_2_show_render_resolution, false, "Iron Man 2",
-                    "Show the render resolution in the window title");
-REXCVAR_DEFINE_BOOL(iron_man_2_show_frame_counter, false, "Iron Man 2",
-                    "Show the frame counter in the corner (F2 toggles it)");
-REXCVAR_DEFINE_BOOL(iron_man_2_achievement_notifications, true, "Iron Man 2",
-                    "Show a notice when an achievement unlocks (F7 lists the achievements while playing)");
-REXCVAR_DEFINE_STRING(iron_man_2_aspect_ratio, "16:9", "Iron Man 2",
-                      "Aspect ratio: only 16:9 is available, any other value is read as 16:9");
-REXCVAR_DEFINE_STRING(iron_man_2_language, "en", "Iron Man 2", "Game language, applied at startup");
-REXCVAR_DEFINE_STRING(iron_man_2_ui_language, "en", "Iron Man 2", "Launcher language");
-REXCVAR_DEFINE_STRING(iron_man_2_graphics_adapter, "auto", "Iron Man 2",
-                      "Graphics card: auto, or the index d3d12_adapter (Windows) or vulkan_device (Linux) takes (applied at start)");
-REXCVAR_DEFINE_STRING(iron_man_2_upscaler, "off", "Iron Man 2",
-                      "Upscaling: off, fsr (AMD FSR 1), cas (AMD CAS) or nis (NVIDIA NIS, Direct3D 12 only); applied at start");
-REXCVAR_DEFINE_INT32(iron_man_2_upscaler_sharpness, -1, "Iron Man 2",
-                     "Upscaling sharpness 0 to 100, or -1 for the method's own default");
-REXCVAR_DEFINE_INT32(iron_man_2_launcher_x, 0, "Iron Man 2", "Launcher window left edge, written by the launcher");
-REXCVAR_DEFINE_INT32(iron_man_2_launcher_y, 0, "Iron Man 2", "Launcher window top edge, written by the launcher");
-REXCVAR_DEFINE_INT32(iron_man_2_launcher_width, 0, "Iron Man 2", "Launcher window restored width, written by the launcher");
-REXCVAR_DEFINE_INT32(iron_man_2_launcher_height, 0, "Iron Man 2",
-                     "Launcher window restored height, written by the launcher");
-REXCVAR_DEFINE_BOOL(iron_man_2_launcher_maximized, false, "Iron Man 2", "Launcher window was maximized when closed");
-REXCVAR_DEFINE_BOOL(iron_man_2_launcher_fullscreen, false, "Iron Man 2",
-                    "Launcher was left in its own F11 fullscreen, written by the launcher");
-REXCVAR_DEFINE_STRING(iron_man_2_button_prompts, "auto", "Iron Man 2",
-                      "Controller button names in the launcher and overlays: auto, xbox or playstation");
+#include "retired_settings.h"
+#include "setting_migration.h"
+#include "settings_file.h"
+#include "window_size.h"
 
 namespace iron_man_2 {
 namespace {
@@ -137,15 +109,35 @@ std::string WindowValue(std::string_view key, const std::string& value) {
 }
 
 std::string TomlValue(std::string_view key, const std::string& value) {
-  const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(key);
-  if (!info || info->type != rex::cvar::FlagType::String) {
+  SettingInfo info;
+  if (!SettingInfoFor(key, info) || !info.text) {
     return value;
   }
   return TomlString(value);
 }
 
+std::string StoredName(std::string_view key) {
+  const std::optional<std::string> current = CurrentSettingName(key);
+  return current && !current->empty() ? *current : std::string(key);
+}
+
+const toml::node* FindNode(const toml::table& table, std::string_view name) {
+  if (const toml::node* node = table.get(name)) {
+    return node;
+  }
+  const size_t dot = name.find('.');
+  if (dot == std::string_view::npos) {
+    return nullptr;
+  }
+  const toml::table* child = table.get_as<toml::table>(name.substr(0, dot));
+  return child ? FindNode(*child, name.substr(dot + 1)) : nullptr;
+}
+
 std::optional<std::string> ConfigValue(const toml::table& table, std::string_view key) {
-  const toml::node* node = table.get(key);
+  const toml::node* node = FindNode(table, StoredName(key));
+  if (!node) {
+    node = FindNode(table, key);
+  }
   if (!node) {
     return std::nullopt;
   }
@@ -172,7 +164,7 @@ trg::TextFileSettings OpenPlayerFile(const std::filesystem::path& path) {
 }
 
 std::string CvarText(std::string_view name, std::string_view fallback) {
-  const std::string value = rex::cvar::GetFlagByName(name);
+  const std::string value = SettingText(name);
   return value.empty() ? std::string(fallback) : value;
 }
 
@@ -244,11 +236,12 @@ void ReplaceSavedValue(const std::filesystem::path& player_file, const char* key
     return;
   }
   trg::TextFileSettings file = OpenPlayerFile(player_file);
-  const std::string stored = file.Get(key, "");
+  const std::string name = StoredName(key);
+  const std::string stored = file.Get(name, "");
   if (stored != TomlString(old_value) && stored != old_value) {
     return;
   }
-  file.Set(key, TomlValue(key, value));
+  file.Set(name, TomlValue(key, value));
   if (!file.Save()) {
     REXLOG_WARN("Cannot write player settings to {}", Utf8(player_file.filename()));
   }
@@ -256,37 +249,119 @@ void ReplaceSavedValue(const std::filesystem::path& player_file, const char* key
 
 }  // namespace
 
+namespace {
+
+void LogSettingsCheck(const std::filesystem::path& path, const SettingsFileResult& result) {
+  switch (result.state) {
+    case SettingsFileState::kRepaired:
+      REXLOG_WARN("Removed {} invalid line(s) from {}; the original is kept as {}", result.dropped.size(), Utf8(path),
+                  Utf8(result.backup));
+      for (const std::string& line : result.dropped) {
+        REXLOG_WARN("  {}", line);
+      }
+      break;
+    case SettingsFileState::kQuarantined:
+      REXLOG_ERROR("{} could not be repaired and was moved to {}; the default settings apply", Utf8(path),
+                   Utf8(result.backup));
+      break;
+    case SettingsFileState::kUnreadable:
+      REXLOG_ERROR("Cannot use {}: {}", Utf8(path), result.detail);
+      break;
+    case SettingsFileState::kMissing:
+    case SettingsFileState::kValid:
+      break;
+  }
+}
+
+// The registry refuses the whole file at the first value a setting rejects. The player's other lines still apply, one
+// by one, and the refused ones are reported.
+void ApplyPlayerSettingsFile(const std::filesystem::path& path) {
+  rex::SettingsRegistry& registry = rex::GetSettingsRegistry();
+  if (registry.Load(path, rex::SettingLayer::kFile)) {
+    return;
+  }
+  toml::table table;
+  try {
+    table = toml::parse_file(Utf8(path));
+  } catch (const toml::parse_error& error) {
+    REXLOG_ERROR("Cannot read {}: {}", Utf8(path), error.what());
+    return;
+  }
+  const auto apply = [&registry](const auto& self, const toml::table& level, const std::string& prefix) -> void {
+    for (const auto& [key, node] : level) {
+      const std::string name = prefix.empty() ? std::string(key.str()) : prefix + "." + std::string(key.str());
+      if (const toml::table* child = node.as_table()) {
+        self(self, *child, name);
+        continue;
+      }
+      const std::optional<std::string> text = ConfigValue(level, key.str());
+      if (!text) {
+        continue;
+      }
+      if (!registry.SetText(rex::SettingLayer::kFile, name, *text)) {
+        REXLOG_WARN("Player setting {} = {} was refused and is ignored", name, *text);
+      }
+    }
+  };
+  apply(apply, table, {});
+}
+
+// Needs the player's monitor setting, so it runs once the file is loaded. Before SDL starts only Windows reports the
+// display's scaling; elsewhere the factor is 1 and the numbers stay what the window system took them as.
+void MigrateWindowSizeSetting(const std::filesystem::path& path) {
+  const MonitorInfo display = MonitorForSetting(SettingInt("monitor", 0));
+  const double scale = display.width > 0 ? double(ValidDpiScale(display.scale)) : 1.0;
+  const int width = SettingInt("window_width", 0);
+  const int height = SettingInt("window_height", 0);
+  if (!MigratePlayerSettings(path, [scale](const std::string& text) { return MigrateWindowSizeUnits(text, scale); })) {
+    return;
+  }
+  ApplyPlayerSettingsFile(path);
+  REXLOG_INFO("Player settings: Window size is now physical pixels ({}x{} at {}% scaling is {}x{}); the original "
+              "file is kept as a .bak",
+              width, height, int(std::lround(scale * 100.0)), SettingInt("window_width", 0),
+              SettingInt("window_height", 0));
+}
+
+}  // namespace
+
+void MigrateSettingNamesInFile(const std::filesystem::path& file) {
+  if (MigratePlayerSettings(file, [](const std::string& text) { return MigrateSettingNames(text); })) {
+    REXLOG_INFO("{} used setting names from before ReXGlue v0.13; they now use the current names and the original is "
+                "kept as a .bak",
+                Utf8(file));
+  }
+}
+
 void LoadPlayerSettings(const std::filesystem::path& path) {
-  std::error_code ec;
-  if (std::filesystem::exists(path, ec)) {
-    rex::cvar::LoadConfig(path);
+  MigrateSettingNamesInFile(path);
+  const SettingsFileResult result = CheckPlayerSettings(path);
+  LogSettingsCheck(path, result);
+  if (result.state == SettingsFileState::kRepaired || result.state == SettingsFileState::kValid) {
+    ApplyPlayerSettingsFile(path);
     REXLOG_INFO("Player settings: {}", Utf8(path.filename()));
+    MigrateWindowSizeSetting(path);
   }
   MatchVsyncOffSettings(
-      kVsyncOffSettings, rex::cvar::GetFlagByName(kTearingSetting),
-      [](std::string_view key) { return rex::cvar::GetFlagSource(key) != rex::cvar::Source::kDefault; },
-      [](std::string_view key, std::string_view value) {
-        if (rex::cvar::GetFlagInfo(key)) {
-          rex::cvar::SetFlagByName(key, value);
-        }
-      });
+      kVsyncOffSettings, SettingText(kTearingSetting), [](std::string_view key) { return SettingIsSet(key); },
+      [](std::string_view key, std::string_view value) { SetSettingText(key, value); });
   ApplyButtonPrompts();
 }
 
 void ApplyButtonPrompts() {
-  SetButtonPromptPreference(ParseButtonPromptPreference(REXCVAR_GET(iron_man_2_button_prompts)));
+  SetButtonPromptPreference(ParseButtonPromptPreference(Settings().button_prompts.Get()));
 }
 
 WindowPlacement SavedLauncherPlacement() {
   struct Cvars {
-    int GetInt(const char* key, int) const { return std::atoi(rex::cvar::GetFlagByName(key).c_str()); }
-    bool GetBool(const char* key, bool) const { return rex::cvar::GetFlagByName(key) == "true"; }
+    int GetInt(const char* key, int) const { return std::atoi(SettingText(key).c_str()); }
+    bool GetBool(const char* key, bool) const { return SettingText(key) == "true"; }
   };
   return ReadPlacement(Cvars{});
 }
 
 bool SavedLauncherFullscreen() {
-  return REXCVAR_GET(iron_man_2_launcher_fullscreen);
+  return Settings().launcher_fullscreen.Get();
 }
 
 void GameSettings::Capture(const std::filesystem::path& player_file, const std::filesystem::path& shipped_config) {
@@ -295,8 +370,8 @@ void GameSettings::Capture(const std::filesystem::path& player_file, const std::
   saved_.clear();
   unregistered_.clear();
   for (const std::string& key : kGameSettingKeys) {
-    saved_[key] = rex::cvar::GetFlagByName(key);
-    if (!rex::cvar::GetFlagInfo(key)) {
+    saved_[key] = SettingText(key);
+    if (!FindSetting(key)) {
       unregistered_.insert(key);
     }
   }
@@ -306,12 +381,12 @@ void GameSettings::Capture(const std::filesystem::path& player_file, const std::
 void GameSettings::CaptureLateRegistered() {
   for (auto it = unregistered_.begin(); it != unregistered_.end();) {
     const std::string& key = *it;
-    if (!rex::cvar::GetFlagInfo(key)) {
+    if (!FindSetting(key)) {
       ++it;
       continue;
     }
     if (pending_[key].empty()) {
-      saved_[key] = pending_[key] = rex::cvar::GetFlagByName(key);
+      saved_[key] = pending_[key] = SettingText(key);
     }
     it = unregistered_.erase(it);
   }
@@ -338,15 +413,20 @@ bool GameSettings::Save() {
     return true;
   }
   for (const auto& [key, value] : changes) {
-    if (!rex::cvar::GetFlagInfo(key)) {
+    if (!FindSetting(key)) {
       REXLOG_ERROR("Cannot save {}: the setting is not registered", key);
       return false;
     }
   }
 
   trg::TextFileSettings file = OpenPlayerFile(player_file_);
+  bool window_size = false;
   for (const auto& [key, value] : changes) {
-    file.Set(key, TomlValue(key, value));
+    file.Set(StoredName(key), TomlValue(key, value));
+    window_size |= key == "window_width" || key == "window_height";
+  }
+  if (window_size) {
+    file.Set(kWindowSizeUnitsKey, TomlString(kPhysicalWindowUnits));
   }
   if (!file.Save()) {
     REXLOG_ERROR("Cannot write player settings to {}", Utf8(player_file_.filename()));
@@ -359,7 +439,7 @@ bool GameSettings::Save() {
 bool GameSettings::SaveNow(const SettingValues& values) {
   trg::TextFileSettings file = OpenPlayerFile(player_file_);
   for (const auto& [key, value] : values) {
-    file.Set(key, TomlValue(key, value));
+    file.Set(StoredName(key), TomlValue(key, value));
   }
   if (!file.Save()) {
     REXLOG_ERROR("Cannot write player settings to {}", Utf8(player_file_.filename()));
@@ -381,8 +461,9 @@ void GameSettings::ResetToDefaults() {
     REXLOG_WARN("Cannot read {}: {}", Utf8(shipped_config_.filename()), e.what());
   }
   for (const std::string& key : kGameSettingKeys) {
-    const rex::cvar::FlagEntry* info = rex::cvar::GetFlagInfo(key);
-    pending_[key] = ConfigValue(shipped, key).value_or(info ? info->default_value : std::string());
+    SettingInfo info;
+    const bool known = SettingInfoFor(key, info);
+    pending_[key] = ConfigValue(shipped, key).value_or(known ? info.default_text : std::string());
   }
 }
 
@@ -391,43 +472,45 @@ void GameSettings::Apply() const {
   const bool host_render_targets =
       HostRenderTargetsUsed(ActiveRenderTargetPath(GraphicsAdapters().Poll().adapters));
   for (const auto& [key, value] : pending_) {
-    if (IsWindowKey(key) || rex::cvar::GetFlagByName(key) == value) {
+    if (IsWindowKey(key) || SettingText(key) == value) {
       continue;
     }
     if (key == "native_2x_msaa" && !host_render_targets) {
       continue;
     }
-    rex::cvar::SetFlagByName(key, value);
+    SetSettingText(key, value);
   }
+  ApplyResolutionScale();
   ApplyInternalRenderPath();
   ApplyLanguage();
   ApplyButtonPrompts();
 }
 
 void ApplyLanguage() {
-  const LanguageSetting& language = LanguageFor(rex::cvar::GetFlagByName(kLanguageSetting));
-  rex::cvar::SetFlagByName("user_language", std::to_string(language.xbox_language));
-  localization::SetActiveLanguage(rex::cvar::GetFlagByName(kUiLanguageSetting));
+  const LanguageSetting& language = LanguageFor(SettingText(kLanguageSetting));
+  SetSettingText("kernel.user_language", std::to_string(language.xbox_language));
+  localization::SetActiveLanguage(SettingText(kUiLanguageSetting));
   REXLOG_INFO("Language: {} (user_language {})", language.label, language.xbox_language);
 }
 
 UpscalerMask RuntimeUpscalers() {
   std::vector<std::string_view> allowed;
-  if (const rex::cvar::FlagEntry* effect = rex::cvar::GetFlagInfo("present_effect")) {
-    allowed.assign(effect->constraints.allowed_values.begin(), effect->constraints.allowed_values.end());
+  SettingInfo effect;
+  if (SettingInfoFor("present_effect", effect)) {
+    allowed.assign(effect.allowed.begin(), effect.allowed.end());
   }
   return AvailableUpscalers(kHostBackend, allowed);
 }
 
 UpscalerChoice ActiveUpscaler() {
-  return ResolveUpscaler(rex::cvar::GetFlagByName(kUpscalerSetting), RuntimeUpscalers());
+  return ResolveUpscaler(SettingText(kUpscalerSetting), RuntimeUpscalers());
 }
 
 namespace {
 
 void SetFlagIfDifferent(const char* name, const std::string& value) {
-  if (rex::cvar::GetFlagInfo(name) && rex::cvar::GetFlagByName(name) != value) {
-    rex::cvar::SetFlagByName(name, value);
+  if (FindSetting(name) && SettingText(name) != value) {
+    SetSettingText(name, value);
   }
 }
 
@@ -445,7 +528,7 @@ void ApplyUpscaler() {
     return;
   }
   SetFlagIfDifferent("present_effect", UpscalerInfoFor(choice.effective).present_effect);
-  const int sharpness = ParseSharpness(rex::cvar::GetFlagByName(kUpscalerSharpnessSetting));
+  const int sharpness = ParseSharpness(SettingText(kUpscalerSharpnessSetting));
   if (sharpness == kSharpnessUnset) {
     return;
   }
@@ -468,7 +551,7 @@ std::string ActiveRenderTargetPath() {
 }
 
 std::string ActiveRenderTargetPath(const std::vector<GraphicsAdapter>& adapters) {
-  const int index = std::atoi(rex::cvar::GetFlagByName(kBackendAdapterCvar).c_str());
+  const int index = std::atoi(SettingText(kBackendAdapterCvar).c_str());
   bool intel = false;
   for (const GraphicsAdapter& adapter : adapters) {
     if (index < 0 || adapter.index == index) {
@@ -481,15 +564,15 @@ std::string ActiveRenderTargetPath(const std::vector<GraphicsAdapter>& adapters)
 #else
   const char* path_cvar = "render_target_path_vulkan";
 #endif
-  return EffectiveRenderTargetPath(kHostBackend, rex::cvar::GetFlagByName(path_cvar),
+  return EffectiveRenderTargetPath(kHostBackend, SettingText(path_cvar),
                                    PixelShaderEdramSupported(adapters, index), intel);
 }
 
 void ApplyInternalRenderPath() {
-  const int saved = std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str());
+  const int saved = std::atoi(SettingText(kInternalRenderScaleSetting).c_str());
   const int percent = EffectiveInternalRenderScale(ActiveUpscaler().effective, saved);
   if (percent != NormalizeInternalRenderScale(saved)) {
-    rex::cvar::SetFlagByName(kInternalRenderScaleSetting, std::to_string(percent));
+    SetSettingText(kInternalRenderScaleSetting, std::to_string(percent));
     static bool logged = false;
     if (!std::exchange(logged, true)) {
       REXLOG_INFO("Internal render resolution: {}% is not used while an upscaler is active", saved);
@@ -497,27 +580,35 @@ void ApplyInternalRenderPath() {
   }
 #if defined(_WIN32)
   const std::optional<std::string_view> path =
-      RequiredRenderTargetPath(percent, rex::cvar::GetFlagByName("render_target_path_d3d12"));
-  if (path && rex::cvar::SetFlagByName("render_target_path_d3d12", *path)) {
+      RequiredRenderTargetPath(percent, SettingText("render_target_path_d3d12"));
+  if (path && SetSettingText("render_target_path_d3d12", *path)) {
     REXLOG_INFO("Internal render resolution: using D3D12 host render targets");
   }
 #endif
 }
 
 void FitGameWindow(const MonitorInfo& display) {
-  if (rex::cvar::GetFlagByName("fullscreen") == "true") {
+  if (SettingText("fullscreen") == "true") {
     return;
   }
-  const DpiWindowSize saved{std::atoi(rex::cvar::GetFlagByName("window_width").c_str()),
-                            std::atoi(rex::cvar::GetFlagByName("window_height").c_str())};
-  const DpiWindowSize fit = FitGameWindowToWorkArea(saved, display.work_width, display.work_height, display.scale);
-  if (fit == saved) {
+  const DpiWindowSize saved{std::atoi(SettingText("window_width").c_str()), std::atoi(SettingText("window_height").c_str())};
+  const DpiWindowSize logical{ScalePhysicalToLogical(saved.width, display.scale),
+                              ScalePhysicalToLogical(saved.height, display.scale)};
+  const DpiWindowSize fitted = FitGameWindowToWorkArea(logical, display.work_width, display.work_height, display.scale);
+  if (fitted == logical) {
     return;
   }
-  rex::cvar::SetFlagByName("window_width", std::to_string(fit.width));
-  rex::cvar::SetFlagByName("window_height", std::to_string(fit.height));
-  REXLOG_INFO("Window reduced from {}x{} to {}x{} to fit the display", saved.width, saved.height, fit.width,
-              fit.height);
+  const DpiWindowSize fit{ScaleLogicalToPhysical(fitted.width, display.scale),
+                          ScaleLogicalToPhysical(fitted.height, display.scale)};
+  SetSettingText("window_width", std::to_string(fit.width));
+  SetSettingText("window_height", std::to_string(fit.height));
+  REXLOG_INFO("Window reduced from {}x{} to {}x{} to fit the display", saved.width, saved.height, fit.width, fit.height);
+}
+
+void ApplyResolutionScale() {
+  const std::string scale = std::to_string(std::max(1, Settings().resolution_scale.Get()));
+  SetSettingText("gpu.resolution_scale_x", scale);
+  SetSettingText("gpu.resolution_scale_y", scale);
 }
 
 bool ResetGraphicsCardChoice(const std::filesystem::path& player_file) {
@@ -526,11 +617,11 @@ bool ResetGraphicsCardChoice(const std::filesystem::path& player_file) {
     return false;
   }
   trg::TextFileSettings file = OpenPlayerFile(player_file);
-  const std::string stored = file.Get(kGraphicsAdapterSetting, "");
+  const std::string stored = file.Get(StoredName(kGraphicsAdapterSetting), "");
   if (stored.empty() || stored == TomlString("")) {
     return false;
   }
-  file.Set(kGraphicsAdapterSetting, TomlString(""));
+  file.Set(StoredName(kGraphicsAdapterSetting), TomlString(""));
   if (!file.Save()) {
     REXLOG_ERROR("Cannot reset the Graphics card choice in {}", Utf8(player_file.filename()));
     return false;
@@ -541,7 +632,7 @@ bool ResetGraphicsCardChoice(const std::filesystem::path& player_file) {
 
 void ApplyGraphicsAdapter(const std::filesystem::path& player_file,
                           const std::function<std::vector<GraphicsAdapter>()>& list) {
-  const std::string setting = REXCVAR_GET(iron_man_2_graphics_adapter);
+  const std::string setting = Settings().graphics_adapter.Get();
   const bool saved = ParseGraphicsAdapter(setting) || ParseGraphicsAdapterKey(setting);
 #if !defined(_WIN32)
   // Until a card is chosen in the launcher the loader's and Mesa's own device selection stands.
@@ -556,7 +647,7 @@ void ApplyGraphicsAdapter(const std::filesystem::path& player_file,
     return;
   }
   const int index = choice->adapter.index;
-  rex::cvar::SetFlagByName(kBackendAdapterCvar, std::to_string(index));
+  SetSettingText(kBackendAdapterCvar, std::to_string(index));
   if (choice->saved_missing) {
     REXLOG_WARN("Saved graphics card {} is not available; using {} (adapter {}) and keeping the saved choice",
                 setting, choice->adapter.name, index);
@@ -570,7 +661,7 @@ void ApplyGraphicsAdapter(const std::filesystem::path& player_file,
     return;  // a failed location query must not erase the saved one
   }
   const std::string key = GraphicsAdapterKey(choice->adapter, adapters);
-  rex::cvar::SetFlagByName(kGraphicsAdapterSetting, key);
+  SetSettingText(kGraphicsAdapterSetting, key);
   if (saved && key != setting) {
     ReplaceSavedValue(player_file, kGraphicsAdapterSetting, setting, key);
   }
@@ -579,11 +670,11 @@ void ApplyGraphicsAdapter(const std::filesystem::path& player_file,
 void ApplyResolutionLimit(const std::filesystem::path& player_file,
                           const std::function<std::vector<GraphicsAdapter>()>& list) {
   constexpr const char* kKeys[] = {"resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y"};
-  const auto scale_of = [](const char* key) { return std::atoi(rex::cvar::GetFlagByName(key).c_str()); };
+  const auto scale_of = [](const char* key) { return std::atoi(SettingText(key).c_str()); };
   if (std::none_of(std::begin(kKeys), std::end(kKeys), [&](const char* key) { return scale_of(key) > 1; })) {
     return;
   }
-  const auto choice = ResolveGraphicsAdapter(REXCVAR_GET(iron_man_2_graphics_adapter), list());
+  const auto choice = ResolveGraphicsAdapter(Settings().graphics_adapter.Get(), list());
   const int card_limit = choice ? choice->adapter.max_resolution_scale : kMaxResolutionScale;
   for (const char* key : kKeys) {
     const int scale = scale_of(key);
@@ -591,7 +682,7 @@ void ApplyResolutionLimit(const std::filesystem::path& player_file,
     if (scale <= drawn) {
       continue;
     }
-    rex::cvar::SetFlagByName(key, std::to_string(drawn));
+    SetSettingText(key, std::to_string(drawn));
     REXLOG_WARN("{} {}x is not supported; using {}x", key, scale, drawn);
     if (scale > kMaxResolutionScale) {
       const bool temporary_card = choice && choice->saved_missing;
@@ -604,7 +695,7 @@ void ApplyResolutionLimit(const std::filesystem::path& player_file,
 void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& display, int monitor,
                            const std::filesystem::path& game_dir, const StartupWindowInfo& window) {
   const AspectRatio aspect = EffectiveAspectRatio(settings.Get("iron_man_2_aspect_ratio", "16:9"));
-  const int scale = std::max(1, std::atoi(rex::cvar::GetFlagByName("resolution_scale").c_str()));
+  const int scale = std::max(1, std::atoi(SettingText("resolution_scale").c_str()));
   const std::string selected_card = SelectedGraphicsCardLabel(settings);
   const bool selected_fullscreen = settings.GetBool("fullscreen", false);
   const bool selected_tearing = settings.GetBool(kTearingSetting, true);
@@ -634,7 +725,7 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
   diagnostics.launcher_graphics.graphics_card = selected_card;
   diagnostics.launcher_graphics.render_resolution = scale == 1 ? "Original" : std::to_string(scale) + "x";
   diagnostics.launcher_graphics.internal_render_resolution =
-      InternalRenderLabel(std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str()));
+      InternalRenderLabel(std::atoi(SettingText(kInternalRenderScaleSetting).c_str()));
   diagnostics.launcher_graphics.anti_aliasing =
       ChoiceLabel({{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}},
                   settings.Get("swap_post_effect", "none"), "Off");
@@ -644,7 +735,7 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
   const UpscalerChoice saved_upscaling = ResolveUpscaler(settings.Get(kUpscalerSetting, "off"), upscalers);
   const UpscalerChoice upscaling = ActiveUpscaler();
   const int saved_sharpness = ParseSharpness(settings.Get(kUpscalerSharpnessSetting, "-1"));
-  const int internal_scale = std::atoi(rex::cvar::GetFlagByName(kInternalRenderScaleSetting).c_str());
+  const int internal_scale = std::atoi(SettingText(kInternalRenderScaleSetting).c_str());
   const GraphicsSizes sizes = ComputeGraphicsSizes(
       scale, internal_scale, upscaling.effective,
       FitGuestOutputSize({uint32_t(std::max(0, window.output_width)), uint32_t(std::max(0, window.output_height))}));
@@ -715,7 +806,7 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
   diagnostics.graphics.sharpness =
       upscaling.effective == Upscaler::kOff
           ? std::string()
-          : std::to_string(SharpnessPercentFor(upscaling.effective, ParseSharpness(rex::cvar::GetFlagByName(
+          : std::to_string(SharpnessPercentFor(upscaling.effective, ParseSharpness(SettingText(
                                                                       kUpscalerSharpnessSetting)))) + "%";
   diagnostics.graphics.hdr = hdr.enabled ? "hdr10" : "sdr";
   diagnostics.graphics.color_space = "srgb";
@@ -748,7 +839,7 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
 void GameSettings::MarkWindowCreated() {
   window_created_.clear();
   for (const std::string& key : kWindowKeys) {
-    window_created_[key] = rex::cvar::GetFlagByName(key);
+    window_created_[key] = SettingText(key);
   }
 }
 

@@ -8,35 +8,23 @@
 #include <string_view>
 #include <vector>
 
-#include <rex/cvar.h>
+#include <rex/setting.h>
 
 #include "trg/settings.h"
 
+#include "app_settings.h"
 #include "graphics_adapters.h"
 #include "presentation_setting.h"
+#include "setting_access.h"
 #include "upscaling.h"
 #include "window_placement.h"
-
-REXCVAR_DECLARE(bool, iron_man_2_launcher);
-REXCVAR_DECLARE(bool, iron_man_2_skip_launcher);
-REXCVAR_DECLARE(bool, iron_man_2_show_fps);
-REXCVAR_DECLARE(bool, iron_man_2_show_render_resolution);
-REXCVAR_DECLARE(bool, iron_man_2_show_frame_counter);
-REXCVAR_DECLARE(bool, iron_man_2_achievement_notifications);
-REXCVAR_DECLARE(bool, detailed_logging);
-REXCVAR_DECLARE(std::string, iron_man_2_graphics_adapter);
-REXCVAR_DECLARE(int32_t, iron_man_2_launcher_x);
-REXCVAR_DECLARE(int32_t, iron_man_2_launcher_y);
-REXCVAR_DECLARE(int32_t, iron_man_2_launcher_width);
-REXCVAR_DECLARE(int32_t, iron_man_2_launcher_height);
-REXCVAR_DECLARE(bool, iron_man_2_launcher_maximized);
-REXCVAR_DECLARE(bool, iron_man_2_launcher_fullscreen);
-REXCVAR_DECLARE(std::string, iron_man_2_button_prompts);
 
 namespace iron_man_2 {
 
 struct MonitorInfo;
 class GameSettings;
+
+
 
 // Allowing tearing is VSync Off. Each platform's presenter has its own setting for it.
 #if defined(_WIN32)
@@ -51,6 +39,12 @@ inline std::filesystem::path PlayerSettingsPath(const std::filesystem::path& use
   return user_data_root / "settings.toml";
 }
 void LoadPlayerSettings(const std::filesystem::path& path);
+
+// Rewrites a settings file that still uses names from before ReXGlue v0.13 to the current names, keeping a .bak.
+void MigrateSettingNamesInFile(const std::filesystem::path& file);
+
+// Sets both gpu.resolution_scale axes from the port's Render resolution.
+void ApplyResolutionScale();
 
 // Sets the game's system language and the launcher's display language.
 void ApplyLanguage();

@@ -29,7 +29,7 @@
 #include <windows.h>
 #endif
 
-#include <rex/graphics/vulkan/pipeline_cache_blob.h>
+#include <gpu/xenos/vulkan/pipeline_cache_blob.h>
 #include <rex/platform/dynlib.h>
 
 #include "relaunch_command.h"
@@ -38,7 +38,7 @@
 
 namespace {
 
-namespace blob = rex::graphics::vulkan;
+namespace blob = rex::gpu::vulkan;
 namespace isolation = iron_man_2::test_isolation;
 namespace fs = std::filesystem;
 
@@ -358,10 +358,9 @@ void TestPatchSeries() {
     }
   }
   EXPECT(on_disk == rows.size());
-  // Patch 0198 is shared and 0199 and 0200 are one per renderer, so each series gained two; 0201 is shared, 0202 and
-  // 0204 are Windows only and 0203 is Linux only.
-  EXPECT(windows == 133);
-  EXPECT(linux == 119);
+  // The v0.13 stack: 118 patches, 100 that apply to Windows and 87 that apply to Linux.
+  EXPECT(windows == 100);
+  EXPECT(linux == 87);
 
   const std::string occlusion = ReadText(patches / "0192-vulkan-occlusion-query-end-pairing.linux.patch");
   const std::string constants = ReadText(patches / "0193-vulkan-unchanged-constant-writes.linux.patch");
@@ -374,46 +373,47 @@ void TestPatchSeries() {
   EXPECT(Has(occlusion, "+void VulkanCommandProcessor::AbandonActiveOcclusionQuery() {"));
   EXPECT(Has(occlusion, "-  if (!active_occlusion_query_.valid ||\n-      active_occlusion_query_.sample_count_address != sample_count_addr) {\n-    DisableHostOcclusionQueries();"));
   EXPECT(Has(occlusion, "+  if (!active_occlusion_query_.valid) {\n     return write_fallback_result();"));
-  EXPECT(Has(occlusion, "+    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));"));
+  EXPECT(Has(occlusion, "+    WriteSampleCounts(*sample_counts, 0);"));
   EXPECT(!Has(occlusion, "query_occlusion_fake_sample_count"));
 
   // Constant writes: skipped only when the value is unchanged, and the vertex data residency is still reset.
-  EXPECT(Has(constants, "+REXCVAR_DEFINE_BOOL(gpu_skip_unchanged_constant_writes, true, \"GPU\","));
-  EXPECT(Has(constants, "REXCVAR_GET(gpu_skip_unchanged_constant_writes)"));
+  EXPECT(Has(constants, "+  const bool unchanged = GetXenosSettings().gpu_skip_unchanged_constant_writes.Get() &&"));
+  EXPECT(Has(constants, "GetXenosSettings().gpu_skip_unchanged_constant_writes.Get()"));
   EXPECT(Has(constants, "StoreSwappedRegisters"));
-  EXPECT(Has(runs, "+uint8_t* CopyUsedFloatConstants(uint8_t* dest, const uint32_t* first_register,"));
+  EXPECT(Has(runs, "+void CopyUsedFloatConstants(u8* dest, const u32* first_register, const u64* bitmap) {"));
   EXPECT(Has(runs, "std::countr_one"));
-  EXPECT(Count(runs, "+      CopyUsedFloatConstants(mapping,") == 2);
+  EXPECT(Count(runs, "+      CopyUsedFloatConstants(\n") == 2);
 
   // Index binding memo: keyed by buffer, offset and index type, forgotten with the command buffer, and an index base
   // that is not a multiple of the index size keeps its own binding.
   EXPECT(Has(index, "+  struct IndexBufferBinding {"));
   EXPECT(Has(index, "+    if (current_index_buffer_.buffer != index_buffer.first ||"));
-  EXPECT(Has(index, "current_index_buffer_.offset != index_buffer.second || current_index_buffer_.type != index_type) {"));
+  EXPECT(Has(index, "+        current_index_buffer_.offset != index_buffer.second ||\n+        current_index_buffer_.type != index_type) {"));
   EXPECT(Has(index, "+    current_index_buffer_ = {};"));
-  EXPECT(Has(index, "index_base % index_size ? index_base : 0"));
-  EXPECT(Has(index, "index_base % index_size ? 0 : index_base / index_size"));
+  EXPECT(Has(index, "+          const bool aligned = base % index_size == 0;"));
+  EXPECT(Has(index, "+          index_buffer.second = aligned ? 0 : base;"));
+  EXPECT(Has(index, "+          first_index = aligned ? base / index_size : 0;"));
   EXPECT(Has(index, "first_index, 0, 0);"));
 
   // Pipeline cache: validated identity, driver cache only for guest pipelines, outside the shareable shader storage.
   EXPECT(Has(cache, "+  std::memcpy(identity.pipeline_cache_uuid.data(), properties.pipelineCacheUUID,"));
   EXPECT(Has(cache, "+      PipelineCacheFilePath(cache_root / \"shaders\" / \"vulkan-driver\", identity);"));
   EXPECT(Has(cache, "+  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, driver_pipeline_cache_, 1,"));
-  EXPECT(Has(cache, "+XE_UI_VULKAN_FUNCTION(vkCreatePipelineCache)"));
-  EXPECT(Has(cache, "+XE_UI_VULKAN_FUNCTION(vkGetPipelineCacheData)"));
-  EXPECT(Has(cache, "+XE_UI_VULKAN_FUNCTION(vkDestroyPipelineCache)"));
+  EXPECT(Has(cache, "+REX_VK_FUNCTION(vkCreatePipelineCache)"));
+  EXPECT(Has(cache, "+REX_VK_FUNCTION(vkGetPipelineCacheData)"));
+  EXPECT(Has(cache, "+REX_VK_FUNCTION(vkDestroyPipelineCache)"));
   EXPECT(Has(cache, "+      if (WritePipelineCacheFileAtomic("));
   EXPECT(Has(cache, "+  ShutdownDriverPipelineCache();"));
   EXPECT(!Has(cache, "shareable") || !Has(cache, "+      PipelineCacheFilePath(cache_root / \"shaders\" / \"shareable\""));
 
   // 2_10_10_10 render targets keep their 10-bit color like Direct3D 12, with the 8-bit storage one cvar away.
-  EXPECT(Has(format, "+REXCVAR_DEFINE_BOOL(vulkan_2_10_10_10_exact, true, \"GPU/Vulkan\","));
-  EXPECT(Has(format, "+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);"));
-  EXPECT(Has(format, "REXCVAR_GET(vulkan_2_10_10_10_exact) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32"));
+  EXPECT(Has(format, "+  REX_SETTING(bool, exact_2_10_10_10, true,"));
+  EXPECT(Has(format, "+              kInitOnly);"));
+  EXPECT(Has(format, "exact_2_10_10_10_ ? VK_FORMAT_A2B10G10R10_UNORM_PACK32"));
   EXPECT(Has(format, ": VK_FORMAT_A8B8G8R8_UNORM_PACK32;"));
 
   // The header the test compiles is the one in the patch.
-  EXPECT(!NewFileFromPatch(cache, "include/rex/graphics/vulkan/pipeline_cache_blob.h").empty());
+  EXPECT(!NewFileFromPatch(cache, "src/gpu/xenos/vulkan/pipeline_cache_blob.h").empty());
 }
 
 void TestPreparedLinuxTree() {
@@ -424,59 +424,58 @@ void TestPreparedLinuxTree() {
     return;
   }
   const fs::path tree(root_text);
-  EXPECT(fs::is_directory(tree / "src/graphics/vulkan"));
-  if (!fs::is_directory(tree / "src/graphics/vulkan")) return;
+  EXPECT(fs::is_directory(tree / "src/gpu/xenos/vulkan"));
+  if (!fs::is_directory(tree / "src/gpu/xenos/vulkan")) return;
 
   // The header in the patch is the header in the prepared tree.
   const fs::path patches(IM2_PATCH_DIR);
   const std::string patched =
       NewFileFromPatch(ReadText(patches / "0196-vulkan-pipeline-cache-validated-persistence.linux.patch"),
-                       "include/rex/graphics/vulkan/pipeline_cache_blob.h");
-  EXPECT(patched == ReadText(tree / "include/rex/graphics/vulkan/pipeline_cache_blob.h"));
+                       "src/gpu/xenos/vulkan/pipeline_cache_blob.h");
+  EXPECT(patched == ReadText(tree / "src/gpu/xenos/vulkan/pipeline_cache_blob.h"));
 
-  // A cvar defined twice, or the same function defined twice, is a link error on Linux that no Windows build shows.
-  std::map<std::string, int> cvar_definitions;
-  std::map<std::string, std::set<std::string>> cvar_files;
+  // A setting declared twice in one owner header is a redefinition that no Windows build shows until it links.
+  std::map<std::string, std::map<std::string, int>> declared;
+  size_t total = 0;
   for (const auto& entry : fs::recursive_directory_iterator(tree / "src")) {
-    if (!entry.is_regular_file() || entry.path().extension() != ".cpp") continue;
+    if (!entry.is_regular_file() || entry.path().extension() != ".h") continue;
     const std::string text = ReadText(entry.path());
-    for (size_t at = text.find("REXCVAR_DEFINE_"); at != std::string::npos; at = text.find("REXCVAR_DEFINE_", at + 1)) {
+    for (size_t at = text.find("REX_SETTING("); at != std::string::npos; at = text.find("REX_SETTING(", at + 1)) {
       if (at && (std::isalnum(static_cast<unsigned char>(text[at - 1])) || text[at - 1] == '_')) continue;
-      const size_t open = text.find('(', at);
-      if (open == std::string::npos || open - at > 40) continue;
-      size_t name_start = text.find_first_not_of(" \n\t", open + 1);
-      size_t name_end = text.find_first_of(", \n", name_start);
+      const size_t type_end = text.find(',', at);
+      if (type_end == std::string::npos) continue;
+      const size_t name_start = text.find_first_not_of(" \n\t", type_end + 1);
+      const size_t name_end = text.find(',', name_start);
       if (name_start == std::string::npos || name_end == std::string::npos) continue;
-      const std::string name = text.substr(name_start, name_end - name_start);
-      if (name.empty() || (!std::isalpha(static_cast<unsigned char>(name[0])) && name[0] != '_')) continue;
-      cvar_files[name].insert(fs::relative(entry.path(), tree).generic_string());
-      ++cvar_definitions[name];
+      ++declared[fs::relative(entry.path(), tree).generic_string()][text.substr(name_start, name_end - name_start)];
+      ++total;
     }
   }
   size_t duplicated = 0;
-  // Two definitions in one file are platform branches; one in two files is a duplicate symbol.
-  for (const auto& [name, files] : cvar_files) {
-    if (files.size() > 1) {
-      ++duplicated;
-      std::printf("  cvar %s is defined in %zu files\n", name.c_str(), files.size());
+  for (const auto& [file, names] : declared) {
+    for (const auto& [name, count] : names) {
+      if (count > 1) {
+        ++duplicated;
+        std::printf("  setting %s is declared %d times in %s\n", name.c_str(), count, file.c_str());
+      }
     }
   }
+  EXPECT(total > 100);
   EXPECT(duplicated == 0);
-  EXPECT(cvar_definitions["gpu_skip_unchanged_constant_writes"] == 1);
-  EXPECT(cvar_definitions["vulkan_2_10_10_10_exact"] == 1);
+  EXPECT(declared["src/gpu/xenos/xenos_settings.h"]["gpu_skip_unchanged_constant_writes"] == 1);
 
   // The Vulkan color format of 2_10_10_10 matches Direct3D 12's, and the packing code around it assumes 10 bits.
-  const std::string render_targets = ReadText(tree / "src/graphics/vulkan/render_target_cache.cpp");
+  const std::string render_targets = ReadText(tree / "src/gpu/xenos/vulkan/render_target_cache.cpp");
   EXPECT(Count(render_targets, "VK_FORMAT_A2B10G10R10_UNORM_PACK32") == 1);
   EXPECT(Count(render_targets, "VK_FORMAT_A8B8G8R8_UNORM_PACK32") == 1);
   EXPECT(Has(render_targets, "unorm_scale_rgb = builder.makeFloatConstant(1023.0f);"));
-  EXPECT(Has(ReadText(tree / "src/graphics/d3d12/render_target_cache.cpp"), "return DXGI_FORMAT_R10G10B10A2_UNORM;"));
+  EXPECT(Has(ReadText(tree / "src/gpu/xenos/d3d12/render_target_cache.cpp"), "return DXGI_FORMAT_R10G10B10A2_UNORM;"));
 
-  const std::string command_processor = ReadText(tree / "src/graphics/vulkan/command_processor.cpp");
-  const std::string command_processor_header = ReadText(tree / "include/rex/graphics/vulkan/command_processor.h");
+  const std::string command_processor = ReadText(tree / "src/gpu/xenos/vulkan/command_processor.cpp");
+  const std::string command_processor_header = ReadText(tree / "src/gpu/xenos/vulkan/command_processor.h");
   EXPECT(Count(command_processor, "void VulkanCommandProcessor::AbandonActiveOcclusionQuery()") == 1);
   EXPECT(Count(command_processor_header, "void AbandonActiveOcclusionQuery();") == 1);
-  EXPECT(Count(command_processor, "uint8_t* CopyUsedFloatConstants(") == 1);
+  EXPECT(Count(command_processor, "void CopyUsedFloatConstants(") == 1);
   EXPECT(Has(command_processor, "#include <bit>"));
   EXPECT(Count(command_processor_header, "current_index_buffer_;") == 1);
   EXPECT(Count(command_processor, "current_index_buffer_ = {};") == 1);
@@ -490,7 +489,7 @@ void TestPreparedLinuxTree() {
   EXPECT(command_processor.find("current_graphics_descriptor_sets_bound_up_to_date_ = 0;", opened) < reset);
 
   // Every pipeline of the guest uses the driver cache; the pipelines of the host's own passes do not.
-  const std::string pipelines = ReadText(tree / "src/graphics/vulkan/pipeline_cache.cpp");
+  const std::string pipelines = ReadText(tree / "src/gpu/xenos/vulkan/pipeline_cache.cpp");
   EXPECT(Count(pipelines, "vkCreateGraphicsPipelines(device, driver_pipeline_cache_, 1,") == 1);
   EXPECT(Count(pipelines, "vkCreateGraphicsPipelines(device, VK_NULL_HANDLE") == 0);
   EXPECT(Count(pipelines, "ShutdownDriverPipelineCache();") == 1);
@@ -508,20 +507,19 @@ void TestPreparedLinuxTree() {
   const size_t destroyed = pipelines.find("vkDestroyPipelineCache(device, driver_pipeline_cache_, nullptr)");
   const size_t written = pipelines.find("WritePipelineCacheFileAtomic(");
   EXPECT(written != std::string::npos && destroyed != std::string::npos && written < destroyed);
-  const std::string blob_header = ReadText(tree / "include/rex/graphics/vulkan/pipeline_cache_blob.h");
+  const std::string blob_header = ReadText(tree / "src/gpu/xenos/vulkan/pipeline_cache_blob.h");
   const size_t size_limit = blob_header.find("file_size > kMaxPayloadSize + kHeaderSize");
-  const size_t allocation = blob_header.find("std::vector<uint8_t> file(static_cast<size_t>(file_size))");
+  const size_t allocation = blob_header.find("std::vector<u8> file(static_cast<size_t>(file_size))");
   EXPECT(size_limit != std::string::npos && allocation != std::string::npos && size_limit < allocation);
-  const std::string functions = ReadText(tree / "include/rex/ui/vulkan/functions/device_1_0.inc");
+  const std::string functions = ReadText(tree / "src/gpu/xenos/host/vulkan/functions/device_1_0.inc");
   for (const char* function : {"vkCreatePipelineCache", "vkDestroyPipelineCache", "vkGetPipelineCacheData"}) {
-    EXPECT(Count(functions, std::string("XE_UI_VULKAN_FUNCTION(") + function + ")") == 1);
+    EXPECT(Count(functions, std::string("REX_VK_FUNCTION(") + function + ")") == 1);
   }
-  EXPECT(Has(ReadText(tree / "include/rex/ui/vulkan/device.h"), "uint8_t pipelineCacheUUID[VK_UUID_SIZE]"));
 
   // Mechanisms of earlier batches the Linux work relies on are still in the prepared tree.
-  EXPECT(Has(ReadText(tree / "src/ui/renderdoc_api.cpp"), "library_.LoadExisting("));
-  EXPECT(!Has(ReadText(tree / "src/ui/renderdoc_api.cpp"), "library_.Load(platform::lib_names::kRenderDoc)"));
-  EXPECT(Has(ReadText(tree / "src/core/dynlib_posix.cpp"), "RTLD_NOLOAD"));
+  EXPECT(Has(ReadText(tree / "src/gpu/xenos/host/renderdoc_api.cpp"), "library_.Attach("));
+  EXPECT(!Has(ReadText(tree / "src/gpu/xenos/host/renderdoc_api.cpp"), "library_.Load(kRenderDoc)"));
+  EXPECT(Has(ReadText(tree / "src/base/dynlib_posix.cpp"), "RTLD_NOLOAD"));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -532,7 +530,7 @@ void TestRenderDocDetectionPolicy() {
   for (const wchar_t* candidate : {L"mscms.dll", L"wlanapi.dll", L"msftedit.dll", L"dbghelp.dll"}) {
     if (GetModuleHandleW(candidate)) continue;
     rex::platform::DynamicLibrary library;
-    const bool existing = library.LoadExisting(candidate);
+    const bool existing = library.Attach(candidate);
     EXPECT(!existing);
     EXPECT(GetModuleHandleW(candidate) == nullptr);
     library.Close();
@@ -547,7 +545,7 @@ void TestLoadExistingTakesAReference() {
   HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
   EXPECT(kernel != nullptr);
   rex::platform::DynamicLibrary library;
-  EXPECT(library.LoadExisting(L"kernel32.dll"));
+  EXPECT(library.Attach(L"kernel32.dll"));
   EXPECT(static_cast<bool>(library));
   library.Close();
   EXPECT(GetModuleHandleW(L"kernel32.dll") == kernel);
@@ -726,9 +724,27 @@ class FixtureWriter {
     std::ofstream(path, std::ios::binary).write(content.data(), std::streamsize(content.size()));
   }
 
+  // The libraries the active stack stages beside the program: its Linux modules, SDL3 under its soname.
+  static std::vector<std::string> RuntimeLibs() {
+    const std::string baseline = ReadText(fs::path(IM2_REPO_ROOT) / "patches/rexglue-sdk-v0.13/baseline.env");
+    const std::string key = "SDK_LINUX_MODULES=";
+    const size_t at = baseline.find(key);
+    std::vector<std::string> libs;
+    if (at == std::string::npos) return libs;
+    std::string list = baseline.substr(at + key.size(), baseline.find_first_of("\r\n", at) - at - key.size());
+    for (size_t start = 0; start <= list.size();) {
+      size_t end = list.find(',', start);
+      if (end == std::string::npos) end = list.size();
+      const std::string module = list.substr(start, end - start);
+      if (!module.empty()) libs.push_back(module == "SDL3" ? "libSDL3.so.0" : "lib" + module + ".so");
+      start = end + 1;
+    }
+    return libs;
+  }
+
   static ElfSpec Program() {
     ElfSpec spec;
-    spec.needed = {"librexruntime.so", "libc.so.6", "libstdc++.so.6"};
+    spec.needed = {"librexbase.so", "libc.so.6", "libstdc++.so.6"};
     spec.runpath = "$ORIGIN";
     spec.version_needs = {{"libc.so.6", {"GLIBC_2.2.5", "GLIBC_2.31"}},
                           {"libstdc++.so.6", {"GLIBCXX_3.4.29", "CXXABI_1.3.13"}}};
@@ -736,7 +752,7 @@ class FixtureWriter {
   }
   static ElfSpec Plugin() {
     ElfSpec spec;
-    spec.needed = {"librexruntime.so", "libc.so.6"};
+    spec.needed = {"librexbase.so", "libc.so.6"};
     spec.runpath = "$ORIGIN:$ORIGIN/../lib";
     spec.version_needs = {{"libc.so.6", {"GLIBC_2.17"}}, {"libstdc++.so.6", {"GLIBCXX_3.4.32", "CXXABI_1.3.14"}}};
     return spec;
@@ -760,8 +776,7 @@ class FixtureWriter {
     Write(appdir / ".DirIcon", PngHeader(256, 256));
     Write(appdir / "usr/share/icons/hicolor/256x256/apps/iron_man_2.png", PngHeader(256, 256));
     Write(appdir / "usr/bin/iron_man_2", BuildElf(Program()));
-    Write(appdir / "usr/bin/librexruntime.so", BuildElf(Plugin()));
-    Write(appdir / "usr/bin/librexgpu-xenos.so", BuildElf(Plugin()));
+    for (const std::string& lib : RuntimeLibs()) Write(appdir / "usr/bin" / lib, BuildElf(Plugin()));
     Write(appdir / "usr/bin/iron_man_2.toml", "# settings\n");
     Write(appdir / "usr/lib/libstdc++.so.6", BuildElf(BundledCxx()));
     for (const char* license : {"ReXGlue-LICENSE.txt", "THIRD-PARTY-LICENSES.txt", "THIRD-PARTY-LICENSES-LINUX.txt", "LICENSE"}) {
@@ -787,7 +802,9 @@ class FixtureWriter {
       Add(name, 1, appdir);
     };
     bad("missing-program", [&](const fs::path& a) { fs::remove(a / "usr/bin/iron_man_2"); });
-    bad("missing-gpu-plugin", [&](const fs::path& a) { fs::remove(a / "usr/bin/librexgpu-xenos.so"); });
+    bad("missing-gpu-plugin", [&](const fs::path& a) { fs::remove(a / "usr/bin/librexgpu-xenos-vulkan.so"); });
+    bad("missing-runtime-module", [&](const fs::path& a) { fs::remove(a / "usr/bin/librexkernel.so"); });
+    bad("stock-monolithic-runtime", [&](const fs::path& a) { Write(a / "usr/bin/librexruntime.so", BuildElf(Plugin())); });
     bad("missing-licenses", [&](const fs::path& a) { fs::remove(a / "usr/share/doc/iron_man_2/THIRD-PARTY-LICENSES-LINUX.txt"); });
     bad("missing-icon", [&](const fs::path& a) { fs::remove(a / "iron_man_2.png"); });
     bad("missing-hicolor-icon", [&](const fs::path& a) { fs::remove(a / "usr/share/icons/hicolor/256x256/apps/iron_man_2.png"); });
@@ -823,7 +840,7 @@ class FixtureWriter {
     bad("links-renderdoc", [&](const fs::path& a) {
       ElfSpec spec = Plugin();
       spec.needed.push_back("librenderdoc.so");
-      Write(a / "usr/bin/librexgpu-xenos.so", BuildElf(spec));
+      Write(a / "usr/bin/librexgpu-xenos-vulkan.so", BuildElf(spec));
     });
     bad("windows-binary", [&](const fs::path& a) { Write(a / "usr/bin/tool.bin", std::string("MZ\x90\0\x03\0\0\0", 8)); });
     bad("xbox-package", [&](const fs::path& a) { Write(a / "usr/share/pack.bin", "LIVE0000"); });
@@ -833,12 +850,12 @@ class FixtureWriter {
     bad("absolute-runpath", [&](const fs::path& a) {
       ElfSpec spec = Plugin();
       spec.runpath = "/home/builder/im2/out/build/lib";
-      Write(a / "usr/bin/librexruntime.so", BuildElf(spec));
+      Write(a / "usr/bin/librexbase.so", BuildElf(spec));
     });
     bad("mixed-runpath", [&](const fs::path& a) {
       ElfSpec spec = Plugin();
       spec.runpath = "$ORIGIN:/opt/local/lib";
-      Write(a / "usr/bin/librexgpu-xenos.so", BuildElf(spec));
+      Write(a / "usr/bin/librexgpu-xenos-vulkan.so", BuildElf(spec));
     });
     bad("program-without-runpath", [&](const fs::path& a) {
       ElfSpec spec = Program();

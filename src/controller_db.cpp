@@ -5,12 +5,13 @@
 #include <mutex>
 #include <system_error>
 
-#include <rex/cvar.h>
-#include <rex/filesystem.h>
-#include <rex/logging.h>
+#include <rex/string/path.h>
+#include <rex/string/text.h>
+#include <rex/logging/log_category.h>
 
 #include "runtime_sdl.h"
 #include "sdl_pads.h"
+#include "setting_access.h"
 
 namespace iron_man_2 {
 namespace {
@@ -107,15 +108,15 @@ std::string FormatUnmappedJoystickDiagnostic(std::string_view name, std::string_
 
 ControllerDbChoice ConfigureHidMappingsFile(const fs::path& user_data_root, const fs::path& port_folder) {
   ControllerDbChoice choice;
-  const std::string configured = rex::cvar::GetFlagByName(kHidMappingsFileSetting);
+  const std::string configured = SettingText(kHidMappingsFileSetting);
   if (!configured.empty()) {
-    choice = {ControllerDbSource::kCustom, rex::to_path(configured)};
+    choice = {ControllerDbSource::kCustom, rex::string::to_path(configured)};
   } else {
     const auto candidates = ResolveControllerDbCandidates(user_data_root, port_folder);
     if (const auto found = FindFirstExistingControllerDb(candidates)) {
       const bool user = !user_data_root.empty() && *found == candidates.front();
       choice = {user ? ControllerDbSource::kUserData : ControllerDbSource::kPortFolder, *found};
-      rex::cvar::SetFlagByName(kHidMappingsFileSetting, rex::path_to_utf8(*found));
+      SetSettingText(kHidMappingsFileSetting, rex::string::PathToUTF8(*found));
     }
   }
   {
@@ -138,7 +139,7 @@ ControllerDbLoadResult LoadControllerDatabaseIntoSdl(const RuntimeSdl& sdl, cons
     return result;
   }
   result.attempted = true;
-  const int added = LoadGamepadMappings(sdl, rex::path_to_utf8(path).c_str(), &result.error);
+  const int added = LoadGamepadMappings(sdl, rex::string::PathToUTF8(path).c_str(), &result.error);
   if (added < 0) {
     REXLOG_WARN("Controller database: not loaded ({}); SDL built-in mappings still apply", result.error);
     return result;

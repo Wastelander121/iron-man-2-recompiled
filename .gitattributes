@@ -2,5 +2,6 @@
 packaging/linux/AppRun text eol=lf
 packaging/linux/*.desktop text eol=lf
 patches/rexglue-sdk/* text eol=lf
+patches/rexglue-sdk-v0.13/* text eol=lf
 patches/appimage-runtime/* text eol=lf
 patches/trg-launcher/* text eol=lf

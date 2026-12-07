@@ -9,18 +9,26 @@ param([string]$ReleasePath)
 $ErrorActionPreference = 'Stop'
 
 if (-not (Get-Command New-BuildScratch -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'build-common.ps1') }
-if (-not (Get-Command Get-FileSha256 -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1') }
+if (-not (Get-Command Get-RuntimeDllNames -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1') }
 
 $script:ReleaseRoot = Split-Path -Parent $PSScriptRoot
 $script:ReleaseProduct = 'IronMan2Recompiled'
-$script:ReleaseRootFiles = @('iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexgpu-xenos.dll', 'README.txt')
+# The Release runtime of the active stack (patches\<stack>\baseline.env), the list src/runtime_package.cpp is built with.
+$script:ReleaseRuntimeModules = @(Get-RuntimeDllNames 'Release')
+# The v0.10 monolithic runtime, which src/runtime_package.cpp (RetiredRuntimeFiles) removes from an install on update.
+$script:ReleaseRetiredFiles = @('rexruntime.dll', 'rexgpu-xenos.dll')
+$script:ReleaseRootFiles = @('iron_man_2.exe', 'trg-updater.exe') + $script:ReleaseRuntimeModules + @($RuntimeStampName, 'README.txt')
 $script:ReleaseOptionalRootFiles = @('LICENSE')
 $script:ReleaseLicenseFiles = @('ReXGlue-LICENSE.txt', 'THIRD-PARTY-LICENSES.txt')
 $script:ReleaseAssetExtensions = @('.png', '.svg', '.ttf', '.otf', '.toml', '.json', '.txt', '.dds')
-$script:ReleasePeFiles = @('iron_man_2.exe', 'trg-updater.exe', 'rexruntime.dll', 'rexgpu-xenos.dll')
+$script:ReleasePeFiles = @('iron_man_2.exe', 'trg-updater.exe') + $script:ReleaseRuntimeModules
+# Every configuration of the old runtime and every development build of a module (rd, d) is refused by name.
+$script:ReleaseRuntimeForbiddenNames = @(foreach ($base in @('rexruntime', 'rexgpu-xenos', 'TracyClient')) { foreach ($suffix in '', 'd', 'rd') { "$base$suffix.dll" } }) +
+    @(foreach ($module in @(Get-RuntimeBaselineList 'SDK_WINDOWS_MODULES')) { foreach ($suffix in 'd', 'rd') { "$module$suffix.dll" } }) |
+    Where-Object { $script:ReleaseRuntimeModules -notcontains $_ }
 $script:ReleaseForbiddenNames = @('save-versions', 'default.xex', 'Default.xexp', 'game', 'game-install-temp', 'game-install-backup', 'user_data',
     'title_update', 'cache', 'logs', 'settings.toml', '$SystemUpdate', 'vulkan-1.dll', 'test-history', 'timings.json', '.env', '.git', '.claude',
-    'rexruntimed.dll', 'rexruntimerd.dll', 'rexgpu-xenosd.dll', 'rexgpu-xenosrd.dll', 'TracyClientd.dll', 'TracyClientrd.dll', 'rexglue.exe')
+    'rexglue.exe') + $script:ReleaseRuntimeForbiddenNames
 $script:ReleaseForbiddenPatterns = @('*.xex', '*.xexp', '*.str', '*.header', '*.iso', '*.dvd', '*.xwb', '*.xzp', '*.bik', '*.log', '*.dmp', '*.pdb',
     '*.debug', '*.dSYM', '*.xsh', '*.xpso', '*.vkpc', '*.vkcache', '*.dxilcache', '*.foz', '*.bak', '*.tmp', '*.sav', '*.invalid', 'settings.toml.*',
     'trg-update-*', 'VkLayer_*', 'renderdoc*', 'bug_reports*', '*receipt*', '*debug_saulo*', '*pipeline_cache*', '*shader_cache*', '.env.*',
@@ -106,7 +114,39 @@ function Get-ReleaseFolderProblems([string]$Dir, [string[]]$LeakPaths = @(Get-Le
     foreach ($leaf in $script:ReleaseLicenseFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $base "licenses\$leaf") -PathType Leaf)) { $problems.Add("missing: licenses\$leaf") }
     }
+    if ($RequiredRootFiles -contains $RuntimeStampName) {
+        foreach ($problem in @(Get-ReleaseRuntimeProblems $base)) { $problems.Add($problem) }
+    }
     return $problems
+}
+
+# The same binding the updater checks (src/runtime_package.cpp): each module is the file the runtime stamp records, and
+# iron_man_2.exe was built against that stamp's fingerprint, so no stock, stale or foreign library ships.
+function Get-ReleaseRuntimeProblems([string]$Dir) {
+    $stamp = Join-Path $Dir $RuntimeStampName
+    if (-not (Test-Path -LiteralPath $stamp -PathType Leaf)) { return }
+    $values = @{}
+    $hashes = @{}
+    foreach ($line in [IO.File]::ReadAllLines($stamp)) {
+        if ($line -cmatch '^([0-9a-f]{64})  (\S.*)$') { $hashes[$Matches[2]] = $Matches[1] }
+        elseif ($line -match '^([^=]+)=(.*)$') { $values[$Matches[1]] = $Matches[2] }
+    }
+    $fingerprint = "$($values['inputs_sha256'])"
+    if ($fingerprint -cnotmatch '^[0-9a-f]{64}$' -or "$($values['sdk_commit'])" -cnotmatch '^[0-9a-f]{40}$' -or -not $values['sdk_version']) {
+        "$($RuntimeStampName) is damaged"
+        return
+    }
+    foreach ($module in $script:ReleaseRuntimeModules) {
+        $file = Join-Path $Dir $module
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        if (-not $hashes.ContainsKey("bin/$module")) { "$($RuntimeStampName) does not record $module"; continue }
+        if ((Get-FileSha256 $file) -ne $hashes["bin/$module"]) { "$module is not the library $($RuntimeStampName) records (stock, stale or foreign)" }
+    }
+    $exe = Join-Path $Dir 'iron_man_2.exe'
+    if ((Test-Path -LiteralPath $exe -PathType Leaf) -and
+        $Latin1.GetString([IO.File]::ReadAllBytes($exe)).IndexOf($fingerprint, [StringComparison]::Ordinal) -lt 0) {
+        "iron_man_2.exe was not built against the runtime in $($RuntimeStampName)"
+    }
 }
 
 # Extracts into a new scratch folder (the caller removes it with Remove-BuildScratch) after checking every entry name.

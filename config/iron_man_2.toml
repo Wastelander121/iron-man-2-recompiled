@@ -1,6 +1,4 @@
-gpu_plugin = "xenos"
 mnk_mode = true
-hid_mappings_file = ""
 fullscreen = false
 monitor = 1
 window_width = 1280

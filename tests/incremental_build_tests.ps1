@@ -67,7 +67,7 @@ function New-GeneratedFixture([string]$Folder, [int]$Parts = 2, [string]$EntryPo
     Write-TestFile (Join-Path $Folder 'iron_man_2_pch.h') "#pragma once`n#define REX_IMAGE_BASE 0x82000000ull`n"
     Write-TestFile (Join-Path $Folder 'iron_man_2_init.h') '// init'
     Write-TestFile (Join-Path $Folder 'iron_man_2_funcs.h') '// funcs'
-    Write-TestFile (Join-Path $Folder 'iron_man_2_init.cpp') "PPCFuncMapping PPCFuncMappings[] = {`n    { $EntryPoint, sub_82000000 },`n    { 0, nullptr }`n};`n"
+    Write-TestFile (Join-Path $Folder 'iron_man_2_init.cpp') "PPCFuncMapping kPPCFuncMappings[] = {`n    { $EntryPoint, sub_82000000 },`n    { 0, nullptr }`n};`n"
     $register = New-Object System.Collections.Generic.List[string]
     foreach ($i in 0..($Parts - 1)) {
         $address = '{0:X8}' -f (0x82000000 + 16 * $i)
@@ -93,8 +93,8 @@ Use-Scratch {
         'a missing registration' = { param($f) Remove-Item -LiteralPath (Join-Path $f 'iron_man_2_register.cpp') }
         'an unexpected source in the list' = { param($f) Write-TestFile (Join-Path $f 'sources.cmake') "set(GENERATED_SOURCES`n    `${CMAKE_CURRENT_LIST_DIR}/evil.cpp`n    a`n    b`n    c`n)" }
         'a wrong image base' = { param($f) Write-TestFile (Join-Path $f 'iron_man_2_pch.h') "#define REX_IMAGE_BASE 0x90000000ull`n" }
-        'no entry point mapping' = { param($f) Write-TestFile (Join-Path $f 'iron_man_2_init.cpp') "PPCFuncMapping PPCFuncMappings[] = {`n    { 0x82000010, sub_x },`n};`n" }
-        'a null entry point' = { param($f) Write-TestFile (Join-Path $f 'iron_man_2_init.cpp') "PPCFuncMapping PPCFuncMappings[] = {`n    { 0x82000000, nullptr },`n};`n" }
+        'no entry point mapping' = { param($f) Write-TestFile (Join-Path $f 'iron_man_2_init.cpp') "PPCFuncMapping kPPCFuncMappings[] = {`n    { 0x82000010, sub_x },`n};`n" }
+        'a null entry point' = { param($f) Write-TestFile (Join-Path $f 'iron_man_2_init.cpp') "PPCFuncMapping kPPCFuncMappings[] = {`n    { 0x82000000, nullptr },`n};`n" }
     }
     foreach ($case in $cases.Keys) {
         $folder = Join-Path $scratch ("case-" + ($case -replace '\W', ''))

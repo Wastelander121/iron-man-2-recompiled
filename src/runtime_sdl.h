@@ -12,19 +12,18 @@ namespace iron_man_2 {
   X(GetGamepadType) X(AddGamepadMappingsFromFile) X(GetJoysticks) X(IsGamepad) X(GetJoystickGUIDForID)            \
   X(GUIDToString) X(GetJoystickNameForID) X(GetJoystickVendorForID) X(GetJoystickProductForID)
 
-// The SDL instance the runtime runs on. On Windows rexruntime.dll and this program each link SDL statically, so
-// calling SDL directly here would start a second instance with its own controllers; patch 0186 exports these from
-// the DLL instead. Elsewhere the program and the runtime already share one SDL.
+// The SDL instance the runtime runs on: the program links the shared SDL3 library that the runtime's input driver
+// loads, so one SDL owns the controllers.
 struct RuntimeSdl {
 #define IM2_RUNTIME_SDL_MEMBER(name) decltype(&SDL_##name) name = nullptr;
   IM2_RUNTIME_SDL_FUNCTIONS(IM2_RUNTIME_SDL_MEMBER)
 #undef IM2_RUNTIME_SDL_MEMBER
 };
 
-// Null when the loaded runtime lacks an export, so callers fall back instead of starting a second SDL.
+// The runtime's SDL, which is the linked one.
 const RuntimeSdl* GetRuntimeSdl();
 
-// The SDL linked into this program, which is the runtime's own everywhere but Windows.
+// The SDL linked into this program.
 RuntimeSdl BindLinkedSdl();
 
 std::span<const char* const> RuntimeSdlFunctionNames();

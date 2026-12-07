@@ -3,14 +3,18 @@
 # RUNPATH, no RenderDoc or Vulkan layer, and the glibc baseline (tools/check-glibc-baseline.sh). Nothing is executed
 # from the AppDir; the ELF files are only read with readelf.
 #
-#   tools/check-appdir.sh [--max-glibc VERSION] [--app-id ID] [--exe NAME] [--forbid-path PATH]... APPDIR
+#   tools/check-appdir.sh [--max-glibc VERSION] [--app-id ID] [--exe NAME] [--forbid-path PATH]... [--root REPO] APPDIR
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=rexglue-stack.sh
+. "$HERE/rexglue-stack.sh"
 MAX_GLIBC=2.31
 APP_ID=io.github.saulob.iron-man-2-recompiled
 EXE=iron_man_2
 FORBID_PATHS=()
+RUNTIME_LIBS=()
+BASELINE_ROOT="$(cd "$HERE/.." && pwd)"
 
 while [ $# -gt 1 ]; do
   case "$1" in
@@ -18,12 +22,18 @@ while [ $# -gt 1 ]; do
     --app-id) APP_ID="${2:?--app-id needs a name}"; shift 2 ;;
     --exe) EXE="${2:?--exe needs a name}"; shift 2 ;;
     --forbid-path) FORBID_PATHS+=("${2:?--forbid-path needs a path}"); shift 2 ;;
-    *) echo "usage: $0 [--max-glibc VERSION] [--app-id ID] [--exe NAME] [--forbid-path PATH]... APPDIR" >&2; exit 2 ;;
+    --root) BASELINE_ROOT="${2:?--root needs a folder}"; shift 2 ;;
+    *) echo "usage: $0 [--max-glibc VERSION] [--app-id ID] [--exe NAME] [--forbid-path PATH]... [--root REPO] APPDIR" >&2; exit 2 ;;
   esac
 done
 [ $# -eq 1 ] || { echo "usage: $0 [options] APPDIR" >&2; exit 2; }
 APPDIR="$1"
 [ -d "$APPDIR" ] && [ ! -L "$APPDIR" ] || { echo "ERROR: $APPDIR is not a folder" >&2; exit 2; }
+
+# The Release runtime libraries the active ReXGlue stack stages next to the program: every module of the modular runtime.
+STACK="$(rexglue_stack_name "$BASELINE_ROOT")" || exit 2
+mapfile -t RUNTIME_LIBS < <(rexglue_staged_names "$BASELINE_ROOT/patches/$STACK/baseline.env" Release)
+[ "${#RUNTIME_LIBS[@]}" -gt 0 ] || { echo "ERROR: patches/$STACK/baseline.env lists no runtime libraries" >&2; exit 2; }
 
 problems=0
 problem() { echo "  $*" >&2; problems=$((problems + 1)); }
@@ -32,14 +42,13 @@ REQUIRED=(
   AppRun
   "$APP_ID.desktop"
   "usr/bin/$EXE"
-  usr/bin/librexruntime.so
-  usr/bin/librexgpu-xenos.so
   "usr/bin/$EXE.toml"
   "usr/share/doc/$EXE/ReXGlue-LICENSE.txt"
   "usr/share/doc/$EXE/THIRD-PARTY-LICENSES.txt"
   "usr/share/doc/$EXE/THIRD-PARTY-LICENSES-LINUX.txt"
   "usr/share/icons/hicolor/256x256/apps/$EXE.png"
 )
+for lib in "${RUNTIME_LIBS[@]}"; do REQUIRED+=("usr/bin/$lib"); done
 for rel in "${REQUIRED[@]}"; do
   [ -f "$APPDIR/$rel" ] || problem "missing: $rel"
 done
@@ -125,6 +134,13 @@ while IFS= read -r -d '' item; do
   done < <(grep -aoF "${SCAN_ARGS[@]}" "$item")
 done < <(find "$APPDIR" -mindepth 1 -print0)
 
+# Nothing but the stack's libraries sits beside the program: a library of another runtime would be loaded by name.
+while IFS= read -r -d '' item; do
+  name="${item##*/}"
+  case "$name" in *.so | *.so.*) ;; *) continue ;; esac
+  case " ${RUNTIME_LIBS[*]} " in *" $name "*) ;; *) problem "library outside the ReXGlue stack in usr/bin: $name" ;; esac
+done < <(find "$APPDIR/usr/bin" -maxdepth 1 -type f -print0 2>/dev/null)
+
 # Only the application's own layout: nothing at the root besides AppRun, the desktop file, icons and usr.
 while IFS= read -r -d '' item; do
   case "${item##*/}" in
@@ -163,7 +179,7 @@ is_elf_listed() {
   done
   return 1
 }
-for file in "usr/bin/$EXE" usr/bin/librexruntime.so usr/bin/librexgpu-xenos.so; do
+for file in "usr/bin/$EXE" "${RUNTIME_LIBS[@]/#/usr/bin/}"; do
   [ -f "$APPDIR/$file" ] || continue
   is_elf_listed "$file" || { problem "$file is not an ELF file"; continue; }
   [ -n "${HAS_RUNPATH[$file]:-}" ] || problem "$file has no RUNPATH"

@@ -1,75 +1,75 @@
 # Bug Report
 
-Este documento descreve o Bug Report do launcher, o acompanhamento dos relatórios (My reports), a confirmação de correção, o envio opcional do relatório de falha, o Worker e o painel privado. Não há endereço do serviço publicado: `IM2_BUG_REPORT_URL` vem vazio, e sem ele o launcher informa que o serviço não está disponível. Nenhum endereço de outro jogo é usado como reserva.
+This document describes the launcher's Bug Report page, report tracking (My reports), fix confirmation, the optional crash report upload, the Worker and the private dashboard. No service address has been published: `IM2_BUG_REPORT_URL` is empty, and without it the launcher reports that the service is not available. No other game's address is used as a fallback.
 
 ## Launcher
 
-- A página pede a descrição (10 a 500 caracteres), oferece até 5 logs do jogo, mostra o que seria enviado e só envia quando o jogador pressiona Send report. Nada é enviado sozinho, e o envio nunca inicia o jogo.
-- A leitura dos logs, o filtro de privacidade, a montagem da prévia e o envio rodam fora da thread da interface e podem ser cancelados. Fechar o launcher cancela e aguarda essas tarefas.
-- Mudar a descrição, o log, a caixa do relatório de falha ou os dados do jogo invalida a prévia. A prévia mostra exatamente os campos que vão no pedido, incluindo o indicador de log encurtado.
-- Dados enviados: descrição, versão do launcher, imagem do jogo, Title ID, Media ID, build do jogo, SHA-256 do XEX (somente com o jogo identificado), plataforma, sistema operacional, versão do runtime, nome do log, indicador de log encurtado e o texto do log filtrado (até 64 KiB, o final do arquivo). Campos desconhecidos ficam vazios; nada é inventado.
-- O relatório técnico de build desconhecido (`im2-build-diagnostics/1`, prefixo `Build diagnostics:`, até 400 linhas e 32 KiB) faz parte do log e pode ser enviado com Detailed logging desligado, sem instalação válida e sem iniciar o jogo.
-- O filtro remove nomes de usuário e de máquina, pastas pessoais, de perfil e de instalação, caminhos Windows, Linux e UNC (inclusive Unicode), endereços locais, tokens, cabeçalhos Authorization, cookies, recibos e segredos. Ficam IDs, SHA-256, endereços guest, módulos, offsets, imports, locators, o relatório de build e a pilha de falha.
-- Um envio que falha mantém o formulário, a prévia, o consentimento e a identidade do relatório. Enviar de novo usa a mesma chave de repetição (`request_id`) e não cria outro relatório. O envio em andamento fica gravado de forma atômica em `bug_report_pending.json` (pasta de dados do usuário, somente o dono lê), antes da primeira conexão: chave `request_id`, campos aprovados com o log já filtrado, capabilities da prévia, identidade do relatório de falha (caminho, nome, tamanho e SHA-256, sem uma segunda cópia do arquivo) e, depois que o serviço aceita, o Report ID e o recibo privado.
-- Fechar o launcher no meio de um envio, ou perder a resposta, não cria um relatório novo: ao abrir de novo, a página mostra "An earlier report was not finished" com **Resume sending** e **Discard**. Nada é reenviado sem o clique do jogador. Retomar usa a mesma chave e os mesmos campos; o serviço devolve o mesmo relatório (`replayed`).
-- Editar o formulário depois de uma tentativa é um relatório novo, com chave nova: o relatório interrompido continua disponível para retomar até ser enviado, descartado ou substituído por um novo envio. O estado pendente sai quando o relatório fica completo, quando o serviço o recusa ou quando o anexo não pode mais ser retomado; um arquivo danificado ou inverossímil é separado (`.damaged`) e nada é retomado dele.
-- Se o relatório já foi aceito e só o relatório de falha ficou incompleto, o relatório entra em My reports ao abrir o launcher e a página oferece **Send crash report again**.
-- O transporte é o WebSocket do launcher (`src/online/websocket.h`), não o transporte HTTP do updater.
+- The page asks for a description (10 to 500 characters), offers up to 5 game logs, shows what would be sent and sends only when the player presses **Send report**. Nothing is sent on its own, and sending never starts the game.
+- Reading the logs, the privacy filter, building the preview and sending run off the UI thread and can be cancelled. Closing the launcher cancels these tasks and waits for them.
+- Changing the description, the log, the crash report checkbox or the game data invalidates the preview. The preview shows exactly the fields that go into the request, including the shortened-log indicator.
+- Data sent: description, launcher version, game image, Title ID, Media ID, game build, XEX SHA-256 (only when the game is identified), platform, operating system, runtime version, log name, shortened-log indicator and the filtered log text (up to 64 KiB, the end of the file). Unknown fields stay empty; nothing is invented.
+- The unknown build technical report (`im2-build-diagnostics/1`, prefix `Build diagnostics:`, up to 400 lines and 32 KiB) is part of the log and can be sent with Detailed logging off, without a valid installation and without starting the game.
+- The filter removes user and machine names, personal, profile and installation folders, Windows, Linux and UNC paths (including Unicode), local addresses, tokens, Authorization headers, cookies, receipts and secrets. IDs, SHA-256 hashes, guest addresses, modules, offsets, imports, locators, the build report and the crash stack are kept.
+- A failed send keeps the form, the preview, the consent and the report identity. Sending again uses the same retry key (`request_id`) and does not create another report. The send in progress is written atomically to `bug_report_pending.json` (user data folder, readable only by its owner) before the first connection: the `request_id` key, the approved fields with the already filtered log, the preview capabilities, the crash report identity (path, name, size and SHA-256, without a second copy of the file) and, once the service accepts it, the Report ID and the private receipt.
+- Closing the launcher in the middle of a send, or losing the response, does not create a new report: on the next start, the page shows "An earlier report was not finished" with **Resume sending** and **Discard**. Nothing is sent again without the player's click. Resuming uses the same key and the same fields; the service returns the same report (`replayed`).
+- Editing the form after an attempt is a new report, with a new key: the interrupted report stays available to resume until it is sent, discarded or replaced by a new send. The pending state is cleared when the report is complete, when the service refuses it or when the attachment can no longer be resumed; a damaged or implausible file is set aside (`.damaged`) and nothing is resumed from it.
+- If the report was already accepted and only the crash report is incomplete, the report enters My reports when the launcher opens, and the page offers **Send crash report again**.
+- The transport is the launcher's WebSocket (`src/online/websocket.h`), not the updater's HTTP transport.
 
 ## My reports
 
-O histórico local (`bug_reports.json`, gravado de forma atômica) guarda o Report ID, a data, o status, a build do jogo, a versão enviada, a última mensagem do desenvolvedor, o estado da confirmação e o recibo privado. A tela atualiza ao entrar e por Refresh, mantém os dados válidos durante a atualização e não repete pedidos. "What was sent" mostra o instantâneo que o serviço guardou. "Remove from this PC" só remove o registro local; sem o recibo, o relatório não pode mais ser consultado daqui, e a tela avisa.
+The local history (`bug_reports.json`, written atomically) keeps the Report ID, the date, the status, the game build, the version sent, the developer's last message, the confirmation state and the private receipt. The screen refreshes on entry and with **Refresh**, keeps valid data during a refresh and does not repeat requests. "What was sent" shows the snapshot the service stored. "Remove from this PC" only removes the local record; without the receipt, the report can no longer be queried from here, and the screen says so.
 
-Mensagem do desenvolvedor: "Message from developer" e "New reply" aparecem na aba e na lista. Uma mudança de status não é uma mensagem nova, atualizar não é ler, só abrir a mensagem a marca como vista, e uma mensagem editada volta a não vista.
+Developer messages: "Message from developer" and "New reply" appear on the page tab and in the list. A status change is not a new message, refreshing is not reading, only opening the message marks it as seen, and an edited message returns to unseen.
 
-Estados (valores de rede preservados): New, Investigating, Awaiting player test (`awaiting_player_test`), Fixed, Cannot reproduce, Duplicate, Closed. Só Fixed leva `fixed_version`. O status do administrador e a resposta do jogador são independentes.
+States (network values preserved): New, Investigating, Awaiting player test (`awaiting_player_test`), Fixed, Cannot reproduce, Duplicate, Closed. Only Fixed carries `fixed_version`. The administrator's status and the player's answer are independent.
 
-## Confirmação de correção
+## Fix confirmation
 
-Com o status Awaiting player test, a tela pergunta "Did this fix the issue?" com "Yes, fixed" e "No, still happening". O Worker guarda o Report ID, a revisão do pedido, a versão do port, a build do jogo, a hora do servidor e pending, fixed ou not_fixed. A primeira resposta é definitiva; repetir a mesma é uma nova tentativa, e outra resposta recebe `already_answered`. Um pedido antigo recebe `stale_request`, e um recibo errado, `not_found`. "Yes" não muda o status nem a versão corrigida. "No" oferece "Send a new report" e não envia nada sozinho. O administrador pode pedir um novo teste, o que cria uma nova revisão.
+With the status Awaiting player test, the screen asks "Did this fix the issue?" with "Yes, fixed" and "No, still happening". The Worker stores the Report ID, the request revision, the port version, the game build, the server time and pending, fixed or not_fixed. The first answer is final; repeating the same answer is a retry, and a different answer receives `already_answered`. A stale request receives `stale_request`, and a wrong receipt `not_found`. "Yes" does not change the status or the fixed version. "No" offers "Send a new report" and sends nothing on its own. The administrator can ask for a new test, which creates a new revision.
 
-## Relatório de falha (opcional)
+## Crash report (optional)
 
-- Desligado por padrão: "Attach crash report". O dump é o da sessão exata do log escolhido (`iron_man_2_NNN.dmp` ou `_2` a `_16`), nunca "o mais recente". Precisa ser arquivo comum, sem link, de 32 bytes a 8 MiB, com assinatura e diretório de streams de um minidump e o comentário da sessão correto.
-- A prévia mostra só o nome, o tamanho e o aviso de que o relatório não passa pelo filtro de privacidade. O arquivo é verificado de novo antes do envio e antes de retomar. Se mudou depois da prévia ou depois de o relatório existir, não é enviado: o SHA-256 anunciado o identifica, o protocolo não permite trocar um anexo incompleto, o relatório de texto é mantido e nenhum relatório novo é criado. A página informa o motivo.
-- Envio em blocos de 64 KiB com offset conferido, progresso real, até 3 tentativas retomando do que o serviço guarda, e conferência final de tamanho e SHA-256. Cancelar mantém o relatório; enviar de novo continua de onde parou e nunca cria um segundo relatório. Um dump incompleto não pode ser baixado.
+- Off by default: "Attach crash report". The dump is the one from the exact session of the chosen log (`iron_man_2_NNN.dmp` or `_2` to `_16`), never "the most recent". It must be a regular file, not a link, from 32 bytes to 8 MiB, with a minidump signature and stream directory and the correct session comment.
+- The preview shows only the name, the size and the notice that the crash report does not go through the privacy filter. The file is verified again before sending and before resuming. If it changed after the preview or after the report was created, it is not sent: the announced SHA-256 identifies it, the protocol does not allow replacing an incomplete attachment, the text report is kept and no new report is created. The page says why.
+- Uploaded in 64 KiB chunks with a verified offset, real progress, up to 3 attempts resuming from what the service has stored, and a final size and SHA-256 check. Cancelling keeps the report; sending again continues where it stopped and never creates a second report. An incomplete dump cannot be downloaded.
 
-## Worker e painel
+## Worker and dashboard
 
-Código em `server/iron-man-2-bug-reports`: Durable Object SQLite `IronMan2Reports` (binding `REPORTS`), WebSocket `/reports`, painel e API em rotas administrativas. As mudanças de esquema são aditivas, sem reset do Durable Object, e funcionam nos dois sentidos com launchers antigos e novos.
+Code in `server/iron-man-2-bug-reports`: SQLite Durable Object `IronMan2Reports` (binding `REPORTS`), WebSocket `/reports`, dashboard and API on administrative routes. Schema changes are additive, without resetting the Durable Object, and work both ways with old and new launchers.
 
-Compatibilidade: a resposta de `hello` traz `capabilities` (`report_schema`, `incident_feedback`, `incident_dump`, `incident_idempotent`, tamanhos). O launcher só envia o que o serviço anunciou. Contra um serviço antigo, os campos novos (Title ID, Media ID, build, SHA-256 do XEX), `request_id` e o dump são omitidos do pedido **e da prévia**: ao abrir a prévia, o launcher pergunta ao serviço o que ele aceita (`hello`, sem enviar relatório) e a prévia mostra somente o que seria enviado; com um relatório de falha marcado e um serviço sem suporte, a prévia diz que ele não será enviado. Se o serviço mudar entre a prévia e o envio, nada é enviado e a página pede uma nova prévia. Se o serviço não puder ser consultado ao abrir a prévia, ela mostra tudo o que este launcher sabe enviar e o envio confere de novo. Os dados técnicos continuam no log, e "What was sent" mostra o que o serviço guardou.
+Compatibility: the `hello` response carries `capabilities` (`report_schema`, `incident_feedback`, `incident_dump`, `incident_idempotent`, sizes). The launcher only sends what the service announced. Against an old service, the new fields (Title ID, Media ID, build, XEX SHA-256), `request_id` and the dump are left out of the request **and of the preview**: when the preview opens, the launcher asks the service what it accepts (`hello`, without sending a report), and the preview shows only what would be sent; with a crash report checked and a service without support, the preview says it will not be sent. If the service changes between the preview and the send, nothing is sent and the page asks for a new preview. If the service cannot be queried when the preview opens, the preview shows everything this launcher can send, and the send checks again. The technical data stays in the log, and "What was sent" shows what the service stored.
 
-Painel privado: autenticação por `Authorization: Bearer` em toda rota (sem token no endereço, sem cookie, sem CSRF), lista paginada (100 por página) com contador de New pelo status real, filtros de status e de resposta do jogador, log, metadados do jogo, relatório de build desconhecido, download autenticado do dump (`no-store`, `Content-Disposition` seguro), mensagem ao jogador, status, versão corrigida, novo teste e exclusão com confirmação (remove relatório, log, dump e blocos juntos). O texto é sempre inserido como `textContent`, e a política CSP usa hashes. Sem `ADMIN_TOKEN` configurado, o painel e a API respondem 404.
+Private dashboard: `Authorization: Bearer` authentication on every route (no token in the address, no cookie, no CSRF), a paginated list (100 per page) with a count of New reports by their real status, status and player-answer filters, the log, the game metadata, the unknown build report, authenticated dump download (`no-store`, safe `Content-Disposition`), a message to the player, the status, the fixed version, a new test request and deletion with confirmation (removes the report, log, dump and chunks together). Text is always inserted as `textContent`, and the CSP policy uses hashes. Without a configured `ADMIN_TOKEN`, the dashboard and the API answer 404.
 
-Recibo: 64 hex gerados por CSPRNG; o Worker guarda só `sha256(salt|recibo|recibo)`. O recibo nunca vai a logs, prévia, relatório de falha, "What was sent", endereços, mensagens administrativas ou painel. O Report ID sozinho não basta; tentativas inválidas têm limite e as respostas não revelam se o ID existe. A chave de repetição `request_id` permite derivar o mesmo recibo quando a resposta se perdeu, sem guardá-lo; o mesmo `request_id` com conteúdo diferente recebe `request_conflict`.
+Receipt: 64 hex characters from a CSPRNG; the Worker stores only `sha256(salt|receipt|receipt)`. The receipt never goes into logs, the preview, the crash report, "What was sent", addresses, administrative messages or the dashboard. The Report ID alone is not enough; invalid attempts are rate limited and the responses do not reveal whether the ID exists. The `request_id` retry key lets the same receipt be derived when the response was lost, without storing it; the same `request_id` with different content receives `request_conflict`.
 
-### Valores efetivos de retenção e limites
+### Retention and limits
 
-| Dado | Valor |
+| Data | Value |
 | --- | --- |
-| Relatórios com log | os 500 mais recentes |
-| Status e recibo (sem log) | os 5000 mais recentes |
-| Dumps completos | os 100 mais recentes |
-| Upload de dump incompleto e seus blocos | 24 h |
-| Chave de repetição (`request_id`) | 24 h |
-| Contadores de limite por dia | 1 dia |
-| Dump | no máximo 8 MiB, blocos de 64 KiB |
-| Log | no máximo 64 KiB |
+| Reports with a log | the newest 500 |
+| Status and receipt (no log) | the newest 5000 |
+| Complete dumps | the newest 100 |
+| Incomplete dump upload and its chunks | 24 h |
+| Retry key (`request_id`) | 24 h |
+| Daily limit counters | 1 day |
+| Dump | at most 8 MiB, 64 KiB chunks |
+| Log | at most 64 KiB |
 
-A varredura roda no alarme do Durable Object e é testada com relógio sintético.
+The sweep runs on the Durable Object alarm and is tested with a synthetic clock.
 
-Limites por operação (rajada, reposição): hello 12 e 1/15 s; envio por endereço 16 e 1/30 s, e no total 40 e 1/3 s; status 20 e 1/15 s; leitura 10 e 1/30 s; confirmação 10 e 1/30 s; dump 12 e 1/20 s; consultas no total 200 e 2/s; recibos inválidos 60 e 0,2/s. Por conexão: relatórios 10 e 0,3/s, mensagens 60 e 20/s, blocos de dump 160 e 40/s. Administração: 10 falhas de autenticação e 1 por minuto; 120 operações e 2/s. Ainda valem os limites por conta e por dia de `INCIDENT` (2 por hora, 10 por dia por conta, 30 por endereço, 300 no total).
+Per-operation limits (burst, refill): hello 12 and 1/15 s; send per address 16 and 1/30 s, and in total 40 and 1/3 s; status 20 and 1/15 s; read 10 and 1/30 s; confirmation 10 and 1/30 s; dump 12 and 1/20 s; queries in total 200 and 2/s; invalid receipts 60 and 0.2/s. Per connection: reports 10 and 0.3/s, messages 60 and 20/s, dump chunks 160 and 40/s. Administration: 10 authentication failures and 1 per minute; 120 operations and 2/s. The per-account and daily `INCIDENT` limits still apply (2 per hour, 10 per day per account, 30 per address, 300 in total).
 
-## Transporte
+## Transport
 
-- O Bug Report usa o WebSocket do launcher (`src/online/websocket.h`); a verificação do updater não se aplica. O endereço compilado só aceita `wss://host[:porta]/reports` ou `ws://localhost|127.0.0.1:porta/reports` (CMake), e o launcher recusa em tempo de execução qualquer `ws://` fora de localhost e qualquer endereço com usuário, senha, consulta ou fragmento. Não há endereço reserva nem rebaixamento de `wss` para `ws`.
-- Windows: WinHTTP com a loja de certificados do sistema, sem opção de ignorar erros de certificado ou de nome do host. Linux: OpenSSL com `SSL_VERIFY_PEER` e verificação do nome do host (conferido por leitura do código, não executado).
-- Conexão em 8 s; cada chamada em 20 s (um vigia fecha o socket); mensagens recebidas até 4 MiB; blocos de dump de 64 KiB; até 3 tentativas de dump, cada uma em nova conexão; cancelar fecha o socket da tarefa. Recibos nunca vão a logs, prévia, endereço ou mensagens de erro.
+- The Bug Report uses the launcher's WebSocket (`src/online/websocket.h`); the updater's checks do not apply. The compiled address only accepts `wss://host[:port]/reports` or `ws://localhost|127.0.0.1:port/reports` (CMake), and at run time the launcher refuses any `ws://` outside localhost and any address with a user, password, query or fragment. There is no fallback address and no downgrade from `wss` to `ws`.
+- Windows: WinHTTP with the system certificate store, with no option to ignore certificate or host name errors. Linux: OpenSSL with `SSL_VERIFY_PEER` and host name verification (checked by reading the code, not run).
+- Connection in 8 s; each call in 20 s (a watchdog closes the socket); received messages up to 4 MiB; 64 KiB dump chunks; up to 3 dump attempts, each on a new connection; cancelling closes the task's socket. Receipts never go into logs, the preview, the address or error messages.
 
-## Configuração e publicação manuais
+## Manual setup and publication
 
-Nada disto é executado pelos testes nem por `tools/worker.ps1`, que não publica, não cria nem altera recursos e não define segredos. Os valores entre colchetes angulares são escolhidos por quem publica; nenhum segredo fica no repositório.
+None of this is run by the tests or by `tools/worker.ps1`, which does not publish, does not create or change resources and does not set secrets. The values in angle brackets are chosen by whoever publishes; no secret is kept in the repository.
 
 ```powershell
 cd server\iron-man-2-bug-reports
@@ -78,12 +78,12 @@ npx wrangler secret put ADMIN_TOKEN
 npx wrangler deploy
 ```
 
-Depois de publicar, configure o launcher com o endereço `wss://<endereço do Worker>/reports` em `-DIM2_BUG_REPORT_URL`. O CMake aceita somente `wss://.../reports` ou `ws://localhost|127.0.0.1:<porta>/reports`.
+After publishing, configure the launcher with the address `wss://<Worker address>/reports` in `-DIM2_BUG_REPORT_URL`. CMake accepts only `wss://.../reports` or `ws://localhost|127.0.0.1:<port>/reports`.
 
-`tools/worker.ps1 -Mode Check` valida `wrangler.toml` e o ponto de entrada sem executar nada. `-Mode DryRun` usa o wrangler local, o global ou `npx --no-install` (nunca baixa dependências) para `deploy --dry-run`, que só empacota; credenciais da Cloudflare são removidas do ambiente do processo. Sem wrangler, o DryRun falha e informa isso; a validação de arquivos não é apresentada como execução do Worker. `tools/test.ps1` roda o DryRun real quando há um wrangler instalado (no Worker ou global) e, sem ele, informa que não rodou, mantendo os testes com wrangler substituto.
+`tools/worker.ps1 -Mode Check` validates `wrangler.toml` and the entry point without running anything. `-Mode DryRun` uses the local wrangler, the global one or `npx --no-install` (never downloads dependencies) for `deploy --dry-run`, which only bundles; Cloudflare credentials are removed from the process environment. Without wrangler, DryRun fails and says so; file validation is not presented as running the Worker. `tools/test.ps1` runs the real DryRun when wrangler is installed (in the Worker or globally) and, without it, reports that it did not run, keeping the tests with a substitute wrangler.
 
-## Testes
+## Tests
 
-O estado pendente, a prévia por capabilities, o reinício após resposta perdida, o dump alterado e a política de endereço têm testes em `tests/bug_report_feedback_tests.cpp`. O serviço local de teste aceita `legacy=1` (responde como um serviço sem esquema 2) e `advance_ms` (adianta o relógio do serviço de teste para repor limites).
+The pending state, the capability-based preview, the restart after a lost response, the changed dump and the address policy are tested in `tests/bug_report_feedback_tests.cpp`. The local test service accepts `legacy=1` (answers like a service without schema 2) and `advance_ms` (advances the test service clock to refill limits).
 
-`.\tools\test.ps1 -Group BugReportFeedback` compila o alvo `iron_man_2_bug_report_feedback_group`, inicia o serviço local de teste (`server/iron-man-2-bug-reports/local/server.js`: o `ReportHub` real sobre SQLite em memória, somente em 127.0.0.1, porta livre, vida finita, encerrado ao final), executa os testes C++ com `IM2_TEST_REPORT_SERVICE` apontando para ele, a suíte Node completa do Worker e os testes de `tools/worker.ps1` com um wrangler substituto. Nada usa a rede, logs, dumps, recibos ou tokens reais.
+`.\tools\test.ps1 -Group BugReportFeedback` builds the `iron_man_2_bug_report_feedback_group` target, starts the local test service (`server/iron-man-2-bug-reports/local/server.js`: the real `ReportHub` on in-memory SQLite, only on 127.0.0.1, a free port, a finite lifetime, stopped at the end), runs the C++ tests with `IM2_TEST_REPORT_SERVICE` pointing to it, the Worker's full Node suite and the `tools/worker.ps1` tests with a substitute wrangler. Nothing uses the network or real logs, dumps, receipts or tokens.

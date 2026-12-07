@@ -1,0 +1,112 @@
+Lets the application turn the achievement unlocked notification on or off and set its heading, so a title
+shown in another language does not announce its achievements in English and a player can mute the notification.
+
+rex::ui::SetAchievementToastsEnabled and rex::ui::SetAchievementToastHeading are exported from rexui through
+the public header rex/ui/achievement_toast_text.h. The notification is on and reads "Achievement Unlocked" until
+the application calls them. A disabled notification is never queued; the unlock itself is recorded either way.
+The queue is bounded at eight notifications. Heading and switch follow Crackdown 0180-ui-achievement-toast-heading.
+
+diff --git a/include/rex/ui/achievement_toast_text.h b/include/rex/ui/achievement_toast_text.h
+new file mode 100644
+index 0000000..1278a57
+--- /dev/null
++++ b/include/rex/ui/achievement_toast_text.h
+@@ -0,0 +1,14 @@
++#pragma once
++#include <string_view>
++
++#include <rex/platform.h>
++
++namespace rex::ui {
++
++/** Sets the heading of the achievement unlocked notification; empty restores "Achievement Unlocked". */
++REX_UI_API void SetAchievementToastHeading(std::string_view heading);
++
++/** Turns the achievement unlocked notification on or off. An unlock is recorded either way. */
++REX_UI_API void SetAchievementToastsEnabled(bool enabled);
++
++}  // namespace rex::ui
+diff --git a/src/ui/overlay/achievement_toast.cpp b/src/ui/overlay/achievement_toast.cpp
+index f2923be..e178d6e 100644
+--- a/src/ui/overlay/achievement_toast.cpp
++++ b/src/ui/overlay/achievement_toast.cpp
+@@ -2,11 +2,41 @@
+ #include <imgui.h>
+ 
+ #include <algorithm>
++#include <atomic>
++#include <mutex>
++#include <string>
+ 
++#include <rex/ui/achievement_toast_text.h>
+ #include <rex/ui/style.h>
+ 
++#include "ui/overlay/achievement_toast_policy.h"
++
+ namespace rex::ui {
+ 
++namespace {
++
++constexpr char kDefaultHeading[] = "Achievement Unlocked";
++
++std::atomic<bool> g_toasts_enabled{true};
++std::mutex g_heading_mutex;
++std::string g_heading = kDefaultHeading;
++
++std::string Heading() {
++  std::lock_guard<std::mutex> lock(g_heading_mutex);
++  return g_heading;
++}
++
++}  // namespace
++
++void SetAchievementToastHeading(std::string_view heading) {
++  std::lock_guard<std::mutex> lock(g_heading_mutex);
++  g_heading = heading.empty() ? std::string(kDefaultHeading) : std::string(heading);
++}
++
++void SetAchievementToastsEnabled(bool enabled) {
++  g_toasts_enabled.store(enabled, std::memory_order_relaxed);
++}
++
+ AchievementToastDialog::AchievementToastDialog(const ModuleOverlayContext& context)
+     : AchievementNotificationDialog(context), icon_cache_(context.achievements) {}
+ 
+@@ -14,6 +44,9 @@ AchievementToastDialog::~AchievementToastDialog() {}
+ 
+ void AchievementToastDialog::Push(const Achievement& achievement) {
+   std::lock_guard<std::mutex> lock(mutex_);
++  if (!ShouldQueueAchievementToast(g_toasts_enabled.load(std::memory_order_relaxed), queue_.size())) {
++    return;
++  }
+   queue_.push_back({achievement, std::chrono::steady_clock::now()});
+ }
+ 
+@@ -81,7 +114,7 @@ bool AchievementToastDialog::Draw(ImGuiIO& io) {
+ 
+     ImGui::BeginGroup();
+     ImGui::PushStyleColor(ImGuiCol_Text, faded(s.title));
+-    ImGui::TextUnformatted("Achievement Unlocked");
++    ImGui::TextUnformatted(Heading().c_str());
+     ImGui::PopStyleColor();
+     ImGui::TextUnformatted(toast.achievement.label.c_str());
+     ImGui::SameLine();
+diff --git a/src/ui/overlay/achievement_toast_policy.h b/src/ui/overlay/achievement_toast_policy.h
+new file mode 100644
+index 0000000..d5950ef
+--- /dev/null
++++ b/src/ui/overlay/achievement_toast_policy.h
+@@ -0,0 +1,13 @@
++#pragma once
++#include <cstddef>
++
++namespace rex::ui {
++
++inline constexpr size_t kMaxQueuedAchievementToasts = 8;
++
++/** A notification is queued only while enabled, and never past the bound, so a burst cannot grow the queue. */
++constexpr bool ShouldQueueAchievementToast(bool enabled, size_t queued) {
++  return enabled && queued < kMaxQueuedAchievementToasts;
++}
++
++}  // namespace rex::ui

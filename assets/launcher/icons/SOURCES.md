@@ -17,10 +17,10 @@ go wherever the icon goes.
 `display.svg` is not CC0 and not public domain. License: https://creativecommons.org/licenses/by/
 
 Adapted for the launcher: renamed from `display-television-tv-screen-gadget-svgrepo-com.svg` and drawn scaled, in the
-sidebar's colours. The file's contents are unchanged.
+sidebar's colors. The file's contents are unchanged.
 
 `bug-report.svg` is under the MIT License; its notice is in `packaging/licenses/THIRD-PARTY-LICENSES.txt`. Adapted for the
-launcher: renamed from `bug-file-svgrepo-com.svg` and drawn scaled, in the sidebar's colours. The file's contents are
+launcher: renamed from `bug-file-svgrepo-com.svg` and drawn scaled, in the sidebar's colors. The file's contents are
 unchanged.
 
 ## CC0
@@ -37,4 +37,4 @@ CC0 asks for no attribution; the sources are kept for provenance.
 | `about.svg` | About | https://www.svgrepo.com/svg/486929/about | CC0 |
 
 The launcher draws these icons through `src/page_icons.cpp`; the SVGs are embedded in the executable and tinted with the
-sidebar's text colours, so the same file works for the selected and unselected rows.
+sidebar's text colors, so the same file works for the selected and unselected rows.

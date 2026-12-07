@@ -5,6 +5,7 @@
 . (Join-Path $script:Tools '_test_runner.ps1')
 . (Join-Path $script:Tools 'check-guest-symbols.ps1')
 . (Join-Path $script:Tools 'check-cpu-baseline.ps1')
+. (Join-Path $script:Tools 'rexruntime-patch.ps1')
 
 $shell = (Get-Process -Id $PID).Path
 
@@ -114,15 +115,46 @@ if (Test-Path -LiteralPath (Join-Path $generated 'sources.cmake') -PathType Leaf
 # ---- the installed runtime, read-only
 $objdump = Get-LlvmTool 'llvm-objdump'
 $bin = Join-Path $script:Root 'tools\rexglue\win-amd64\bin'
-foreach ($name in 'rexruntimerd.dll', 'rexgpu-xenosrd.dll') {
-    $path = Join-Path $bin $name
-    if (-not $objdump -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+# SDL3 picks its own SIMD paths from CPUID, which the scan cannot attribute; every ReXGlue module is scanned.
+$scanned = @(Get-RuntimeDllNames 'RelWithDebInfo' | Where-Object { $_ -like 'rex*' })
+Assert-Check ($scanned.Count -gt 0 -and $scanned -notcontains 'rexruntimerd.dll') "the scan covers the modules of the active runtime: $($scanned -join ', ')"
+$queue = [System.Collections.Generic.Queue[string]]::new()
+foreach ($name in $scanned) {
+    if (-not $objdump -or -not (Test-Path -LiteralPath (Join-Path $bin $name) -PathType Leaf)) {
         Write-Host "NOT RUN: $name or llvm-objdump is not available, so the instruction baseline of the installed runtime was not scanned."
-        continue
+    } else { $queue.Enqueue($name) }
+}
+$workers = if ($env:IM2_BUILD_JOBS -match '^\d+$') { [Math]::Max(1, [Math]::Min(4, [int]$env:IM2_BUILD_JOBS)) } else { 2 }
+$running = [System.Collections.Generic.List[object]]::new()
+try {
+    while ($queue.Count -or $running.Count) {
+        while ($queue.Count -and $running.Count -lt $workers) {
+            $name = $queue.Dequeue()
+            $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $script:Tools 'check-cpu-baseline.ps1'), '-Binary', (Join-Path $bin $name), '-Strict', '-TimeoutSeconds', '120')
+            $running.Add([pscustomobject]@{ Name = $name; Stream = (Start-Streamed $shell $arguments $script:Root); Clock = [Diagnostics.Stopwatch]::StartNew() })
+        }
+        foreach ($scan in @($running)) {
+            $stream = $scan.Stream
+            $timedOut = $scan.Clock.Elapsed.TotalSeconds -ge 150
+            $done = -not $stream.Process -or -not (Read-Streamed $stream $null) -or $timedOut
+            if (-not $done) { continue }
+            $code = -1
+            if ($stream.Process) {
+                if ($timedOut -or -not $stream.Process.WaitForExit(5000)) { $timedOut = $true; Stop-ProcessTree $stream.Process }
+                else { $stream.Process.WaitForExit(); $code = $stream.Process.ExitCode }
+                [void]$script:LiveStreams.Remove($stream)
+                $stream.Process.Dispose()
+            }
+            [void]$running.Remove($scan)
+            $output = $stream.Lines -join "`n"
+            Assert-Check ($code -eq 0 -and -not $timedOut) "$($scan.Name) holds no AVX-class instruction outside CPU-dispatched library code: $(($stream.Lines | Select-Object -Last 4) -join ' | ')"
+            Assert-Check ($output -match ': 0 instruction\(s\) above' -or $output -match 'in CPU-dispatched standard library code') "$($scan.Name): any hits were attributed to functions through its symbols"
+        }
+        $pending = @($running | ForEach-Object { $_.Stream.Pending } | Where-Object { $_ })
+        if ($pending.Count) { $null = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$pending, 250) }
     }
-    $run = Invoke-Streamed $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $script:Tools 'check-cpu-baseline.ps1'), '-Binary', $path, '-Strict', '-TimeoutSeconds', '120') $script:Root 150
-    Assert-Check ($run.ExitCode -eq 0 -and -not $run.TimedOut) "$name holds no AVX-class instruction outside CPU-dispatched library code: $(($run.Lines | Select-Object -Last 4) -join ' | ')"
-    Assert-Check ($run.Output -match 'in CPU-dispatched standard library code') "${name}: the hits were attributed to functions through its symbols"
+} finally {
+    Stop-LiveStreams
 }
 
 Complete-Tests 'codegen_cpu_gate_tests'

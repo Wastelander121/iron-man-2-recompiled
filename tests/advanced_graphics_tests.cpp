@@ -410,14 +410,14 @@ void TestMsaaAndRenderTargetPath() {
 
   // The SDK paths this mirrors, from the source the runtime is built from.
   const fs::path sdk(IM2_SDK_SOURCE_DIR);
-  const std::string d3d12_cache = ReadText(sdk / "src/graphics/d3d12/render_target_cache.cpp");
-  const std::string vulkan_cache = ReadText(sdk / "src/graphics/vulkan/render_target_cache.cpp");
+  const std::string d3d12_cache = ReadText(sdk / "src/gpu/xenos/d3d12/render_target_cache.cpp");
+  const std::string vulkan_cache = ReadText(sdk / "src/gpu/xenos/vulkan/render_target_cache.cpp");
   EXPECT(!d3d12_cache.empty() && !vulkan_cache.empty());
-  EXPECT(Has(d3d12_cache, "REXCVAR_GET(render_target_path_d3d12) == \"rtv\""));
-  EXPECT(Has(d3d12_cache, "REXCVAR_GET(render_target_path_d3d12) == \"rov\""));
-  EXPECT(Has(d3d12_cache, "provider.GetAdapterVendorID() == ui::GraphicsProvider::GpuVendorID::kIntel"));
-  EXPECT(Has(d3d12_cache, "path_ == Path::kPixelShaderInterlock && !provider.AreRasterizerOrderedViewsSupported()"));
-  EXPECT(Has(vulkan_cache, "REXCVAR_GET(render_target_path_vulkan) == \"fsi\""));
+  EXPECT(Has(d3d12_cache, "GetD3D12Settings().render_target_path.Get() == \"rtv\""));
+  EXPECT(Has(d3d12_cache, "GetD3D12Settings().render_target_path.Get() == \"rov\""));
+  EXPECT(Has(d3d12_cache, "provider.GetAdapterVendorID() == gpu::GraphicsProvider::GPUVendorID::kIntel"));
+  EXPECT(Has(d3d12_cache, "path_ == Path::kPixelShaderInterlock && !provider.IsRasterizerOrderedViewSupported()"));
+  EXPECT(Has(vulkan_cache, "GetVulkanSettings().render_target_path.Get() == \"fsi\""));
   EXPECT(Has(vulkan_cache, "shared_memory_binding_count < device_properties.maxPerStageDescriptorStorageBuffers"));
 
   // The host reads the capability through the same conditions without creating a device in a test.
@@ -429,15 +429,15 @@ void TestMsaaAndRenderTargetPath() {
 
 void TestConfiguration() {
   const fs::path repo(IM2_REPO_ROOT);
-  const std::string settings = ReadText(repo / "src/settings.cpp");
+  const std::string settings = ReadText(repo / "src/settings.cpp") + ReadText(repo / "src/app_settings.h");
   const std::string pages = ReadText(repo / "src/launcher_pages.cpp");
   const std::string host = ReadText(repo / "src/launcher_host.cpp");
   const std::string pt = ReadText(repo / "src/localization/pt_br_ui_text.cpp");
   EXPECT(!settings.empty() && !pages.empty() && !host.empty() && !pt.empty());
 
   // Defaults: no upscaler, the method's own sharpness.
-  EXPECT(Has(settings, "REXCVAR_DEFINE_STRING(iron_man_2_upscaler, \"off\""));
-  EXPECT(Has(settings, "REXCVAR_DEFINE_INT32(iron_man_2_upscaler_sharpness, -1"));
+  EXPECT(Has(settings, "REX_SETTING(std::string, upscaler, \"off\""));
+  EXPECT(Has(settings, "REX_SETTING(rex::i32, upscaler_sharpness, -1"));
   EXPECT(std::string(kUpscalerSetting) == "iron_man_2_upscaler");
   EXPECT(std::string(kUpscalerSharpnessSetting) == "iron_man_2_upscaler_sharpness");
 
@@ -530,17 +530,16 @@ void TestPatchContents() {
   const fs::path patches(IM2_PATCH_DIR);
   const std::string shared = ReadText(patches / "0201-presenter-spatial-upscalers.patch");
   const std::string d3d12 = ReadText(patches / "0202-d3d12-presenter-spatial-upscalers.windows.patch");
-  const std::string vulkan = ReadText(patches / "0203-vulkan-presenter-spatial-upscalers.linux.patch");
+  const std::string vulkan = ReadText(patches / "0203-vulkan-presenter-spatial-upscalers.patch");
   const std::string nis = ReadText(patches / "0204-d3d12-presenter-nvidia-image-scaling.windows.patch");
   EXPECT(!shared.empty() && !d3d12.empty() && !vulkan.empty() && !nis.empty());
 
   // present_effect accepts the spatial methods only; temporal values stay out of every platform's list.
-  EXPECT(Has(shared, "+    .allowed({\"bilinear\", \"cas\", \"fsr\"})"));
-  EXPECT(Has(nis, "+    .allowed({\"bilinear\", \"cas\", \"fsr\", \"nis\"})"));
-  EXPECT(!Has(shared, "\"nis\"") && !Has(vulkan, "\"nis\"") && !Has(vulkan, "kNis") && !Has(vulkan, "NVScaler"));
+  EXPECT(Has(shared, "+              Allowed(\"bilinear\", \"cas\", \"fsr\", \"nis\"), kRequiresRestart);"));
+  EXPECT(Has(vulkan, "nis is Direct3D 12 only and uses fsr"));
+  EXPECT(!Has(vulkan, "NVScaler") && !Has(vulkan, "NVSharpen") && !Has(vulkan, "\"nis\""));
   EXPECT(!Has(shared, "dlss") && !Has(d3d12, "dlss") && !Has(vulkan, "dlss") && !Has(nis, "dlss"));
-  EXPECT(Has(shared, "   static constexpr size_t kMaxGuestOutputPaintEffects =\n       GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax + 2;"));
-  EXPECT(Has(shared, "-  static constexpr size_t kMaxGuestOutputPaintEffects = 1;"));
+  EXPECT(Has(shared, "+  static constexpr size_t kMaxGuestOutputPaintEffects =\n+      GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax + 2;"));
   EXPECT(kMaxChainPasses == 6 && kMaxFsrPasses == 4);
 
   // The pass chain is logged by the shared presenter code, from both renderers and only when its shape changes.
@@ -555,11 +554,11 @@ void TestPatchContents() {
   EXPECT(Has(nis, "std::swap(barrier_source.Transition.StateBefore, barrier_source.Transition.StateAfter);"));
   EXPECT(Has(nis, "(nis_output_size.first + kNisBlockWidth - 1) / kNisBlockWidth"));
   EXPECT(Has(nis, "(nis_output_size.second + nis_block_height - 1) / nis_block_height"));
-  EXPECT(Has(nis, "kViewCount = kViewIndexGuestOutputIntermediate0Uav + kMaxGuestOutputPaintEffects - 1,"));
-  EXPECT(Count(nis, "DiscardResource") == 0 || Has(nis, "if (!use_temporal_upscaler && !use_nis) {"));
-  EXPECT(Has(nis, "+constexpr uint32_t kNisBlockWidth = 32;"));
-  EXPECT(Has(nis, "+constexpr uint32_t kNisScaleBlockHeight = 24;"));
-  EXPECT(Has(nis, "+constexpr uint32_t kNisSharpenBlockHeight = 32;"));
+  EXPECT(Has(nis, "kViewCount = kViewIndexGuestOutputIntermediate0UAV + kMaxGuestOutputPaintEffects - 1,"));
+  EXPECT(Count(nis, "DiscardResource") == 0 || Has(nis, "+          if (!use_nis) {"));
+  EXPECT(Has(nis, "+constexpr u32 kNisBlockWidth = 32;"));
+  EXPECT(Has(nis, "+constexpr u32 kNisScaleBlockHeight = 24;"));
+  EXPECT(Has(nis, "+constexpr u32 kNisSharpenBlockHeight = 32;"));
 
   // The presenter's shaders are not guest shaders: nothing here touches the shader or pipeline cache files.
   for (const std::string* patch : {&shared, &d3d12, &vulkan, &nis}) {
@@ -567,7 +566,7 @@ void TestPatchContents() {
   }
 
   // NIS ships with its license, and the files are the SDK's.
-  EXPECT(Has(nis, "+++ b/src/ui/shaders/nis/LICENSE.txt"));
+  EXPECT(Has(nis, "+++ b/src/gpu/xenos/host/shaders/nis/LICENSE.txt"));
   EXPECT(Has(nis, "Permission is hereby granted, free of charge"));
 
   // The series: shared first, then one half per renderer, Windows NIS last.
@@ -579,7 +578,7 @@ void TestPatchContents() {
   const auto last = names.size();
   EXPECT(size_t(position("0201-presenter-spatial-upscalers.patch")) < last);
   EXPECT(position("0201-presenter-spatial-upscalers.patch") < position("0202-d3d12-presenter-spatial-upscalers.windows.patch"));
-  EXPECT(position("0201-presenter-spatial-upscalers.patch") < position("0203-vulkan-presenter-spatial-upscalers.linux.patch"));
+  EXPECT(position("0201-presenter-spatial-upscalers.patch") < position("0203-vulkan-presenter-spatial-upscalers.patch"));
   EXPECT(position("0202-d3d12-presenter-spatial-upscalers.windows.patch") < position("0204-d3d12-presenter-nvidia-image-scaling.windows.patch"));
   EXPECT(names.back() == "0204-d3d12-presenter-nvidia-image-scaling.windows.patch");
 }
@@ -619,14 +618,14 @@ void TestShaderBytecode() {
   const std::string nis = ReadText(patches / "0204-d3d12-presenter-nvidia-image-scaling.windows.patch");
   for (const char* name : {"guest_output_nis_scale_cs", "guest_output_nis_sharpen_cs"}) {
     const std::string header =
-        NewFileFromPatch(nis, std::string("src/ui/shaders/bytecode/d3d12_5_1/") + name + ".h");
-    EXPECT(Has(header, std::string("const BYTE ") + name + "[] = {"));
+        NewFileFromPatch(nis, std::string("src/gpu/xenos/host/shaders/bytecode/d3d12_5_1/") + name + ".h");
+    EXPECT(Has(header, std::string("const BYTE ") + (std::string(name) == "guest_output_nis_scale_cs" ? "kGuestOutputNisScaleCS" : "kGuestOutputNisSharpenCS") + "[] = {"));
     EXPECT(IsDxbc(header));
     EXPECT(header.size() > 2000);
   }
 
   // FSR 1 and CAS come with the SDK for both renderers; they are what the patched runtime is built from.
-  const fs::path shaders = fs::path(IM2_SDK_SOURCE_DIR) / "src/ui/shaders";
+  const fs::path shaders = fs::path(IM2_SDK_SOURCE_DIR) / "src/gpu/xenos/host/shaders";
   for (const char* name : {"guest_output_ffx_fsr_easu_ps", "guest_output_ffx_fsr_rcas_ps", "guest_output_ffx_fsr_rcas_dither_ps",
                            "guest_output_ffx_cas_sharpen_ps", "guest_output_ffx_cas_sharpen_dither_ps",
                            "guest_output_ffx_cas_resample_ps", "guest_output_ffx_cas_resample_dither_ps"}) {
@@ -705,7 +704,7 @@ void TestOfflineShaderCompile() {
   EXPECT(temp.ok());
   if (!temp.ok()) return;
   for (const char* file : {"guest_output_nis.cs.hlsl", "nis/NIS_Config.h", "nis/NIS_Scaler.h", "nis/nis_coefficients.hlsli"}) {
-    const std::string text = NewFileFromPatch(patch, std::string("src/ui/shaders/") + file);
+    const std::string text = NewFileFromPatch(patch, std::string("src/gpu/xenos/host/shaders/") + file);
     EXPECT(!text.empty());
     EXPECT(isolation::WriteText(temp, temp.Child(file), text));
   }
@@ -737,30 +736,31 @@ void TestPreparedLinuxTree() {
     return;
   }
   const fs::path tree(root);
-  const std::string presenter = ReadText(tree / "src/ui/presenter.cpp");
-  const std::string vulkan = ReadText(tree / "src/ui/vulkan/vulkan_presenter.cpp");
-  const std::string flags = ReadText(tree / "include/rex/ui/flags.h");
+  const std::string presenter = ReadText(tree / "src/gpu/xenos/host/presenter.cpp");
+  const std::string vulkan = ReadText(tree / "src/gpu/xenos/host/vulkan/vulkan_presenter.cpp");
+  const std::string flags = ReadText(tree / "src/gpu/xenos/xenos_settings.h");
   EXPECT(!presenter.empty() && !vulkan.empty() && !flags.empty());
-  EXPECT(Has(presenter, ".allowed({\"bilinear\", \"cas\", \"fsr\"})"));
-  EXPECT(!Has(presenter, "\"nis\"") && !Has(presenter, "kNis") && !Has(vulkan, "kNis") && !Has(flags, "present_nis_sharpness"));
+  EXPECT(Has(flags, "Allowed(\"bilinear\", \"cas\", \"fsr\", \"nis\")"));
+  EXPECT(!Has(vulkan, "NVScaler") && !Has(vulkan, "NVSharpen") && !Has(vulkan, "guest_output_nis"));
+  EXPECT(!fs::exists(tree / "src/gpu/xenos/host/shaders/nis/NIS_Scaler.h"));
   EXPECT(Has(vulkan, "guest_output_ffx_fsr_easu_ps.h"));
   EXPECT(Has(vulkan, "LogGuestOutputPaintFlow(guest_output_flow, paint_context_.swapchain_extent.width,"));
-  EXPECT(Count(presenter, "REXCVAR_DEFINE_STRING(present_effect") == 2);
-  EXPECT(!fs::exists(tree / "src/ui/shaders/nis"));
+  EXPECT(Count(ReadText(tree / "src/gpu/xenos/xenos_settings.h"), "REX_SETTING(std::string, present_effect") == 1);
+  EXPECT(!fs::exists(tree / "src/gpu/xenos/host/shaders/nis"));
 }
 
 void TestPreparedWindowsTree() {
   const fs::path tree(IM2_SDK_SOURCE_DIR);
-  const std::string presenter = ReadText(tree / "src/ui/presenter.cpp");
-  const std::string d3d12 = ReadText(tree / "src/ui/d3d12/d3d12_presenter.cpp");
+  const std::string presenter = ReadText(tree / "src/gpu/xenos/host/presenter.cpp");
+  const std::string d3d12 = ReadText(tree / "src/gpu/xenos/host/d3d12/d3d12_presenter.cpp");
   EXPECT(!presenter.empty() && !d3d12.empty());
-  EXPECT(Has(presenter, ".allowed({\"bilinear\", \"cas\", \"fsr\", \"nis\"})"));
+  EXPECT(Has(ReadText(tree / "src/gpu/xenos/xenos_settings.h"), "Allowed(\"bilinear\", \"cas\", \"fsr\", \"nis\")"));
   EXPECT(Has(presenter, "void Presenter::LogGuestOutputPaintFlow("));
   EXPECT(Has(d3d12, "guest_output_nis_scale_cs.h"));
   EXPECT(Has(d3d12, "nis_root_signature_"));
-  EXPECT(fs::exists(tree / "src/ui/shaders/nis/NIS_Scaler.h"));
-  EXPECT(fs::exists(tree / "src/ui/shaders/nis/LICENSE.txt"));
-  EXPECT(Count(presenter, "REXCVAR_DEFINE_STRING(present_effect") == 2);
+  EXPECT(fs::exists(tree / "src/gpu/xenos/host/shaders/nis/NIS_Scaler.h"));
+  EXPECT(fs::exists(tree / "src/gpu/xenos/host/shaders/nis/LICENSE.txt"));
+  EXPECT(Count(ReadText(tree / "src/gpu/xenos/xenos_settings.h"), "REX_SETTING(std::string, present_effect") == 1);
 }
 
 void TestLicenses() {

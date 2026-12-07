@@ -1,7 +1,6 @@
 # PowerPC instruction tests: SDK and IM2 assembly fixtures pass through the installed rexglue recompiler
 # (recompile-tests), the same code generator that produces the guest sources.
 
-set(IM2_SDK_SOURCE_DIR "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-src")
 set(_ppc_tools "${IM2_SDK_SOURCE_DIR}/tools/binutils")
 if(WIN32)
     set(_ppc_exe ".exe")
@@ -66,12 +65,14 @@ foreach(_fixture IN LISTS _ppc_fixtures)
 endforeach()
 file(MAKE_DIRECTORY "${_ppc_dir}/obj" "${_ppc_dir}/bin" "${_ppc_dir}/generated")
 
-set(_ppc_generated
-    "${_ppc_dir}/generated/ppc_test_functions.cpp"
-    "${_ppc_dir}/generated/ppc_test_cases.cpp")
+set(_ppc_case_files 8)
+set(_ppc_generated "${_ppc_dir}/generated/ppc_test_functions.cpp")
+foreach(_index RANGE 0 7)
+    list(APPEND _ppc_generated "${_ppc_dir}/generated/ppc_test_cases_${_index}.cpp")
+endforeach()
 add_custom_command(OUTPUT ${_ppc_generated} "${_ppc_dir}/generated/ppc_test_decls.h" "${_ppc_dir}/generated/ppc_config.h"
     COMMAND "${_ppc_recompiler}" recompile-tests "--output=${_ppc_dir}/generated"
-        "--bin-dir=${_ppc_dir}/bin" "--asm-dir=${_ppc_dir}/asm"
+        "--bin-dir=${_ppc_dir}/bin" "--asm-dir=${_ppc_dir}/asm" "--case-files=${_ppc_case_files}"
     DEPENDS ${_ppc_outputs} "${_ppc_recompiler}" VERBATIM)
 
 if(NOT TARGET Catch2::Catch2WithMain)
@@ -80,7 +81,7 @@ endif()
 
 add_executable(iron_man_2_ppc_instruction_tests ${_ppc_generated})
 target_include_directories(iron_man_2_ppc_instruction_tests PRIVATE "${_ppc_dir}/generated")
-target_link_libraries(iron_man_2_ppc_instruction_tests PRIVATE rex::runtime Catch2::Catch2WithMain)
+target_link_libraries(iron_man_2_ppc_instruction_tests PRIVATE im2::sdk Catch2::Catch2WithMain)
 target_compile_options(iron_man_2_ppc_instruction_tests PRIVATE
     -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS
     -msse4.1 -mssse3)

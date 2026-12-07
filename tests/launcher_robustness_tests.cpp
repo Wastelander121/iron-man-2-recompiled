@@ -22,14 +22,14 @@
 #include <thread>
 #include <vector>
 
-#include <rex/ui/ui_frame_pacing.h>
-
 #include "display_changes.h"
 #include "dpi.h"
 #include "graphics_adapters.h"
 #include "graphics_detection.h"
 #include "graphics_failure.h"
 #include "launcher_frame_rate.h"
+#include "launcher_pacing.h"
+#include "launcher_startup.h"
 #include "lifecycle.h"
 #include "play_gate.h"
 #include "retained_resources.h"
@@ -43,12 +43,6 @@
 
 namespace fs = std::filesystem;
 using namespace iron_man_2;
-using rex::ui::DeferredWindowShow;
-using rex::ui::kUINsPerMs;
-using rex::ui::kUINsPerSecond;
-using rex::ui::UIFramePacer;
-using rex::ui::UIFrameTimes;
-using rex::ui::UILoopMonitor;
 
 namespace {
 
@@ -81,116 +75,79 @@ std::string_view Between(std::string_view text, std::string_view from, std::stri
   return text.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
 }
 
-constexpr int64_t kFrame60 = kUINsPerSecond / 60;
-
-// The presenter's paint: due at the pacer's deadline, drawn at the next vertical blank of a `refresh_hz` display, and
-// back from the present `present_ns` later. Returns the frames drawn in `seconds`.
-struct PaintRun {
-  int frames = 0;
-  int64_t min_gap = INT64_MAX;
-};
-
-PaintRun RunPaced(double refresh_hz, double seconds, int64_t present_ns = 0) {
-  UIFramePacer pacer;
-  const bool paced = rex::ui::UIFrameLimitNeedsPacing(kLauncherFrameRate, refresh_hz);
-  pacer.SetInterval(paced ? rex::ui::UIFrameIntervalNs(kLauncherFrameRate) : 0);
-  const double vblank = double(kUINsPerSecond) / refresh_hz;
-  const auto next_vblank = [vblank](int64_t t) { return int64_t(std::ceil(double(t) / vblank) * vblank); };
-  PaintRun run;
-  int64_t due = 0;
-  int64_t last = -1;
-  int64_t presented = 0;
-  const int64_t end = int64_t(seconds * double(kUINsPerSecond));
-  while (true) {
-    const int64_t drawn = next_vblank(std::max(due, presented));
-    if (drawn >= end) {
-      break;
-    }
-    ++run.frames;
-    if (last >= 0) {
-      run.min_gap = std::min(run.min_gap, drawn - last);
-    }
-    last = drawn;
-    presented = drawn + present_ns;
-    // Unpaced, the repaint is requested at once and the next vertical blank paces it.
-    due = paced ? pacer.FramePresented(presented) : presented + 1;
-  }
-  return run;
-}
+constexpr int64_t kFrame60 = kLauncherFrameNs;
 
 void TestFramePacing() {
-  std::printf("60 Hz launcher pacing on 60-240 Hz displays\n");
-  EXPECT(rex::ui::UIFrameIntervalNs(60) == kFrame60);
-  EXPECT(rex::ui::UIFrameIntervalNs(0) == 0);
-  EXPECT(!rex::ui::UIFrameLimitNeedsPacing(0, 240.0));
-  EXPECT(!rex::ui::UIFrameLimitNeedsPacing(60, 60.0));
-  EXPECT(rex::ui::UIFrameLimitNeedsPacing(60, 0.0));
-  for (const double refresh : {60.0, 120.0, 144.0, 165.0, 240.0}) {
-    const PaintRun run = RunPaced(refresh, 10.0);
-    EXPECT(run.frames >= 590 && run.frames <= 602);
-    EXPECT(run.min_gap >= int64_t(double(kUINsPerSecond) / refresh) - 1);
-  }
-  // A present that blocks past the next slot keeps the grid; one slower than a frame limits the rate itself.
-  for (const double refresh : {120.0, 144.0, 165.0, 240.0}) {
-    for (const int64_t present : {int64_t(0), 100 * int64_t(1000), 12 * kUINsPerMs}) {
-      const PaintRun run = RunPaced(refresh, 10.0, present);
-      EXPECT(run.frames >= 590 && run.frames <= 602);
+  std::printf("60 Hz launcher pacing on 60-360 Hz displays\n");
+  for (const int display_hz : {60, 120, 144, 165, 240, 360}) {
+    LauncherFramePacer pacer;
+    const int64_t step_ns = kLauncherNsPerSecond / display_hz;
+    int draws = 0;
+    for (int64_t t = 0; t < kLauncherNsPerSecond; t += step_ns) {
+      const LauncherFrameWait wait = pacer.Next(t);
+      if (wait.draw) {
+        ++draws;
+      } else {
+        EXPECT(wait.wait_ns > 0 && wait.wait_ns <= kFrame60);
+      }
     }
+    EXPECT(draws >= 58 && draws <= 61);
   }
-  const PaintRun slow = RunPaced(144.0, 10.0, 20 * kUINsPerMs);
-  EXPECT(slow.frames >= 340 && slow.frames <= 500 && slow.min_gap >= 20 * kUINsPerMs);
 
   std::printf("absolute deadlines without drift\n");
-  UIFramePacer pacer;
-  pacer.SetInterval(kFrame60);
-  const int64_t start = 1'000 * kUINsPerSecond;
-  int64_t deadline = pacer.FramePresented(start);
-  EXPECT(deadline == start + kFrame60);
-  for (int i = 2; i <= 100'000; ++i) {
-    deadline = pacer.FramePresented(deadline + (i % 7) * 1000);
+  LauncherFramePacer drift;
+  int64_t now = 1'000 * kLauncherNsPerSecond;
+  EXPECT(drift.Next(now).draw);
+  int64_t draws = 0;
+  for (int i = 0; i < 100'000; ++i) {
+    now += kFrame60 / 4;
+    const LauncherFrameWait wait = drift.Next(now);
+    draws += wait.draw ? 1 : 0;
+    EXPECT(wait.draw || (wait.wait_ns > 0 && wait.wait_ns <= kFrame60));
   }
-  EXPECT(deadline == start + 100'000 * kFrame60);
+  EXPECT(draws >= 24'990 && draws <= 25'010);
 
   std::printf("stalls of 100, 250 and 500 ms recover without a burst\n");
-  for (const int64_t stall : {100 * kUINsPerMs, 250 * kUINsPerMs, 500 * kUINsPerMs}) {
-    UIFramePacer stalled;
-    stalled.SetInterval(kFrame60);
-    int64_t now = 0;
-    int64_t due = stalled.FramePresented(now);
-    now = due + stall;
-    due = stalled.FramePresented(now);
-    EXPECT(due == now + kFrame60);
-    for (int i = 0; i < 10; ++i) {
-      const int64_t next = stalled.FramePresented(due);
-      EXPECT(next - due == kFrame60);
-      due = next;
-    }
+  for (const int64_t stall : {100 * kLauncherNsPerMs, 250 * kLauncherNsPerMs, 500 * kLauncherNsPerMs}) {
+    LauncherFramePacer stalled;
+    EXPECT(stalled.Next(0).draw);
+    const int64_t resumed = stall;
+    EXPECT(stalled.Next(resumed).draw);
+    const LauncherFrameWait after = stalled.Next(resumed + kLauncherNsPerMs);
+    EXPECT(!after.draw && after.wait_ns >= kFrame60 - 2 * kLauncherNsPerMs);
   }
+  LauncherFramePacer five_seconds;
+  EXPECT(five_seconds.Next(0).draw && !five_seconds.Next(5 * kLauncherNsPerMs).draw);
+  EXPECT(five_seconds.Next(5 * kLauncherNsPerSecond).draw);
+  EXPECT(!five_seconds.Next(5 * kLauncherNsPerSecond + kLauncherNsPerMs).draw);
 
-  std::printf("no busy wait, clock steps and early paints\n");
-  UIFramePacer checked;
-  checked.SetInterval(kFrame60);
-  int64_t now = 5 * kUINsPerSecond;
-  for (int i = 0; i < 2000; ++i) {
-    const int64_t due = checked.FramePresented(now);
-    EXPECT(due > now - kFrame60 && due - now <= 2 * kFrame60);
-    now += (i % 3 == 0) ? kFrame60 / 4 : (i % 5 == 0 ? -3 * kUINsPerSecond : kFrame60 + 777);
-  }
-  UIFramePacer unlimited;
-  EXPECT(unlimited.FramePresented(42) == 42);
+  std::printf("clock steps, wake-up and shutdown\n");
+  LauncherFramePacer stepped;
+  EXPECT(stepped.Next(10 * kLauncherNsPerSecond).draw);
+  EXPECT(stepped.Next(2 * kLauncherNsPerSecond).draw);
+  const LauncherFrameWait back = stepped.Next(2 * kLauncherNsPerSecond + 5 * kLauncherNsPerMs);
+  EXPECT(!back.draw && back.wait_ns <= kFrame60);
+  LauncherFramePacer woken;
+  EXPECT(woken.Next(0).draw && !woken.Next(2 * kLauncherNsPerMs).draw);
+  woken.WakeUp();
+  EXPECT(woken.Next(3 * kLauncherNsPerMs).draw && !woken.Next(4 * kLauncherNsPerMs).draw);
+  woken.RequestShutdown();
+  EXPECT(woken.Next(5 * kLauncherNsPerMs).draw && woken.shutdown_requested());
+  woken.Reset();
+  EXPECT(!woken.shutdown_requested() && woken.Next(6 * kLauncherNsPerMs).draw);
 
-  std::printf("minimized: 4 Hz, restore starts a new 60 Hz grid\n");
-  UIFramePacer hidden;
-  hidden.SetInterval(rex::ui::kUIHiddenFrameIntervalNs);
-  int frames = 0;
-  for (int64_t t = 0, due = 0; t < 10 * kUINsPerSecond; t = due) {
-    due = hidden.FramePresented(t);
-    ++frames;
-  }
-  EXPECT(frames >= 39 && frames <= 41);
-  const int64_t restored = 20 * kUINsPerSecond;
-  hidden.SetInterval(kFrame60);
-  EXPECT(hidden.FramePresented(restored) == restored + kFrame60);
+  std::printf("minimized and occluded windows build nothing and poll slowly\n");
+  const auto visible = EvaluateLauncherIdle({true, false, false, true, false, false});
+  EXPECT(visible.build_ui && visible.present && visible.poll_controllers && visible.frame_interval_ns == kFrame60);
+  const auto unfocused = EvaluateLauncherIdle({true, false, false, false, false, false});
+  EXPECT(unfocused.build_ui && unfocused.present && !unfocused.poll_controllers && unfocused.poll_background);
+  const auto minimized = EvaluateLauncherIdle({true, true, false, false, true, false});
+  EXPECT(!minimized.build_ui && !minimized.present && !minimized.poll_controllers && minimized.poll_background);
+  EXPECT(minimized.frame_interval_ns == kLauncherMinimizedIntervalNs);
+  const auto occluded = EvaluateLauncherIdle({true, false, true, false, false, false});
+  EXPECT(!occluded.build_ui && !occluded.present && occluded.frame_interval_ns == kLauncherOccludedIntervalNs);
+  const auto shutdown = EvaluateLauncherIdle({true, true, false, false, true, true});
+  EXPECT(!shutdown.build_ui && !shutdown.present && shutdown.frame_interval_ns == 0);
 
   std::printf("idle launcher: 20 Hz after 10 s without input, 60 Hz at once on input\n");
   LauncherFrameRate rate;
@@ -205,16 +162,17 @@ void TestFramePacing() {
 
 void TestLoopDiagnostics() {
   std::printf("build, submit, present, wait and UI thread CPU samples\n");
-  UILoopMonitor monitor(60);
+  LauncherLoopMonitor monitor;
   int64_t now = 0;
   int64_t cpu = 0;
   int lines = 0;
-  std::optional<rex::ui::UILoopSample> first;
+  std::optional<LauncherLoopSample> first;
   for (int frame = 0; frame < 60 * 60; ++frame) {
     now += kFrame60;
-    cpu += 2 * kUINsPerMs;
-    monitor.Waited(3 * kUINsPerMs);
-    const auto sample = monitor.FramePresented(now, {kUINsPerMs, kUINsPerMs / 2, 4 * kUINsPerMs}, cpu);
+    cpu += 2 * kLauncherNsPerMs;
+    monitor.RecordWait(3 * kLauncherNsPerMs);
+    const auto sample =
+        monitor.RecordFrame(now, {kLauncherNsPerMs, kLauncherNsPerMs / 2, 4 * kLauncherNsPerMs}, cpu);
     if (!sample) {
       continue;
     }
@@ -226,168 +184,136 @@ void TestLoopDiagnostics() {
   EXPECT(first.has_value());
   if (first) {
     EXPECT(std::abs(first->hz - 60.0) < 0.5);
-    EXPECT(first->total.build_ns == first->frames * kUINsPerMs);
-    EXPECT(first->total.submit_ns == first->frames * (kUINsPerMs / 2));
-    EXPECT(first->total.present_ns == first->frames * 4 * kUINsPerMs);
-    EXPECT(first->cpu_pct == 12);
+    EXPECT(first->total.build_ns == first->frames * kLauncherNsPerMs);
+    EXPECT(first->total.submit_ns == first->frames * (kLauncherNsPerMs / 2));
+    EXPECT(first->total.present_ns == first->frames * 4 * kLauncherNsPerMs);
+    EXPECT(first->ui_thread_cpu_pct == 12);
     EXPECT(first->wait_ns > 0 && first->wait_ns < first->elapsed_ns);
     EXPECT(!first->excessive_rate && !first->present_stall);
-    const std::string line = rex::ui::UILoopSampleLine("d3d12", *first);
-    EXPECT(Has(line, "renderer=d3d12") && Has(line, "avg_build_ms=1.00") && Has(line, "avg_submit_ms=0.50") &&
-           Has(line, "avg_present_ms=4.00") && Has(line, "ui_thread_cpu_pct=12"));
+    const std::string line = FormatLauncherLoopSample("d3d12", *first);
+    EXPECT(Has(line, "backend=d3d12") && Has(line, "avg_build_ms=1.00") && Has(line, "avg_submit_ms=0.50") &&
+           Has(line, "avg_present_ms=4.00") && Has(line, "ui_cpu_pct=12"));
   }
   EXPECT(lines == 1);
 
   std::printf("excessive rate and present stalls are reported once\n");
-  UILoopMonitor fast(60);
+  LauncherLoopMonitor fast;
   int excessive = 0;
   for (int frame = 0; frame < 240 * 60; ++frame) {
-    if (const auto s = fast.FramePresented(int64_t(frame) * kUINsPerSecond / 240, {})) {
+    if (const auto s = fast.RecordFrame(int64_t(frame) * kLauncherNsPerSecond / 240, {})) {
       excessive += s->excessive_rate;
     }
   }
   EXPECT(excessive == 1);
-  UILoopMonitor stalls(60);
+  LauncherLoopMonitor stalls;
   int stalled = 0;
   int64_t t = 0;
   for (int frame = 0; frame < 600; ++frame) {
-    t += 100 * kUINsPerMs;
-    if (const auto s = stalls.FramePresented(t, {0, 0, 90 * kUINsPerMs})) {
+    t += 100 * kLauncherNsPerMs;
+    if (const auto s = stalls.RecordFrame(t, {0, 0, 90 * kLauncherNsPerMs})) {
       stalled += s->present_stall;
-      EXPECT(s->max_present_ns == 90 * kUINsPerMs);
+      EXPECT(s->max_present_ns == 90 * kLauncherNsPerMs);
     }
   }
   EXPECT(stalled == 1);
-  UILoopMonitor reset(60);
-  EXPECT(!reset.FramePresented(0, {}));
+  LauncherLoopMonitor reset;
+  EXPECT(!reset.RecordFrame(0, {}));
   reset.Reset();
-  EXPECT(!reset.FramePresented(4 * kUINsPerSecond, {}));
-  EXPECT(!reset.FramePresented(8 * kUINsPerSecond, {}));
-  EXPECT(!reset.FramePresented(9 * kUINsPerSecond, {}));
-  UILoopMonitor no_cpu(60);
+  EXPECT(!reset.RecordFrame(4 * kLauncherNsPerSecond, {}));
+  EXPECT(!reset.RecordFrame(7 * kLauncherNsPerSecond, {}));
+  EXPECT(!reset.RecordFrame(8 * kLauncherNsPerSecond, {}));
+  LauncherLoopMonitor no_cpu;
   for (int frame = 0; frame <= 11 * 60; ++frame) {
-    if (const auto s = no_cpu.FramePresented(int64_t(frame) * kFrame60, {}, -1)) {
-      EXPECT(s->cpu_pct == -1);
+    if (const auto s = no_cpu.RecordFrame(int64_t(frame) * kFrame60, {}, -1)) {
+      EXPECT(s->ui_thread_cpu_pct == -1);
     }
   }
+  EXPECT(NowMonotonicNs() > 0);
+
+  std::printf("present stall reports are rate limited and keep their context\n");
+  PresentStallTracker tracker;
+  const int64_t t0 = 1'000'000'000;
+  EXPECT(!tracker.Observe(t0, {"launcher_interactive", "play", "d3d12", "windowed", 16 * kLauncherNsPerMs, false, false})
+              .should_log);
+  const auto first_stall = tracker.Observe(
+      t0 + kLauncherNsPerSecond, {"launcher_interactive", "graphics", "d3d12", "windowed", 120 * kLauncherNsPerMs, false, false});
+  EXPECT(first_stall.should_log && Has(first_stall.line, "backend=d3d12") && Has(first_stall.line, "page=graphics"));
+  EXPECT(!tracker.Observe(t0 + 2 * kLauncherNsPerSecond,
+                          {"launcher_interactive", "graphics", "d3d12", "windowed", 120 * kLauncherNsPerMs, false, false})
+              .should_log);
+  EXPECT(tracker.suppressed_count() == 1);
+  EXPECT(!tracker.Observe(t0 + 20 * kLauncherNsPerSecond,
+                          {"launcher_interactive", "display", "d3d12", "windowed", 150 * kLauncherNsPerMs, true, false})
+              .should_log);
+  const auto loss = tracker.Observe(t0 + 2 * kLauncherNsPerSecond + kLauncherNsPerMs,
+                                    {"launcher_interactive", "play", "d3d12", "windowed", 10 * kLauncherNsPerMs, false, true});
+  EXPECT(loss.should_log && Has(loss.line, "device_lost=1") && loss.suppressed_since_last == 1);
 }
 
 void TestPresenterIntegration() {
-  std::printf("presenter, backends and launcher wiring\n");
-  const std::string presenter = SdkSource("src/ui/presenter.cpp");
-  EXPECT(Has(presenter, "REXCVAR_DEFINE_INT32(ui_frame_rate_limit, 0,"));
-  const std::string_view schedule =
-      Between(presenter, "void Presenter::ScheduleUIRepaintFromUIThread() {", "\nvoid Presenter::");
-  // A refreshing guest output is checked first, so gameplay pacing never sees the launcher's limit.
-  EXPECT(schedule.find("last_guest_output_refresh") < schedule.find("ui_frame_rate_limit"));
-  EXPECT(Has(schedule, "IsHiddenFromView()") && Has(schedule, "kUIHiddenFrameIntervalNs") &&
-         Has(schedule, "UIFrameLimitNeedsPacing(limit, refresh_rate)") && Has(schedule, "ScheduleUIRepaintAt("));
-  EXPECT(Has(presenter, "NoteUIFramePainted(paint_result, paint_start_ns - wait_start_ns, paint_start_ns)"));
-  EXPECT(Has(presenter, "window_->OnUIFramePresented();"));
-  const std::string_view repaint_thread = Between(presenter, "void Presenter::UIRepaintThread() {", "\n}\n");
-  EXPECT(Has(repaint_thread, "while (!ui_repaint_thread_shutdown_)") && Has(repaint_thread, "wait_until("));
-  EXPECT(Has(presenter, "ui_repaint_thread_shutdown_ = true;") && Has(presenter, "ui_repaint_thread_.join();"));
-  const std::string window_h = SdkSource("include/rex/ui/window.h");
-  const std::string_view tail = Between(window_h, "virtual double GetDisplayRefreshRate() const", "};");
-  EXPECT(Has(tail, "virtual bool IsHiddenFromView() const") && Has(tail, "virtual void OnUIFramePresented()"));
-
-  const fs::path patches = fs::path(IM2_REPO_ROOT) / "patches/rexglue-sdk";
-  const std::string shared = test_isolation::ReadText(patches / "0187-ui-frame-pacing-and-first-present-show.patch");
-  EXPECT(!Has(shared, "d3d12_presenter") && !Has(shared, "vulkan_presenter"));
-  EXPECT(Has(test_isolation::ReadText(patches / "0188-d3d12-ui-present-timing.windows.patch"), "+    NoteUIPresentCall();"));
-  EXPECT(Has(test_isolation::ReadText(patches / "0189-vulkan-ui-present-timing.linux.patch"), "+    NoteUIPresentCall();"));
-  const std::string inventory = test_isolation::ReadText(patches / "patches.txt");
-  EXPECT(Has(inventory, "0187-ui-frame-pacing-and-first-present-show.patch  windows,linux"));
-  EXPECT(Has(inventory, "0188-d3d12-ui-present-timing.windows.patch          windows "));
-  EXPECT(Has(inventory, "0189-vulkan-ui-present-timing.linux.patch            linux "));
-
+  std::printf("launcher wiring on the SDK dialog and pacing interfaces\n");
   const std::string launcher = Source("src/launcher.cpp");
-  EXPECT(Has(Between(launcher, "LauncherDialog(rex::ui::ImGuiDrawer* drawer", "~LauncherDialog()"),
-             "ApplyFrameRate(kLauncherFrameRate);"));
-  const std::string_view finish = Between(launcher, "void Finish(std::function<void()> action", "\n  }\n");
-  EXPECT(finish.find("ApplyFrameRate(0);") < finish.find("action();"));
-  EXPECT(finish.find("SetLauncherHandlesF11(false);") < finish.find("action();"));
-  EXPECT(Has(Between(launcher, "~LauncherDialog() override {", "\n  }\n"), "ApplyFrameRate(0);"));
-  EXPECT(Has(Between(launcher, "void ApplyFrameRate(int rate) {", "\n  }\n"), "kUiFrameRateLimitCvar"));
-  // The dialog opens with whatever the detection has; it never waits for the cards on the UI thread.
+  EXPECT(Has(launcher, "class LauncherDialog final : public rex::ui::DialogBase"));
+  EXPECT(Has(launcher, "LauncherFramePacer pacer_;") && Has(launcher, "LauncherLoopMonitor loop_monitor_;"));
+  EXPECT(Has(launcher, "PresentStallTracker stall_tracker_;") && Has(launcher, "LauncherFrameRate frame_rate_;"));
+  EXPECT(Has(launcher, "pacer_.RequestShutdown();") && Has(launcher, "pacer_.WakeUp();"));
+  EXPECT(Has(launcher, "std::unique_ptr<rex::ui::IDialog> CreateLauncher(rex::ui::IUISystem& ui, LauncherPaths paths,"));
+  const std::string host = Source("src/launcher_host.cpp");
+  EXPECT(Has(host, "CreateLauncher("));
+  EXPECT(Has(host, "SetGameInputGate(true);") && Has(host, "SetGameInputGate(false);"));
+  const std::string pacing = Source("src/launcher_pacing.h");
+  EXPECT(Has(pacing, "inline constexpr int kLauncherTargetHz = 60;"));
+  EXPECT(Has(pacing, "inline constexpr int64_t kLauncherMinimizedIntervalNs = 100 * kLauncherNsPerMs;"));
+  EXPECT(Has(Source("src/launcher_frame_rate.h"), "inline constexpr int kLauncherIdleFrameRate = 20;"));
   EXPECT(Has(launcher, "graphics_(GraphicsAdapters().Poll())") && !Has(launcher, "CachedGraphicsAdapters"));
 }
 
 void TestFirstPresentShow() {
-  std::printf("the window shows after its first presented frame\n");
-  DeferredWindowShow show;
-  EXPECT(!show.pending());
-  EXPECT(show.FramePresented() == DeferredWindowShow::Show::kNo);
-  show.Defer(1'000);
-  EXPECT(show.pending());
-  EXPECT(show.Tick(1'000 + DeferredWindowShow::kTimeoutNs - 1) == DeferredWindowShow::Show::kNo);
-  EXPECT(show.FramePresented() == DeferredWindowShow::Show::kPresented);
-  EXPECT(!show.pending() && show.FramePresented() == DeferredWindowShow::Show::kNo);
-  EXPECT(show.Tick(INT64_MAX) == DeferredWindowShow::Show::kNo);
+  std::printf("the window stays hidden until its first presented frame\n");
+  WindowRevealController reveal;
+  reveal.Begin(1'000'000'000);
+  EXPECT(!reveal.revealed() && reveal.state() == WindowRevealState::kHidden);
+  reveal.OnFrameSubmitted();
+  EXPECT(reveal.state() == WindowRevealState::kFirstFrameSubmitted);
+  EXPECT(reveal.OnFramePresented() && reveal.revealed());
+  EXPECT(!reveal.OnFramePresented());
 
-  std::printf("a renderer that never presents still shows the window after the timeout\n");
-  DeferredWindowShow failed;
-  failed.Defer(0);
-  EXPECT(failed.Tick(DeferredWindowShow::kTimeoutNs / 2) == DeferredWindowShow::Show::kNo);
-  EXPECT(failed.Tick(DeferredWindowShow::kTimeoutNs) == DeferredWindowShow::Show::kTimedOut);
-  EXPECT(failed.Tick(2 * DeferredWindowShow::kTimeoutNs) == DeferredWindowShow::Show::kNo);
-  EXPECT(failed.FramePresented() == DeferredWindowShow::Show::kNo);
+  std::printf("a renderer that never presents still reveals the window after the timeout\n");
+  WindowRevealController timeout;
+  timeout.Begin(1'000'000'000);
+  EXPECT(!timeout.CheckTimeout(2'000'000'000));
+  EXPECT(timeout.CheckTimeout(1'000'000'000 + WindowRevealController::kRevealSafetyTimeoutNs));
+  EXPECT(timeout.revealed() && timeout.timed_out());
+  EXPECT(!timeout.CheckTimeout(INT64_MAX));
 
-  std::printf("Linux maps the window right before its first present; Windows shows it after\n");
-  const std::string window_sdl = SdkSource("src/ui/window_sdl.cpp");
-  const std::string_view open = Between(window_sdl, "bool WindowSDL::OpenImpl() {", "\n}\n");
-  // Deferred on every platform now: no Windows-only guard around the show.
-  EXPECT(Has(open, "  if (REXCVAR_GET(window_show_after_first_present)) {\n    deferred_show_.Defer(MonotonicNs());"));
-  EXPECT(!Has(open, "const bool defer_show = false;"));
-  EXPECT(Has(open, "SDL_AddTimer(") && Has(open, "} else {\n    SDL_ShowWindow(sdl_window_);"));
-  EXPECT(Has(Between(window_sdl, "void WindowSDL::DestroySDLWindow() {", "\n}\n"), "SDL_RemoveTimer(deferred_show_timer_);"));
-  EXPECT(Has(Between(window_sdl, "void WindowSDL::HandlePaintEvent() {", "\n}\n"), "ShowDeferredWindowIfDue();\n  OnPaint();"));
-  // The timer carries the window ID by value, never a window pointer.
-  EXPECT(!Has(Between(window_sdl, "Uint32 WindowSDL::DeferredShowTimerCallback(", "\n}\n"), "WindowSDL*"));
-  const std::string_view ready = Between(window_sdl, "void WindowSDL::OnUIFrameReadyToPresent() {", "\n}\n");
-  EXPECT(Has(ready, "#if !REX_PLATFORM_WIN32") && Has(ready, "deferred_show_presented_ = true;\n    ShowDeferredWindowIfDue();"));
-  EXPECT(Has(Between(window_sdl, "void WindowSDL::OnUIFramePresented() {", "\n}\n"), "RequestPaintImpl();"));
-  const std::string_view shown = Between(window_sdl, "void WindowSDL::ShowDeferredWindowIfDue() {", "\n}\n");
-  EXPECT(Has(shown, "Window shown with its first frame") && Has(shown, "Window shown without a presented frame"));
-  const std::string presenter = SdkSource("src/ui/presenter.cpp");
-  EXPECT(Has(presenter, "if (is_in_ui_thread_paint_) {\n    ui_present_call_ns_ = int64_t(SteadyNowNs());\n"
-                        "    window_->OnUIFrameReadyToPresent();"));
-  const std::string window_h = SdkSource("include/rex/ui/window.h");
-  // Appended after the last virtual, so the vtable of existing subclasses keeps its layout.
-  EXPECT(window_h.find("virtual void OnUIFrameReadyToPresent() {}") > window_h.find("virtual void OnUIFramePresented()"));
-  EXPECT(Has(SdkSource("include/rex/ui/window_sdl.h"), "void OnUIFrameReadyToPresent() override;"));
-  const fs::path patches = fs::path(IM2_REPO_ROOT) / "patches/rexglue-sdk";
-  const std::string shared = test_isolation::ReadText(patches / "0187-ui-frame-pacing-and-first-present-show.patch");
-  EXPECT(Has(shared, "+void WindowSDL::OnUIFrameReadyToPresent() {") && Has(shared, "window_->OnUIFrameReadyToPresent();"));
+  WindowRevealController failed;
+  failed.Begin(0);
+  failed.OnFailure();
+  EXPECT(!failed.CheckTimeout(10 * kLauncherNsPerSecond) && !failed.revealed());
 
-  const std::string host = Source("src/launcher_host.cpp");
-  EXPECT(Has(Between(host, "void OnPreSetup(rex::RuntimeConfig&) override {", "\n  }\n"),
-             "rex::cvar::SetFlagByName(kShowAfterFirstPresentCvar, \"true\");"));
-  const std::string launcher = Source("src/launcher.cpp");
-  const std::string_view place = Between(launcher, "void PlaceOnceShown() {", "\n  }\n");
-  EXPECT(Has(place, "if (window && !WindowVisible(window)) {\n      waiting_for_show_ = true;\n      return;"));
-  EXPECT(Has(Between(launcher, "void TrackPlacement() {", "const double now"), "PlaceOnceShown();"));
+  std::printf("startup stages record the last good stage and the failure\n");
+  StartupStageTracker stages;
+  stages.Start(100 * kLauncherNsPerMs);
+  stages.Mark(StartupStage::kSettingsReady, 120 * kLauncherNsPerMs);
+  stages.Mark(StartupStage::kWindowCreated, 150 * kLauncherNsPerMs);
+  stages.Fail(StartupStage::kRendererInitStarted, 200 * kLauncherNsPerMs, "device init failed");
+  EXPECT(stages.last_successful_stage() == StartupStage::kWindowCreated);
+  EXPECT(stages.failed_stage() == StartupStage::kRendererInitStarted);
+  EXPECT(stages.Record(StartupStage::kWindowCreated).elapsed_ms == 50);
 
   std::printf("the hidden window gets its final size before the first frame\n");
-  const std::string_view constructor = Between(launcher, "LauncherDialog(rex::ui::ImGuiDrawer* drawer", "~LauncherDialog()");
-  EXPECT(constructor.find("PlaceHiddenWindow(window, PlanPreShow(SavedLauncherPlacement(), WorkAreas()));") <
-         constructor.find("PlaceOnceShown();"));
+  const std::string launcher = Source("src/launcher.cpp");
+  EXPECT(Has(launcher, "PlaceHiddenWindow(window, PlanPreShow(SavedLauncherPlacement(), WorkAreas()));"));
   const std::string platform = Source("src/platform.cpp");
-  const std::string_view hidden = Between(platform, "void PlaceHiddenWindow(void* native_handle, const PreShowPlan& plan) {", "\n}\n");
+  const std::string_view hidden =
+      Between(platform, "void PlaceHiddenWindow(void* native_handle, const PreShowPlan& plan) {", "\n}\n");
   EXPECT(Has(hidden, "IsWindowVisible(window) || !plan.Needed()") && Has(hidden, "AdjustWindowRectExForDpi(") &&
          Has(hidden, "MaximizedWindowRect(") && Has(hidden, "g_created = Rect{"));
-  const std::string_view hook = Between(platform, "LRESULT CALLBACK PreShowProc(", "\n}\n");
-  // The startup rectangle the game returns to is where the window was created, not where it was moved while hidden.
-  EXPECT(Has(hook, "g_created.value_or(") && Has(hook, "MaximizeWithRestoreRect(window, g_plan.normal.value_or(created));"));
-  EXPECT(Has(Between(platform, "void MaximizeWithRestoreRect(HWND window, const Rect& normal) {", "\n}\n"),
-             "placement.showCmd = SW_SHOWMAXIMIZED;"));
   EXPECT(Has(platform, "void PlaceHiddenWindow(void*, const PreShowPlan&) {}"));
 
   std::printf("a maximized window's rectangle on primary and negative-coordinate displays\n");
-  // AdjustWindowRectEx at 100%: 8 px borders and a 23 px caption.
   EXPECT(MaximizedWindowRect({0, 0, 1920, 1040}, {-8, -31, 1928, 1048}) == (Rect{-8, -8, 1928, 1048}));
   EXPECT(MaximizedWindowRect({-2560, -300, 0, 1100}, {-2568, -331, 8, 1108}) == (Rect{-2568, -308, 8, 1108}));
-  // 150%: 11 px borders; the client area is the work area less the caption.
   const Rect scaled = MaximizedWindowRect({0, 40, 2560, 1400}, {-11, -5, 2571, 1411});
   EXPECT(scaled.width() == 2560 + 22 && scaled.top == 40 - 11 && scaled.bottom == 1411);
 }
@@ -649,10 +575,11 @@ void TestGraphicsDetection() {
   EXPECT(!Has(Source("src/settings.h"), "= ListGraphicsAdapters)"));
   EXPECT(Has(Source("src/settings.cpp"), "const std::vector<GraphicsAdapter> adapters = CachedGraphicsAdapters();"));
   const std::string host = Source("src/launcher_host.cpp");
-  EXPECT(Has(Between(host, "void OnPostInitLogging() override {", "\n  }\n"), "GraphicsAdapters().Start();"));
+  EXPECT(Has(Between(host, "rex::Result<void> OnInit() override {", "\n  }\n"), "GraphicsAdapters().Start();"));
+  EXPECT(Has(Between(host, "void OnShutdown() override {", "\n  }\n"), "GraphicsAdapters().Shutdown();"));
   const std::string launcher = Source("src/launcher.cpp");
   const std::string_view poll = Between(launcher, "void PollGraphics() {", "\n  }\n");
-  EXPECT(Has(poll, "GraphicsProbeDue(++frames_shown_, ImGui::GetTime() - opened_at_)") &&
+  EXPECT(Has(poll, "GraphicsProbeDue(++frames_shown_,") && Has(poll, "GraphicsAdapters().Start();") &&
          Has(poll, "graphics_ = GraphicsAdapters().Poll();") && !Has(poll, "Wait()"));
   EXPECT(Has(Between(launcher, "PlayBlock CurrentPlayBlock() const {", "\n  }\n"), "graphics_.detecting() || graphics_.stale"));
   EXPECT(Has(Between(launcher, "void RequestPlay() {", "\n  }\n"), "CurrentPlayBlock() != PlayBlock::kNone"));
@@ -710,20 +637,20 @@ void TestGraphicsFailure() {
 
   std::printf("the error path is independent of the renderer and never retries\n");
   const std::string host = Source("src/launcher_host.cpp");
-  const std::string_view setup = Between(host, "bool SetupPresentation() override {", "\n  }\n");
-  EXPECT(Has(setup, "RunLauncherWithoutGraphics(") && Has(setup, "return false;"));
-  EXPECT(!Has(setup, "Relaunch") && !Has(setup, "SetupPresentation();\n    }"));
+  const std::string_view setup = Between(host, "rex::Result<void> OnInit() override {", "\n  }\n");
+  EXPECT(Has(setup, "RunLauncherWithoutGraphics(") && Has(setup, "return std::unexpected("));
+  EXPECT(!Has(setup, "Relaunch"));
   EXPECT(!Has(setup, "ReplaceSavedValue") && !Has(setup, "SaveNow"));
   const std::string platform = Source("src/platform.cpp");
   EXPECT(Has(platform, "info.failure_text.empty() ? text : info.failure_text"));
   // The reset is offered only when a card was saved, and only a Yes the player picks (No is the default) runs it.
-  EXPECT(Has(setup, "if (!rex::cvar::GetFlagByName(kGraphicsAdapterSetting).empty()) {") &&
-         Has(setup, "ResetGraphicsCardChoice(file)"));
+  EXPECT(Has(host, "if (!Settings().graphics_adapter.Get().empty()) {") &&
+         Has(host, "return ResetGraphicsCardChoice(file);"));
   EXPECT(Has(platform, "MB_ICONERROR | MB_YESNO | MB_DEFBUTTON2) == IDYES) {\n    info.reset_graphics_card();"));
   EXPECT(Has(platform, "SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, \"No\"}"));
   const std::string settings_source = Source("src/settings.cpp");
   const std::string_view reset = Between(settings_source, "bool ResetGraphicsCardChoice(", "\n}\n");
-  EXPECT(Has(reset, "file.Set(kGraphicsAdapterSetting, TomlString(\"\"));") && !Has(reset, "remove(") &&
+  EXPECT(Has(reset, "file.Set(StoredName(kGraphicsAdapterSetting), TomlString(\"\"));") && !Has(reset, "remove(") &&
          !Has(reset, "ResetToDefault"));
 #if defined(IM2_ROBUSTNESS_LAUNCHER)
   std::printf("the reset clears only the saved card in a real settings file\n");
@@ -733,13 +660,13 @@ void TestGraphicsFailure() {
     const fs::path file = temp.Child("user_data/iron_man_2_settings.toml");
     const std::string original =
         "# player settings\n"
-        "iron_man_2_graphics_adapter = \"4318:8193:0:0:Card 1\"\n"
+        "iron_man_2.graphics_adapter = \"4318:8193:0:0:Card 1\"\n"
         "iron_man_2_future_setting = 7\n"
         "monitor = 2\n";
     EXPECT(test_isolation::WriteText(temp, file, original));
     EXPECT(ResetGraphicsCardChoice(file));
     const std::string after = test_isolation::ReadText(file);
-    EXPECT(Has(after, "iron_man_2_graphics_adapter = \"\"") && !Has(after, "Card 1"));
+    EXPECT(Has(after, "iron_man_2.graphics_adapter = \"\"") && !Has(after, "Card 1"));
     EXPECT(Has(after, "iron_man_2_future_setting = 7") && Has(after, "monitor = 2") && Has(after, "# player settings"));
     EXPECT(!ResetGraphicsCardChoice(file));  // nothing left to reset
     const fs::path missing = temp.Child("elsewhere/iron_man_2_settings.toml");
@@ -925,24 +852,25 @@ void TestDisplayChanges() {
   EXPECT(FindSameMonitor(unnamed, {main, left}) == size_t(1));
 
   std::printf("the launcher follows runtime display events without polling each frame\n");
-  const std::string sdk = SdkSource("src/ui/windowed_app_context_sdl.cpp");
-  EXPECT(Has(sdk, "if (event.type >= SDL_EVENT_DISPLAY_FIRST && event.type <= SDL_EVENT_DISPLAY_LAST) {\n"
-                  "    g_display_configuration_generation.fetch_add(1, std::memory_order_release);"));
-  EXPECT(Has(SdkSource("include/rex/ui/display_configuration.h"), "uint64_t DisplayConfigurationGeneration();"));
-  const fs::path patches = fs::path(IM2_REPO_ROOT) / "patches/rexglue-sdk";
-  const std::string patch = test_isolation::ReadText(patches / "0190-display-configuration-generation.patch");
-  EXPECT(Has(patch, "+uint64_t DisplayConfigurationGeneration()") && !Has(patch, "+#include <atomic>"));
-  EXPECT(Has(test_isolation::ReadText(patches / "patches.txt"),
-             "0190-display-configuration-generation.patch       windows,linux  rexruntime"));
+  const std::string event_watch = Source("src/display_configuration.cpp");
+  EXPECT(Has(event_watch, "type >= SDL_EVENT_DISPLAY_FIRST && type <= SDL_EVENT_DISPLAY_LAST") &&
+         Has(event_watch, "g_generation.fetch_add(1, std::memory_order_relaxed);"));
+  EXPECT(Has(event_watch, "SDL_AddEventWatch(OnEvent, nullptr);") && Has(event_watch, "SDL_RemoveEventWatch(OnEvent, nullptr);"));
+  EXPECT(Has(Source("src/display_configuration.h"), "uint64_t DisplayConfigurationGeneration();"));
+  const std::string launcher_host_source = Source("src/launcher_host.cpp");
+  EXPECT(Has(Between(launcher_host_source, "rex::Result<void> OnInit() override {", "\n  }\n"),
+             "StartDisplayConfigurationWatch();"));
+  EXPECT(Has(Between(launcher_host_source, "void OnShutdown() override {", "\n  }\n"),
+             "StopDisplayConfigurationWatch();"));
   const std::string launcher = Source("src/launcher.cpp");
   const std::string_view watch_body = Between(launcher, "void WatchDisplays() {", "\n  }\n");
-  EXPECT(Has(watch_body, "if (!display_watch_.Changed(rex::ui::DisplayConfigurationGeneration())) {\n      return;"));
+  EXPECT(Has(watch_body, "if (!display_watch_.Changed(DisplayConfigurationGeneration())) {\n      return;"));
   EXPECT(watch_body.find("return;") < watch_body.find("ListMonitors()"));
   EXPECT(Has(watch_body, "if (DisplaysAddedOrRemoved(monitors_, monitors)) {\n      GraphicsAdapters().Invalidate();"));
   // Shown and left unsaved, like any other change on the page: Save or Play writes it.
   EXPECT(Has(watch_body, "settings_.SetInt(\"monitor\", remap.setting);") && !Has(watch_body, "SaveNow") &&
          Has(watch_body, "launcher_->SetStatus("));
-  EXPECT(Has(Between(launcher, "void OnDraw(ImGuiIO& io) override {", "TrackPlacement();"), "WatchDisplays();"));
+  EXPECT(Has(Between(launcher, "void DrawLauncherFrame(ImGuiIO& io) {", "\n  }\n"), "WatchDisplays();"));
   // The launcher window's own moves only touch the launcher keys, never the game's monitor.
   EXPECT(!Has(Between(launcher, "void TrackPlacement() {", "\n  }\n"), "\"monitor\""));
   EXPECT(Has(Source("src/localization/pt_br_ui_text.cpp"),
@@ -995,12 +923,13 @@ void TestF11() {
 
   std::printf("F11 belongs to the launcher while it is open, without key repeat or during Play\n");
   const std::string host = Source("src/window_host.cpp");
-  EXPECT(Has(host, "e.virtual_key() == rex::ui::VirtualKey::kF11 && !g_launcher_handles_f11"));
-  EXPECT(Has(Between(host, "void DetachWindowHost() {", "\n}\n"), "g_launcher_handles_f11 = false;"));
+  EXPECT(Has(host, "e.key == rex::VirtualKey::kF11 && !g_launcher_handles_f11.load(std::memory_order_relaxed)"));
+  EXPECT(Has(Between(host, "void DetachWindowHost() {", "\n}\n"),
+             "g_launcher_handles_f11.store(false, std::memory_order_relaxed);"));
   const std::string launcher = Source("src/launcher.cpp");
   EXPECT(Has(launcher, "if (!starting_ && ImGui::IsKeyPressed(ImGuiKey_F11, false) && !fullscreen_gate_.Pending())"));
-  EXPECT(Has(Between(launcher, "LauncherDialog(rex::ui::ImGuiDrawer* drawer", "~LauncherDialog()"),
-             "SetLauncherHandlesF11(true);"));
+  EXPECT(Has(Between(launcher, "class LauncherDialog final", "~LauncherDialog() override {"), "SetLauncherHandlesF11(true);"));
+  EXPECT(Has(Between(launcher, "~LauncherDialog() override {", "\n  }\n"), "SetLauncherHandlesF11(false);"));
   EXPECT(Has(Between(launcher, "void ToggleLauncherFullscreen() {", "\n  }\n"), "fullscreen_pref_.UserSet(fullscreen);"));
 }
 
@@ -1012,9 +941,8 @@ void TestController() {
   }
   EXPECT(Has(gamepad, "GetRuntimeSdl()"));
   const std::string host = Source("src/window_host.cpp");
-  const std::string_view activity = Between(host, "void OnControllerActivity(", "\n}\n");
-  EXPECT(Has(activity, "!g_input_focus.accepted()") && Has(activity, "WakeForInput();"));
-  EXPECT(Has(Between(host, "void WakeForInput() {", "\n}\n"), "g_wake_on_input.exchange(false"));
+  const std::string_view activity = Between(host, "void HandleControllerActivity(", "\n  }\n");
+  EXPECT(Has(activity, "synthetic || !g_input_focus.accepted()") && Has(activity, "ui->PostTask("));
 }
 
 void TestLifecycle() {
@@ -1113,28 +1041,21 @@ void TestResourceLifetime() {
   EXPECT(sizes.size() == 4);
 
   const std::string launcher = Source("src/launcher.cpp");
-  const std::string_view destructor = Between(launcher, "~LauncherDialog() override {", "\n  }\n");
-  for (const char* member : {"header_art_", "sponsor_icon_", "slot.texture", "achievements_"}) {
-    EXPECT(Has(destructor, std::string("resources.Add(std::move(") + member + "))"));
+  const std::string_view close = Between(launcher, "void CloseLauncher(ImGuiIO& io) {", "\n  }\n");
+  for (const char* member : {"header_tex_.reset();", "sponsor_tex_.reset();", "page_icons_.clear();", "graveyard_.clear();",
+                             "achievements_.reset();"}) {
+    EXPECT(Has(close, member));
   }
+  EXPECT(Has(Between(launcher, "bool Draw(ImGuiIO& io) override {", "\n  }\n"), "graveyard_.clear();"));
   EXPECT(!Has(launcher, "RetainUntilExit") && !Has(Source("src/retained_resources.h"), "RetainUntilExit"));
   const std::string_view icon = Between(launcher, "ImTextureID PageIconTexture(", "\n  }\n");
-  EXPECT(Has(icon, "page_icon_sizes_.Use(physical_pixels)") &&
-         Has(icon, "LauncherResources().Add(std::move(it->second.texture));"));
-  const std::string host = Source("src/window_host.cpp");
-  const std::string_view resources = Between(host, "DeferredRelease& LauncherResources() {", "\n}\n");
-  EXPECT(Has(resources, "static auto* resources = new DeferredRelease(") &&
-         Has(resources, "g_app_context->CallInUIThreadDeferred(std::move(release))"));
+  EXPECT(Has(icon, "page_icon_sizes_.Use(physical_pixels)") && Has(icon, "graveyard_.push_back(std::move(it->second.texture));"));
+  const std::string texture = Source("src/ui_texture.cpp");
+  EXPECT(Has(texture, "ImGui::RegisterUserTexture(&texture->data_);") && Has(texture, "ImGui::UnregisterUserTexture(&data_);"));
   const std::string launcher_host = Source("src/launcher_host.cpp");
   const std::string_view shutdown = Between(launcher_host, "void OnShutdown() override {", "\n  }\n");
   EXPECT(shutdown.find("GraphicsAdapters().Shutdown();") < shutdown.find("DetachWindowHost();"));
-  EXPECT(shutdown.find("LauncherResources().ReleaseNow();") < shutdown.find("DetachWindowHost();"));
-
-  std::printf("the immediate drawers keep a destroyed texture until the GPU is done with it\n");
-  const std::string d3d12 = SdkSource("src/ui/d3d12/d3d12_immediate_drawer.cpp");
-  EXPECT(Has(d3d12, "textures_deleted_.emplace_back(resource, last_usage_submission_index);"));
-  const std::string vulkan = SdkSource("src/ui/vulkan/vulkan_immediate_drawer.cpp");
-  EXPECT(Has(vulkan, "textures_deleted_.emplace_back("));
+  EXPECT(shutdown.find("TeardownTitleUi();") < shutdown.find("DetachWindowHost();"));
 
   std::printf("the in-game achievement overlays open only with a running game and close before the window goes\n");
   for (const char* file : {"src/launcher.cpp", "src/window_host.cpp"}) {
@@ -1142,9 +1063,9 @@ void TestResourceLifetime() {
     EXPECT(!Has(text, "AchievementToast(") && !Has(text, "AchievementsOverlay("));
   }
   const std::string_view open = Between(launcher_host, "void OpenAchievements() {", "\n  }\n");
-  EXPECT(Has(open, "ModalDialog::AnyOpen()") && Has(open, "!runtime()->kernel_state()") &&
-         Has(open, "[this] { achievements_ = nullptr; }"));
-  EXPECT(shutdown.find("CloseAchievements();") < shutdown.find("DetachWindowHost();"));
+  EXPECT(Has(open, "ModalDialog::AnyOpen()") && Has(open, "!GetTitleRuntime().IsLoaded()") &&
+         Has(open, "achievements_ = nullptr;"));
+  EXPECT(Has(Between(launcher_host, "void TeardownTitleUi() {", "\n  }\n"), "achievements_->RequestClose();"));
   EXPECT(shutdown.find("ModalDialog::DetachEscapeKey();") < shutdown.find("DetachWindowHost();"));
   EXPECT(!Has(launcher_host, "\"bind_achievements\"") && !Has(launcher_host, "OnPostLoadXexImage"));
 }

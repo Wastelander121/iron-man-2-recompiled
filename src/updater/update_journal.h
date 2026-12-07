@@ -11,7 +11,10 @@ namespace trg::update {
 // restored or committed them yet.
 enum class JournalState { kNone, kOpen, kCommitted, kRolledBack, kRecoveryAttempted, kRecovered };
 
-inline constexpr std::string_view kManifestFormat = "format=2";
+// format=3 adds "retire <path>" lines; a format=2 manifest has none.
+inline constexpr std::string_view kManifestFormat = "format=3";
+inline constexpr std::string_view kManifestFormatWithoutRetired = "format=2";
+inline constexpr std::string_view kManifestRetirePrefix = "retire ";
 
 std::filesystem::path JournalPath(const std::filesystem::path& workspace);
 JournalState ReadJournalState(const std::filesystem::path& workspace);
@@ -36,7 +39,7 @@ class UpdateInstallLock {
 };
 
 bool WriteManifest(const std::filesystem::path& file, const std::vector<std::string>& files,
-                   const std::vector<std::string>& hashes, std::string& error);
+                   const std::vector<std::string>& hashes, const std::vector<std::string>& retired, std::string& error);
 bool AppendJournal(const std::filesystem::path& workspace, const std::string& line);
 std::vector<std::string> JournalLines(const std::filesystem::path& workspace);
 

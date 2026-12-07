@@ -21,9 +21,9 @@
 #include <imgui.h>
 #endif
 
-#include <rex/filesystem.h>
-#include <rex/logging.h>
-#include <rex/system.h>
+#include <rex/platform/file.h>
+#include <rex/platform/process.h>
+#include <rex/logging/log_category.h>
 
 #include "active_log.h"
 #include "crash_report.h"
@@ -35,15 +35,6 @@
 #include "session_log.h"
 #include "trg/game_helpers.h"
 #include "window_host.h"
-
-#if defined(_WIN32)
-// The NVIDIA Optimus and AMD switchable graphics drivers run programs exporting these on the
-// discrete GPU.
-extern "C" {
-__declspec(dllexport) DWORD NvOptimusEnablement = 1;
-__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
-}
-#endif
 
 namespace iron_man_2 {
 namespace {
@@ -95,6 +86,32 @@ HHOOK g_hook = nullptr;
 std::optional<PreShowResult> g_result;
 // Where the window was created, when PlaceHiddenWindow moved it before it was shown.
 std::optional<Rect> g_created;
+bool g_pre_show_cloak = false;
+
+using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+
+DwmSetWindowAttributeFn LoadDwmSetWindowAttribute() {
+  static const DwmSetWindowAttributeFn fn = []() -> DwmSetWindowAttributeFn {
+    if (HMODULE dll = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+      if (FARPROC proc = GetProcAddress(dll, "DwmSetWindowAttribute")) {
+        return reinterpret_cast<DwmSetWindowAttributeFn>(reinterpret_cast<void*>(proc));
+      }
+    }
+    return nullptr;
+  }();
+  return fn;
+}
+
+void ApplyDwmCloak(HWND hwnd, bool cloaked) {
+  if (!hwnd || !IsWindow(hwnd)) {
+    return;
+  }
+  if (const auto set_attr = LoadDwmSetWindowAttribute()) {
+    constexpr DWORD kDwmwaCloak = 13;
+    const BOOL value = cloaked ? TRUE : FALSE;
+    set_attr(hwnd, kDwmwaCloak, &value, sizeof(value));
+  }
+}
 
 // Maximized with `normal` as its restored rectangle. Window placement uses workspace coordinates, which exclude a
 // taskbar at the top or left of the display.
@@ -122,6 +139,10 @@ LRESULT CALLBACK PreShowProc(int code, WPARAM wparam, LPARAM lparam) {
     HHOOK hook = g_hook;
     g_hook = nullptr;
     const HWND window = message->hwnd;
+    if (g_pre_show_cloak) {
+      ApplyDwmCloak(window, true);
+      g_pre_show_cloak = false;
+    }
     RECT before;
     GetWindowRect(window, &before);
     const Rect created = g_created.value_or(Rect{before.left, before.top, before.right, before.bottom});
@@ -201,7 +222,7 @@ std::filesystem::path PortFolder() {
     return std::filesystem::path(appimage).parent_path();
   }
 #endif
-  return rex::filesystem::GetExecutableFolder();
+  return rex::platform::GetExecutableFolder();
 }
 
 const char* ArchitectureName() {
@@ -343,7 +364,7 @@ void RunLauncherWithoutGraphics(const GraphicsFallbackInfo& info) {
                                      "driver, then see the logs folder for details.");
   const std::string message = info.failure_text.empty() ? text : info.failure_text + "\n\n" + text;
   if (!info.reset_graphics_card) {
-    rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, message);
+    rex::ShowMessageBox(rex::MessageType::kError, message);
     return;
   }
   const std::wstring question = PathFromUtf8(message + "\n\n" + kResetGraphicsCardQuestion).wstring();
@@ -436,7 +457,24 @@ void PlaceHiddenWindow(void* native_handle, const PreShowPlan& plan) {
   }
 }
 
+void SetWindowStartupCloak(void* native_handle, bool cloaked) {
+  ApplyDwmCloak(static_cast<HWND>(native_handle), cloaked);
+}
+
+void RequestPreShowStartupCloak(bool enable) {
+  g_pre_show_cloak = enable;
+  if (enable && !g_hook) {
+    g_result.reset();
+    g_hook = SetWindowsHookExW(WH_CALLWNDPROC, PreShowProc, nullptr, GetCurrentThreadId());
+  }
+}
+
 void InstallPreShowPlacement(const PreShowPlan& plan, const WindowPlacement& saved) {
+  if (g_hook && g_pre_show_cloak && plan.Needed()) {
+    g_plan = plan;
+    g_saved = saved;
+    return;
+  }
   if (g_hook || !plan.Needed()) {
     return;
   }
@@ -725,7 +763,7 @@ void DrawLauncherWithoutGraphics(SDL_Window* window, const SoftwareText& text, S
 }
 
 SDL_Surface* LoadApplicationIcon() {
-  const std::filesystem::path icon_file = rex::filesystem::GetExecutableFolder() / ".." / "share" / "icons" /
+  const std::filesystem::path icon_file = rex::platform::GetExecutableFolder() / ".." / "share" / "icons" /
                                           "hicolor" / "256x256" / "apps" / "iron_man_2.png";
   return SDL_LoadPNG(Utf8(icon_file).c_str());
 }
@@ -844,7 +882,7 @@ void ApplyWindowIcon() {
   if (!window) {
     return;
   }
-  const std::filesystem::path icon_file = rex::filesystem::GetExecutableFolder() / ".." / "share" / "icons" /
+  const std::filesystem::path icon_file = rex::platform::GetExecutableFolder() / ".." / "share" / "icons" /
                                           "hicolor" / "256x256" / "apps" / "iron_man_2.png";
   if (SDL_Surface* icon = SDL_LoadPNG(Utf8(icon_file).c_str())) {
     SDL_SetWindowIcon(window, icon);
@@ -906,6 +944,10 @@ void ApplyWindowPlacement(void*, const WindowPlacement& placement) {
 void InstallPreShowPlacement(const PreShowPlan&, const WindowPlacement&) {}
 
 void PlaceHiddenWindow(void*, const PreShowPlan&) {}
+
+void SetWindowStartupCloak(void*, bool) {}
+
+void RequestPreShowStartupCloak(bool) {}
 
 std::optional<PreShowResult> TakePreShowResult() {
   return std::nullopt;

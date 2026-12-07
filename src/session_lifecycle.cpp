@@ -2,7 +2,8 @@
 
 #include <string>
 
-#include <rex/logging.h>
+#include <rex/logging/logger.h>
+#include <rex/logging/log_category.h>
 
 #include "crash_report.h"
 #include "log_path.h"
@@ -48,7 +49,7 @@ void EnterStartupPhase(StartupPhase phase) {
 void ReportStartupFailure(StartupPhase phase, std::string_view reason) {
   GlobalLifecycle().RecordStartupFailure(phase, reason);
   REXLOG_ERROR("STARTUP FAILURE ({}): {}", StartupPhaseName(phase), reason);
-  rex::FlushLogging();
+  REX_LOGGER().Flush();
 }
 
 void RequestExit(ExitClassification classification) {

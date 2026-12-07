@@ -107,6 +107,11 @@ struct PreShowResult {
 // the launcher places the window once it exists.
 void InstallPreShowPlacement(const PreShowPlan& plan, const WindowPlacement& saved);
 
+// Windows: hides the window from the desktop (DWM cloak) from its creation until SetWindowStartupCloak(false), so it
+// is shown once its first frame is presented. Request it before the window is created. No effect elsewhere.
+void RequestPreShowStartupCloak(bool enable);
+void SetWindowStartupCloak(void* native_handle, bool cloaked);
+
 // Set once the window has been shown; empty when no window was placed.
 std::optional<PreShowResult> TakePreShowResult();
 

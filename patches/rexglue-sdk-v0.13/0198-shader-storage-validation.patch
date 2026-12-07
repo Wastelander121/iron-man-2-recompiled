@@ -1,0 +1,154 @@
+diff --git a/src/gpu/xenos/shader_storage_validation.h b/src/gpu/xenos/shader_storage_validation.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0925f7614350098533ed0cd89cba240726c64fc4
+--- /dev/null
++++ b/src/gpu/xenos/shader_storage_validation.h
+@@ -0,0 +1,148 @@
++#pragma once
++
++#include <cstddef>
++
++#include <rex/types.h>
++
++namespace rex::gpu::shader_storage {
++
++// The size of a guest shader is a 16-bit field of its PM4 packet.
++constexpr u32 kMaxUcodeDwordCount = 0xFFFF;
++// The pipeline description file of a title holds megabytes; a larger file is not one.
++constexpr u64 kMaxPipelineStorageBytes = u64{256} << 20;
++
++enum class StoredShaderStatus {
++  kOk,
++  kTooLarge,
++  kTruncated,
++};
++
++// ucode_offset is where the microcode of the record starts. The count is bounded before it is
++// multiplied, so no stored value overflows.
++inline StoredShaderStatus CheckStoredShader(u64 ucode_dword_count, u64 file_size,
++                                            u64 ucode_offset) {
++  if (ucode_dword_count > kMaxUcodeDwordCount) {
++    return StoredShaderStatus::kTooLarge;
++  }
++  if (ucode_offset > file_size ||
++      ucode_dword_count * static_cast<u64>(sizeof(u32)) > file_size - ucode_offset) {
++    return StoredShaderStatus::kTruncated;
++  }
++  return StoredShaderStatus::kOk;
++}
++
++inline const char* StoredShaderStatusName(StoredShaderStatus status) {
++  switch (status) {
++    case StoredShaderStatus::kOk:
++      return "valid";
++    case StoredShaderStatus::kTooLarge:
++      return "microcode size above the limit";
++    case StoredShaderStatus::kTruncated:
++      return "truncated record";
++  }
++  return "unknown";
++}
++
++constexpr u32 kPipelineStorageMagic = 0x53504558;  // 'XEPS'
++constexpr u32 kPipelineStorageFormatVersion = 2;
++
++// Each component that decides whether stored descriptions can still be used has a field of its
++// own, so a change in one of them is never hidden by another.
++struct PipelineStorageHeader {
++  u32 magic;
++  u32 magic_api;
++  u32 format_version;
++  u32 description_version;
++  u32 translator_version;
++  u32 description_size;
++  u32 stored_description_size;
++  u32 reserved;
++};
++static_assert(sizeof(PipelineStorageHeader) == 32);
++
++enum class PipelineStorageStatus {
++  kOk,
++  kNotStorage,
++  kOtherFormat,
++  kOtherApi,
++  kOtherDescriptionVersion,
++  kOtherTranslatorVersion,
++  kOtherLayout,
++  kTooLarge,
++};
++
++inline PipelineStorageHeader MakePipelineStorageHeader(u32 magic_api,
++                                                       u32 description_version,
++                                                       u32 translator_version,
++                                                       size_t description_size,
++                                                       size_t stored_description_size) {
++  PipelineStorageHeader header = {};
++  header.magic = kPipelineStorageMagic;
++  header.magic_api = magic_api;
++  header.format_version = kPipelineStorageFormatVersion;
++  header.description_version = description_version;
++  header.translator_version = translator_version;
++  header.description_size = static_cast<u32>(description_size);
++  header.stored_description_size = static_cast<u32>(stored_description_size);
++  return header;
++}
++
++inline PipelineStorageStatus CheckPipelineStorageHeader(const PipelineStorageHeader& stored,
++                                                        const PipelineStorageHeader& expected,
++                                                        u64 file_size) {
++  if (stored.magic != expected.magic) {
++    return PipelineStorageStatus::kNotStorage;
++  }
++  if (stored.format_version != expected.format_version || stored.reserved != expected.reserved) {
++    return PipelineStorageStatus::kOtherFormat;
++  }
++  if (stored.magic_api != expected.magic_api) {
++    return PipelineStorageStatus::kOtherApi;
++  }
++  if (stored.description_version != expected.description_version) {
++    return PipelineStorageStatus::kOtherDescriptionVersion;
++  }
++  if (stored.translator_version != expected.translator_version) {
++    return PipelineStorageStatus::kOtherTranslatorVersion;
++  }
++  if (stored.description_size != expected.description_size ||
++      stored.stored_description_size != expected.stored_description_size) {
++    return PipelineStorageStatus::kOtherLayout;
++  }
++  if (file_size > kMaxPipelineStorageBytes) {
++    return PipelineStorageStatus::kTooLarge;
++  }
++  return PipelineStorageStatus::kOk;
++}
++
++inline const char* PipelineStorageStatusName(PipelineStorageStatus status) {
++  switch (status) {
++    case PipelineStorageStatus::kOk:
++      return "valid";
++    case PipelineStorageStatus::kNotStorage:
++      return "not a pipeline description file";
++    case PipelineStorageStatus::kOtherFormat:
++      return "other file format";
++    case PipelineStorageStatus::kOtherApi:
++      return "written for another graphics path";
++    case PipelineStorageStatus::kOtherDescriptionVersion:
++      return "other pipeline description version";
++    case PipelineStorageStatus::kOtherTranslatorVersion:
++      return "other shader translator version";
++    case PipelineStorageStatus::kOtherLayout:
++      return "other description layout";
++    case PipelineStorageStatus::kTooLarge:
++      return "file above the size limit";
++  }
++  return "unknown";
++}
++
++// Whole descriptions after the header; a partial last one is not counted.
++inline u64 PipelineStorageEntryCount(u64 file_size, size_t header_size, size_t entry_size) {
++  if (!entry_size || file_size < header_size) {
++    return 0;
++  }
++  return (file_size - header_size) / entry_size;
++}
++
++}  // namespace rex::gpu::shader_storage

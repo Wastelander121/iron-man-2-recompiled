@@ -375,10 +375,12 @@ bool ValidateStaging(const std::filesystem::path& staging, const std::vector<std
 bool ResolveStagingRoot(const std::filesystem::path& staging, const std::vector<std::string>& required_files,
                         std::filesystem::path& root, std::string& error) {
   error.clear();
+  std::string missing;
   const auto has_required = [&](const std::filesystem::path& base) {
     for (const std::string& required : required_files) {
       std::string normalized;
       if (!NormalizeRelativePath(required, normalized) || !IsRegularFile(base / PathFromUtf8(normalized))) {
+        missing = required;
         return false;
       }
     }
@@ -405,7 +407,7 @@ bool ResolveStagingRoot(const std::filesystem::path& staging, const std::vector<
     }
   }
   if (ec || files != 0 || directories.size() != 1 || !has_required(directories.front())) {
-    error = "The update does not contain " + required_files.front() + ".";
+    error = "The update does not contain " + missing + ".";
     return false;
   }
   root = directories.front();

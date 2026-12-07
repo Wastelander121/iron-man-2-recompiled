@@ -1,0 +1,26 @@
+diff --git a/src/kernel/audio_thread_priority.h b/src/kernel/audio_thread_priority.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..036c8fa348ba59082c2e95b6b83c662a30d17e20
+--- /dev/null
++++ b/src/kernel/audio_thread_priority.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++#if defined(_WIN32)
++#include <windows.h>
++#endif
++
++namespace rex::kernel {
++
++// Raises the calling audio thread to time-critical priority, so guest audio callbacks and XMA
++// decoding are not starved by the GPU and streaming threads under load. Both threads block on
++// their events when idle. Returns false when the host does not permit the raise.
++inline bool RaiseAudioThreadPriority() {
++#if defined(_WIN32)
++  return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0;
++#else
++  return false;
++#endif
++}
++
++}  // namespace rex::kernel

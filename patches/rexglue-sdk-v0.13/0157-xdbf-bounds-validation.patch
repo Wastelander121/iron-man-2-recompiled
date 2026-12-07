@@ -1,0 +1,17 @@
+The XDBF reader trusted the entry and free-space counts, entry offsets and sizes, and string and achievement table
+lengths, and asserted on section magics. A truncated or malformed XDBF resource now reads as empty instead of reading
+past the buffer.
+
+diff --git a/src/filesystem/xdbf.cpp b/src/filesystem/xdbf.cpp
+index 9832d85eaa5919fae9448877d670872b06dcaca0..21002021961e8517e5d2b5ecd378db1387138b18 100644
+--- a/src/filesystem/xdbf.cpp
++++ b/src/filesystem/xdbf.cpp
+@@ -40,7 +40,7 @@ std::optional<T> LoadAt(const XDBFBlock& block, size_t offset) {
+ 
+ XDBFTitleData::XDBFTitleData(const u8* data, size_t data_size)
+     : data_(data), data_size_(data_size) {
+-  if (!data || data_size <= sizeof(XDBFHeader)) {
++  if (!data || data_size < sizeof(XDBFHeader)) {
+     data_ = nullptr;
+     return;
+   }

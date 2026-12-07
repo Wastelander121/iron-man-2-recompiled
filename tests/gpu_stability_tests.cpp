@@ -1,14 +1,14 @@
 // GPU stability tests for Lote 2.
-// Tests production helpers in rex/graphics/device_loss.h (header-only, no GPU required).
+// Tests production helpers in the SDK header src/gpu/xenos/device_loss.h (header-only, no GPU required).
 
 #include <atomic>
 #include <cstdio>
 #include <thread>
 #include <vector>
 
-#include <rex/graphics/device_loss.h>
+#include <gpu/xenos/device_loss.h>
 
-using namespace rex::graphics;
+using namespace rex::gpu;
 
 static int failures = 0;
 #define CHECK(cond, msg) \

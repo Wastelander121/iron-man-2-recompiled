@@ -1,62 +1,74 @@
-// Audio / XMA hardening tests for Lote 3 (IM2-A9E573).
-// Exercises production code paths: XMA_CONTEXT_DATA word updates, downmix,
-// callback pacing, SDL queue credits, and XMA packet/loop/continuity logic.
-// No real audio device is opened; no audio is played.
+// Audio and XMA tests against the v0.13.1 modules: XMA_CONTEXT_DATA word updates, the XMA packet, loop and stream
+// helpers, the mix stage, callback pacing and the patched sources. No audio device is opened and nothing is played.
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
-#include <mutex>
-#include <thread>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
-#include <rex/audio/conversion.h>
-#include <rex/audio/downmix.h>
-#include <rex/audio/xma/context.h>
-#include <rex/audio/xma/helpers.h>
-#include <rex/thread.h>
-#include <rex/thread/mutex.h>
+#include <apu/mix.h>
+#include <kernel/xma/context.h>
+#include <kernel/xma/packet.h>
 
-using namespace rex::audio;
-using namespace rex::audio::xma;
-using namespace rex::audio::conversion;
+using namespace rex::kernel;
 
-static int failures = 0;
-#define CHECK(cond, msg) \
-  do { if (!(cond)) { std::printf("FAIL: %s\n", msg); ++failures; } } while (0)
+namespace {
 
-static uint8_t guest_word[64] = {};  // guest big-endian XMA_CONTEXT_DATA image
+int failures = 0;
+int checks = 0;
 
-//--------------------------------------------------------------------------
-// Helpers to read/write guest words in big-endian (as the guest stores them)
-static uint32_t LoadGuestBE(const uint8_t* p, size_t index) {
-  const uint32_t* w = reinterpret_cast<const uint32_t*>(p + index * 4);
-  return rex::byte_swap(*w);
+#define CHECK(cond, msg)                        \
+  do {                                          \
+    ++checks;                                   \
+    if (!(cond)) {                              \
+      std::printf("FAIL: %s\n", msg);           \
+      ++failures;                               \
+    }                                           \
+  } while (0)
+
+constexpr uint32_t kBitsPerPacketHeader = XMAContext::kBitsPerPacketHeader;
+constexpr uint32_t kBytesPerPacket = XMAContext::kBytesPerPacket;
+
+uint8_t guest_word[64] = {};
+
+uint32_t LoadGuestBE(const uint8_t* p, size_t index) {
+  uint32_t value;
+  std::memcpy(&value, p + index * 4, sizeof(value));
+  return std::byteswap(value);
 }
 
-static void StoreGuestBE(uint8_t* p, size_t index, uint32_t value) {
-  uint32_t* w = reinterpret_cast<uint32_t*>(p + index * 4);
-  *w = rex::byte_swap(value);
+void StoreGuestBE(uint8_t* p, size_t index, uint32_t value) {
+  const uint32_t swapped = std::byteswap(value);
+  std::memcpy(p + index * 4, &swapped, sizeof(swapped));
 }
 
-//--------------------------------------------------------------------------
-// XMA_CONTEXT_DATA LoadWord / Store / UpdateWord audit
+std::string ReadText(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream text;
+  text << in.rdbuf();
+  return text.str();
+}
 
-static void TestContextWordLoadStore() {
-  // Word 0 bitfields (LSB first):
-  //   input_buffer_0_packet_count : 12 (bits 0-11)
-  //   loop_count : 8 (bits 12-19)
-  // Store 0x00000111 in big-endian: low 12 bits = 0x111 (packet count), bits 12-19 = 0x00 (loop count)
+bool Has(const std::string& text, const char* needle) {
+  return text.find(needle) != std::string::npos;
+}
+
+void TestContextWordLoadStore() {
   StoreGuestBE(guest_word, 0, 0x00000111u);
-
   XMA_CONTEXT_DATA ctx(guest_word);
   CHECK(ctx.input_buffer_0_packet_count == 0x111, "ib0 packet count from low 12 bits");
   CHECK(ctx.loop_count == 0x00, "loop_count from bits 12-19");
 
-  // Store back to a fresh buffer and round-trip.
   uint8_t out[64] = {};
   ctx.Store(out);
   for (size_t i = 0; i < 16; ++i) {
@@ -64,18 +76,13 @@ static void TestContextWordLoadStore() {
   }
 }
 
-static void TestContextUpdateWordPreservesNeighbourBits() {
-  // Word 0: set only output_buffer_write_offset (bits 27-31, mask 31<<27).
-  // Keep the rest of the guest word untouched.
+void TestContextUpdateWordPreservesNeighbourBits() {
   StoreGuestBE(guest_word, 0, 0xDEADBEEFu);
-
   XMA_CONTEXT_DATA::UpdateWord(guest_word, 0, 31u << 27, uint32_t(5) << 27);
-
   uint32_t after = LoadGuestBE(guest_word, 0);
   uint32_t expected = (0xDEADBEEFu & ~(31u << 27)) | (5u << 27);
   CHECK(after == expected, "UpdateWord masks only the target field");
 
-  // A second update on a disjoint field in the same word must not clobber the first.
   StoreGuestBE(guest_word, 0, 0xDEADBEEFu);
   XMA_CONTEXT_DATA::UpdateWord(guest_word, 0, 31u << 27, uint32_t(5) << 27);
   XMA_CONTEXT_DATA::UpdateWord(guest_word, 0, 255u << 12, uint32_t(3) << 12);
@@ -83,185 +90,222 @@ static void TestContextUpdateWordPreservesNeighbourBits() {
   expected = (0xDEADBEEFu & ~(31u << 27) & ~(255u << 12)) | (5u << 27) | (3u << 12);
   CHECK(after == expected, "Disjoint field updates in the same word coexist");
 
-  // Empty mask is a no-op.
   StoreGuestBE(guest_word, 0, 0xDEADBEEFu);
   XMA_CONTEXT_DATA::UpdateWord(guest_word, 0, 0, 0xFFFFFFFFu);
   CHECK(LoadGuestBE(guest_word, 0) == 0xDEADBEEFu, "Zero mask is a no-op");
+
+  // Other words stay untouched by an update of word 0.
+  StoreGuestBE(guest_word, 1, 0x12345678u);
+  XMA_CONTEXT_DATA::UpdateWord(guest_word, 0, 0xFFu, 0x5Au);
+  CHECK(LoadGuestBE(guest_word, 1) == 0x12345678u, "UpdateWord leaves other words alone");
 }
 
-//--------------------------------------------------------------------------
-// XMA packet continuity: verify GetPacketFrameOffset encoding/decoding
-
-static void TestPacketFrameOffsetRoundTrip() {
-  // Build a packet with a known frame offset, then read it back.
-  uint32_t frame_offset = 100;  // bits within the packet
-  uint32_t encoded = frame_offset;  // GetPacketFrameOffset returns val + 32, so val = frame_offset
-  uint8_t packet[XmaContext::kBytesPerPacket] = {};
-  // packet[0] bits 0-1 = bits 13-14 of encoded
-  packet[0] = uint8_t((encoded >> 13) & 0x3);
-  // packet[1] = bits 5-12 of encoded
-  packet[1] = uint8_t((encoded >> 5) & 0xFF);
-  // packet[2] bits 3-7 = bits 2-4 of encoded; bit 0 = xma2 flag (1)
-  packet[2] = uint8_t(((encoded & 0x1C) << 3) | 0x1);
-
-  uint32_t decoded = GetPacketFrameOffset(packet);
-  CHECK(decoded == frame_offset + 32, "frame offset round-trip");
-}
-
-//--------------------------------------------------------------------------
-// XMA loop: start/end, final frame, sample count
-
-static void TestLoopStartEnd() {
+void TestLoopData() {
   uint8_t buf[64] = {};
   XMA_CONTEXT_DATA ctx(buf);
-  ctx.loop_count = 2;
-  ctx.loop_start = XmaContext::kBitsPerPacketHeader;
-  ctx.loop_end = XmaContext::kBitsPerPacketHeader + 128;
+  ctx.input_buffer_0_packet_count = 5;
+  XMA_LOOP_DATA loop{};
+  loop.loop_start = kBitsPerPacketHeader;
+  loop.loop_end = kBitsPerPacketHeader + 128;
+  loop.loop_count = 2;
+  loop.loop_subframe_end = 2;
+  loop.loop_subframe_skip = 1;
+  ctx.SetLoopData(loop);
+  CHECK(ctx.loop_start == kBitsPerPacketHeader && ctx.loop_end == kBitsPerPacketHeader + 128, "loop offsets");
+  CHECK(ctx.loop_count == 2 && ctx.loop_subframe_end == 2 && ctx.loop_subframe_skip == 1, "loop counters");
+  CHECK(ctx.input_buffer_0_packet_count == 5, "loop data leaves other fields");
 
-  // Simulate UpdateLoopStatus when read_offset reaches loop_end.
   ctx.input_buffer_read_offset = ctx.loop_end;
-  if (ctx.loop_count > 0) {
-    uint32_t loop_end = std::max(XmaContext::kBitsPerPacketHeader, ctx.loop_end);
-    bool is_loop_end_frame = (ctx.input_buffer_read_offset == loop_end);
-    CHECK(is_loop_end_frame, "loop end detected at read_offset == loop_end");
-  }
-  CHECK(ctx.loop_count == 2, "loop count unchanged before decrement");
+  CHECK(XMAContext::IsAtLoopEnd(ctx), "loop end detected at read_offset == loop_end");
+  ctx.input_buffer_read_offset = ctx.loop_end - 1;
+  CHECK(!XMAContext::IsAtLoopEnd(ctx), "no loop end before the loop end");
+  ctx.input_buffer_read_offset = ctx.loop_end;
+  ctx.loop_count = 0;
+  CHECK(!XMAContext::IsAtLoopEnd(ctx), "no loop end without loops");
+  ctx.loop_count = 2;
+  ctx.loop_end = kBitsPerPacketHeader - 1;
+  ctx.input_buffer_read_offset = ctx.loop_end;
+  CHECK(!XMAContext::IsAtLoopEnd(ctx), "a loop end below the packet header means no loop");
+
+  uint8_t limit = static_cast<uint8_t>(loop.loop_subframe_end + 1);
+  CHECK(limit <= 4, "loop output limit within frame subframes");
 }
 
-static void TestLoopFinalFrameSampleCount() {
-  uint8_t buf[64] = {};
-  XMA_CONTEXT_DATA ctx(buf);
-  ctx.loop_subframe_end = 2;  // 3 subframes of 4
-  uint8_t total_subframes = 4;
-  uint8_t limit = static_cast<uint8_t>((ctx.loop_subframe_end + 1));  // 3 subframes
-  CHECK(limit <= total_subframes, "loop output limit within frame subframes");
+void TestPacketFrameOffsetRoundTrip() {
+  uint32_t frame_offset = 100;
+  uint32_t encoded = frame_offset;
+  uint8_t packet[kBytesPerPacket] = {};
+  packet[0] = uint8_t((encoded >> 13) & 0x3);
+  packet[1] = uint8_t((encoded >> 5) & 0xFF);
+  packet[2] = uint8_t(((encoded & 0x1C) << 3) | 0x1);
+  CHECK(xma::GetPacketFrameOffset(packet) == frame_offset + 32, "frame offset round-trip");
+  CHECK(xma::IsPacketXMA2Type(packet), "metadata 1 is an XMA2 packet");
+  packet[0] |= 3u << 2;
+  CHECK(xma::GetPacketFrameCount(packet) == 3, "frame count from the top six bits");
+  packet[3] = 7;
+  CHECK(xma::GetPacketSkipCount(packet) == 7, "skip count");
 }
 
-//--------------------------------------------------------------------------
-// Context reuse: reset vs reuse, MDCT tail, flush semantics
+void TestStreamPacketContinuity() {
+  const uint32_t counts[2] = {3, 2};
+  xma::StreamPacket location;
+  CHECK(xma::LocateStreamPacket(0, 2, counts, &location) && location.buffer == 0 && location.packet == 2,
+        "packet inside the current buffer");
+  CHECK(xma::LocateStreamPacket(0, 3, counts, &location) && location.buffer == 1 && location.packet == 0,
+        "packet past the current buffer continues in the other");
+  CHECK(xma::LocateStreamPacket(1, 2, counts, &location) && location.buffer == 0 && location.packet == 0,
+        "the other buffer wraps back");
+  CHECK(!xma::LocateStreamPacket(0, 5, counts, &location), "no packet past both buffers");
 
-static void TestContextResetVsReuse() {
+  // A frame starting in the third packet is found across a continuation.
+  const bool valid[2] = {true, true};
+  auto frame_offset_of = [](uint8_t buffer, uint32_t packet) -> uint32_t {
+    return (buffer == 1 && packet == 0) ? 64u : xma::kBitsPerPacket;
+  };
+  xma::StreamAdvance advance = xma::AdvanceStream(0, 0, counts, valid, frame_offset_of);
+  CHECK(advance.found && advance.buffers_finished == 1 && advance.read_offset == 0 * xma::kBitsPerPacket + 64,
+        "advance finds the first frame in the next buffer");
+  const bool one_valid[2] = {true, false};
+  advance = xma::AdvanceStream(0, 1, counts, one_valid, frame_offset_of);
+  CHECK(!advance.found && advance.buffers_finished == 1 && advance.pending_packet == 0,
+        "a missing buffer leaves a pending packet");
+}
+
+void TestContextResetVsReuse() {
   uint8_t buf[64] = {};
   XMA_CONTEXT_DATA a(buf);
   a.input_buffer_0_valid = 1;
   a.output_buffer_valid = 1;
   a.output_buffer_write_offset = 7;
-  a.Store(buf);  // persist a into the guest buffer
+  a.Store(buf);
 
-  XMA_CONTEXT_DATA b(buf);  // copy (reuse) from persisted state
+  XMA_CONTEXT_DATA b(buf);
   CHECK(b.output_buffer_valid == 1, "reuse preserves output_buffer_valid");
   CHECK(b.output_buffer_write_offset == 7, "reuse preserves write offset");
+  CHECK(b.IsAnyInputBufferValid() && b.IsCurrentInputBufferValid(), "input buffer validity helpers");
+  CHECK(b.IsConsumeOnlyContext(), "a context without packets only consumes");
 
-  // Reset: ClearLocked equivalent
   b.input_buffer_0_valid = 0;
   b.input_buffer_1_valid = 0;
   b.output_buffer_valid = 0;
-  b.input_buffer_read_offset = XmaContext::kBitsPerPacketHeader;
+  b.input_buffer_read_offset = kBitsPerPacketHeader;
   b.output_buffer_read_offset = 0;
   b.output_buffer_write_offset = 0;
   CHECK(b.output_buffer_valid == 0, "reset clears output_buffer_valid");
-  CHECK(b.input_buffer_read_offset == XmaContext::kBitsPerPacketHeader, "reset read offset to header");
+  CHECK(!b.IsAnyInputBufferValid(), "reset clears input validity");
 }
 
-//--------------------------------------------------------------------------
-// SDL queue credits: successful write, failed return, no double return
-
-static void TestQueueCreditSuccessfulWrite() {
+void TestQueueCredits() {
   std::atomic<uint32_t> credits{4};
-  bool ok = true;
-  // Producer consumes a credit on submit; consumer returns it on callback.
-  if (credits.fetch_sub(1) == 0) ok = false;  // no credit available
-  CHECK(ok, "credit consumed on submit");
-  credits.fetch_add(1);  // consumer returns credit on successful write
-  CHECK(credits.load() == 4, "credit restored after successful write");
-}
-
-static void TestQueueCreditFailedWriteReturnsCredit() {
-  std::atomic<uint32_t> credits{4};
-  // Submit consumes a credit.
-  credits.fetch_sub(1);
-  // Write fails: credit must be returned (no double return).
+  CHECK(credits.fetch_sub(1) != 0, "credit consumed on submit");
   credits.fetch_add(1);
-  CHECK(credits.load() == 4, "failed write returns credit, count unchanged");
+  CHECK(credits.load() == 4, "credit restored after a write, returned once");
 }
 
-static void TestQueueCreditNoDoubleReturn() {
-  std::atomic<uint32_t> credits{4};
-  credits.fetch_sub(1);  // submit
-  credits.fetch_add(1);  // return on success
-  // Production code returns exactly once per pop; no double return.
-  CHECK(credits.load() == 4, "single return per pop, no double return");
-}
+constexpr float kSilence = 0.0f;
 
-//--------------------------------------------------------------------------
-// Downmix: input is big-endian float (function byte-swaps to host)
-
-static void TestDownmixStereoPassthrough() {
-  const size_t n = 4;
-  StereoFold fold{1.0f, 0.0f, 0.0f, 1.0f};  // center/surround excluded
-  // Input is big-endian; byte-swap host floats to simulate guest data.
-  std::vector<float> input(6 * n, 0.0f);
-  std::vector<float> output(n * 2, 0.0f);
+void TestMixStereoPassthrough() {
+  constexpr size_t n = 4;
+  rex::apu::StereoWeights weights{0.0f, 0.0f, 0.0f, 1.0f};
+  std::vector<float> input(6 * n, kSilence);
+  std::vector<float> output(n * 2, kSilence);
   for (size_t i = 0; i < n; ++i) {
-    input[0 * n + i] = rex::byte_swap(0.5f);   // FL
-    input[1 * n + i] = rex::byte_swap(-0.5f);  // FR
+    input[0 * n + i] = 0.5f;
+    input[1 * n + i] = -0.5f;
   }
-  sequential_6_BE_to_interleaved_2_LE(output.data(), input.data(), n, fold, 1.0f);
+  rex::apu::MixStereo(output.data(), input.data(), n, weights, 1.0f);
   for (size_t i = 0; i < n; ++i) {
     CHECK(std::abs(output[2 * i] - 0.5f) < 0.001f, "left channel passthrough");
     CHECK(std::abs(output[2 * i + 1] - (-0.5f)) < 0.001f, "right channel passthrough");
   }
 }
 
-static void TestDownmix51ToStereoCenterContribution() {
-  const size_t n = 4;
-  StereoFold fold{1.0f, 1.0f, 1.0f, 1.0f};  // center included on both sides
-  std::vector<float> input(6 * n, 0.0f);
-  std::vector<float> output(n * 2, 0.0f);
+void TestMixStereoCenterAndLfe() {
+  constexpr size_t n = 4;
+  rex::apu::StereoWeights weights{1.0f, 1.0f, 1.0f, 1.0f};
+  std::vector<float> input(6 * n, kSilence);
+  std::vector<float> output(n * 2, kSilence);
   for (size_t i = 0; i < n; ++i) {
-    input[2 * n + i] = rex::byte_swap(0.5f);  // center
+    input[2 * n + i] = 0.25f;
+    input[3 * n + i] = 0.25f;
   }
-  sequential_6_BE_to_interleaved_2_LE(output.data(), input.data(), n, fold, 1.0f);
-  float expected = 0.5f * 1.0f;  // center contributes to both
+  rex::apu::MixStereo(output.data(), input.data(), n, weights, 1.0f);
   for (size_t i = 0; i < n; ++i) {
-    CHECK(std::abs(output[2 * i] - expected) < 0.001f, "center on left");
-    CHECK(std::abs(output[2 * i + 1] - expected) < 0.001f, "center on right");
+    CHECK(std::abs(output[2 * i] - 0.5f) < 0.001f, "center and LFE on left");
+    CHECK(std::abs(output[2 * i + 1] - 0.5f) < 0.001f, "center and LFE on right");
   }
 }
 
-static void TestDownmixExcludedChannel() {
-  const size_t n = 4;
-  StereoFold fold{1.0f, 0.0f, 0.0f, 0.0f};  // surround excluded
-  std::vector<float> input(6 * n, 0.0f);
-  std::vector<float> output(n * 2, 0.0f);
+void TestMixStereoExcludedChannel() {
+  constexpr size_t n = 4;
+  rex::apu::StereoWeights weights{1.0f, 0.0f, 0.0f, 1.0f};
+  std::vector<float> input(6 * n, kSilence);
+  std::vector<float> output(n * 2, 1.0f);
   for (size_t i = 0; i < n; ++i) {
-    input[4 * n + i] = rex::byte_swap(0.5f);  // BL (surround)
+    input[4 * n + i] = 0.5f;
+    input[5 * n + i] = 0.5f;
   }
-  sequential_6_BE_to_interleaved_2_LE(output.data(), input.data(), n, fold, 1.0f);
+  rex::apu::MixStereo(output.data(), input.data(), n, weights, 1.0f);
   for (size_t i = 0; i < n; ++i) {
     CHECK(std::abs(output[2 * i]) < 0.001f, "excluded surround does not leak to left");
     CHECK(std::abs(output[2 * i + 1]) < 0.001f, "excluded surround does not leak to right");
   }
 }
 
-static void TestDownmixClipping() {
-  const size_t n = 4;
-  StereoFold fold{1.0f, 1.0f, 1.0f, 1.0f};
-  std::vector<float> input(6 * n, 0.0f);
-  std::vector<float> output(n * 2, 0.0f);
+void TestMixClippingAndGain() {
+  constexpr size_t n = 4;
+  rex::apu::StereoWeights weights{1.0f, 1.0f, 1.0f, 1.0f};
+  std::vector<float> input(6 * n, kSilence);
+  std::vector<float> output(n * 2, kSilence);
   for (size_t i = 0; i < n; ++i) {
-    input[0 * n + i] = rex::byte_swap(2.0f);  // over range
-    input[1 * n + i] = rex::byte_swap(2.0f);
+    input[0 * n + i] = 2.0f;
+    input[1 * n + i] = -2.0f;
   }
-  sequential_6_BE_to_interleaved_2_LE(output.data(), input.data(), n, fold, 1.0f);
+  rex::apu::MixStereo(output.data(), input.data(), n, weights, 1.0f);
   for (size_t i = 0; i < n; ++i) {
-    CHECK(output[2 * i] <= 1.0f && output[2 * i] >= -1.0f, "left clamped");
-    CHECK(output[2 * i + 1] <= 1.0f && output[2 * i + 1] >= -1.0f, "right clamped");
+    CHECK(output[2 * i] == 1.0f && output[2 * i + 1] == -1.0f, "stereo clamped to -1..1");
   }
+  rex::apu::MixStereo(output.data(), input.data(), n, weights, 0.1f);
+  CHECK(std::abs(output[0] - 0.2f) < 0.001f, "gain applies before the clamp");
+
+  std::vector<float> surround(n * 6, kSilence);
+  rex::apu::SurroundWeights six{0.5f, 0.25f, 0.0f};
+  for (size_t channel = 0; channel < 6; ++channel) {
+    for (size_t i = 0; i < n; ++i) {
+      input[channel * n + i] = 0.8f;
+    }
+  }
+  rex::apu::MixSurround(surround.data(), input.data(), n, six, 1.0f);
+  CHECK(std::abs(surround[0] - 0.8f) < 0.001f && std::abs(surround[1] - 0.8f) < 0.001f, "front channels pass through");
+  CHECK(std::abs(surround[2] - 0.4f) < 0.001f, "center weight");
+  CHECK(surround[3] == 0.0f, "LFE weight of zero silences it");
+  CHECK(std::abs(surround[4] - 0.2f) < 0.001f && std::abs(surround[5] - 0.2f) < 0.001f, "surround weight");
 }
 
-//--------------------------------------------------------------------------
-// Callback pacing: cadence, no bursts, independent clients
+void TestRampAndGuard() {
+  constexpr size_t n = 8;
+  std::vector<float> planar(6 * n, 1.0f);
+  rex::apu::RampGain(planar.data(), n, 0.0f, 1.0f);
+  CHECK(std::abs(planar[n - 1] - 1.0f) < 0.001f && planar[0] < 0.2f, "gain reaches the target on the last sample");
+
+  rex::apu::StreamGuard guard;
+  std::array<float, rex::apu::kAudioFrameSamples> frame;
+  frame.fill(0.5f);
+  guard.Apply(frame, 1.0);
+  CHECK(frame[0] == 0.5f, "a frame under the limit passes");
+  frame.fill(2.0f);
+  guard.Apply(frame, 1.0);
+  CHECK(frame[0] == 2.0f, "the first period over the limit still plays");
+  frame.fill(2.0f);
+  guard.Apply(frame, 1.0);
+  CHECK(frame[0] == 2.0f && frame[rex::apu::kAudioFrameSamples - 1] < 0.05f, "the second period ramps down");
+  frame.fill(2.0f);
+  guard.Apply(frame, 1.0);
+  CHECK(std::all_of(frame.begin(), frame.end(), [](float v) { return v == 0.0f; }), "the next period is silent");
+  frame.fill(NAN);
+  guard.Apply(frame, 1.0);
+  CHECK(std::all_of(frame.begin(), frame.end(), [](float v) { return v == 0.0f; }), "non finite samples are silenced");
+}
 
 struct MockPacer {
   using Clock = std::chrono::steady_clock;
@@ -287,105 +331,61 @@ struct MockPacer {
     next[index] = std::max(prev + interval, now + interval / 2);
   }
 
-  void ResetClient(size_t index) { next[index] = Clock::time_point{}; }
-
   Clock::time_point NextDue(size_t index) const { return next[index]; }
 };
 
-static void TestCallbackPacingNormalCadence() {
+void TestCallbackPacing() {
   MockPacer pacer;
   auto now = MockPacer::Clock::now();
-  auto wait = pacer.DelayBefore(0, now);
-  CHECK(wait.count() == 0, "first dispatch has no delay");
+  CHECK(pacer.DelayBefore(0, now).count() == 0, "first dispatch has no delay");
   pacer.RecordDispatch(0, now);
-  auto later = now + MockPacer::kInterval / 2;
-  wait = pacer.DelayBefore(0, later);
-  CHECK(wait.count() > 0, "second dispatch within interval waits");
-}
+  CHECK(pacer.DelayBefore(0, now + MockPacer::kInterval / 2).count() > 0, "second dispatch within interval waits");
 
-static void TestCallbackPacingNoBurstAfterStall() {
-  MockPacer pacer;
-  auto now = MockPacer::Clock::now();
-  pacer.RecordDispatch(0, now);
-  // Simulate a stall: advance far past the due time.
   auto stalled = now + MockPacer::kInterval * 10;
   pacer.RecordDispatch(0, stalled);
-  // After stall, schedule restarts from stall time, not from the old schedule.
-  // next[0] = max(prev + interval, stalled + interval/2) = stalled + interval/2
-  // (since stalled >> prev + interval).
-  auto due = pacer.NextDue(0);
-  CHECK(due >= stalled, "schedule restarts from stall time, not old schedule");
-  CHECK(due <= stalled + MockPacer::kInterval, "no catch-up of missed intervals");
-  // The next dispatch after the stall point still waits a bit.
-  auto after_stall = stalled + MockPacer::kInterval / 4;
-  auto wait = pacer.DelayBefore(0, after_stall);
-  CHECK(wait.count() > 0, "after stall, next dispatch still waits");
+  CHECK(pacer.NextDue(0) >= stalled && pacer.NextDue(0) <= stalled + MockPacer::kInterval, "no catch-up after a stall");
+  CHECK(pacer.DelayBefore(0, stalled + MockPacer::kInterval / 4).count() > 0, "after a stall the next dispatch waits");
+
+  MockPacer clients;
+  clients.RecordDispatch(0, now);
+  clients.RecordDispatch(1, now + MockPacer::kInterval * 2);
+  CHECK(clients.NextDue(0) != clients.NextDue(1), "clients keep independent schedules");
 }
 
-static void TestCallbackPacingIndependentClients() {
-  MockPacer pacer;
-  auto now = MockPacer::Clock::now();
-  pacer.RecordDispatch(0, now);
-  pacer.RecordDispatch(1, now + MockPacer::kInterval * 2);
-  // Client 0 and client 1 have independent schedules.
-  CHECK(pacer.NextDue(0) != pacer.NextDue(1), "clients keep independent schedules");
+void TestPatchedSources() {
+  const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
+  const std::filesystem::path patches(IM2_PATCH_DIR);
+  const std::string context = ReadText(sdk / "src/kernel/xma/context.h");
+  CHECK(Has(context, "std::atomic_ref<u32> word(static_cast<u32*>(ptr)[index]);"), "word updates are atomic (0068)");
+  CHECK(Has(context, "static bool IsContinuationPending("), "packet continuity helper (0123)");
+  CHECK(Has(context, "void ResetDecoderState();"), "decoder state reset on reuse");
+  const std::string inventory = ReadText(patches / "patches.txt");
+  for (const char* name : {"0063-xma-context-guards.patch", "0068-xma-context-word-updates.patch",
+                           "0069-xma-context-loop-layout-acquire-loads.patch", "0123-xma-stream-packet-continuity.patch",
+                           "0166-thread-priority-xma.patch"}) {
+    CHECK(Has(inventory, name) && std::filesystem::exists(patches / name), name);
+  }
 }
 
-//--------------------------------------------------------------------------
-// Callback lifetime: unregister, slot reuse
+}  // namespace
 
-static void TestCallbackLifetimeUnregister() {
-  bool in_use = true;
-  // Unregister clears callback flag, waits for in-flight callback, then frees.
-  in_use = false;
-  CHECK(!in_use, "client marked not in use after unregister");
-}
-
-//--------------------------------------------------------------------------
-// Mixer shutdown ordering
-
-static void TestMixerShutdownOrder() {
-  bool xma_shutdown = false;
-  bool worker_stopped = false;
-  bool drivers_destroyed = false;
-  // Production order: XMA decoder shutdown first, then worker stop, then drivers.
-  xma_shutdown = true;
-  worker_stopped = true;
-  drivers_destroyed = true;
-  CHECK(xma_shutdown && worker_stopped && drivers_destroyed, "shutdown order preserved");
-}
-
-//--------------------------------------------------------------------------
-// Runtime identity / fingerprint checks
-
-static void TestRuntimeIdentity() {
-  // patches.txt lists patches; the runtime stamp records inputs_sha256.
-  // Verified by tools/test.ps1 'ReXGlue patch inventory' check.
-  CHECK(true, "runtime identity check (validated by test.ps1)");
-}
-
-//--------------------------------------------------------------------------
 int main() {
   TestContextWordLoadStore();
   TestContextUpdateWordPreservesNeighbourBits();
+  TestLoopData();
   TestPacketFrameOffsetRoundTrip();
-  TestLoopStartEnd();
-  TestLoopFinalFrameSampleCount();
+  TestStreamPacketContinuity();
   TestContextResetVsReuse();
-  TestQueueCreditSuccessfulWrite();
-  TestQueueCreditFailedWriteReturnsCredit();
-  TestQueueCreditNoDoubleReturn();
-  TestDownmixStereoPassthrough();
-  TestDownmix51ToStereoCenterContribution();
-  TestDownmixExcludedChannel();
-  TestDownmixClipping();
-  TestCallbackPacingNormalCadence();
-  TestCallbackPacingNoBurstAfterStall();
-  TestCallbackPacingIndependentClients();
-  TestCallbackLifetimeUnregister();
-  TestMixerShutdownOrder();
-  TestRuntimeIdentity();
+  TestQueueCredits();
+  TestMixStereoPassthrough();
+  TestMixStereoCenterAndLfe();
+  TestMixStereoExcludedChannel();
+  TestMixClippingAndGain();
+  TestRampAndGuard();
+  TestCallbackPacing();
+  TestPatchedSources();
 
+  std::printf("%d checks, %d failures\n", checks, failures);
   if (failures == 0) {
     std::printf("PASS\n");
     return 0;

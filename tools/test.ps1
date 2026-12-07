@@ -2,7 +2,7 @@
 param(
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics' |
+        'All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics', 'ReXGlueSdkMigration' |
             Where-Object { $_ -like "$word*" }
     })]
     [string]$Group = 'All',
@@ -13,14 +13,17 @@ param(
     [ValidateRange(0, 64)][int]$Jobs = 0,
     [switch]$Sequential,
     [switch]$ListGroups,
+    # Lote 17.5: the same as -Group ReXGlueSdkMigration.
+    [switch]$Lote17_5,
     [switch]$Plan
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot -Parent
 $Results = [System.Collections.Generic.List[object]]::new()
-$ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics')
+$ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics', 'ReXGlueSdkMigration')
 
+if ($Lote17_5) { $Group = 'ReXGlueSdkMigration' }
 if ($ListGroups) {
     Write-Host 'Test groups (tools\test.ps1 -Group <name>):'
     foreach ($name in $ValidGroups) { Write-Host "  $name" }
@@ -181,17 +184,29 @@ $script:LinuxPreparedDir = $null
 # The Linux and the Windows patch series applied, in order, on a clean copy of the pinned baseline, in a folder of this run.
 function Initialize-PreparedSdkTrees {
     $baseline = Read-RuntimeBaseline
-    $source = Join-Path $Root 'out/rexglue-sdk-src'
+    $modular = Test-RuntimeModular
+    $workName = if ($modular) { "rexglue-sdk-$($baseline.SDK_VERSION)-$($baseline.SDK_COMMIT.Substring(0, 12))" } else { 'rexglue-sdk-src' }
+    $source = Join-Path $Root "out/$workName"
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $systemTar = Join-Path $env:SystemRoot 'System32\tar.exe'
     $tar = if (Test-Path -LiteralPath $systemTar -PathType Leaf) { [pscustomobject]@{ Source = $systemTar } } else { Get-Command tar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
     if (-not $git -or -not $tar) { throw 'BLOCKED_BY_ENVIRONMENT: git and tar are required to prepare the baseline trees.' }
     if (-not (Test-Path -LiteralPath (Join-Path $source '.git'))) {
-        throw 'BLOCKED_BY_ENVIRONMENT: out/rexglue-sdk-src (the pinned ReXGlue clone) is absent; nothing is downloaded.'
+        throw "BLOCKED_BY_ENVIRONMENT: out/$workName (the pinned ReXGlue clone) is absent; nothing is downloaded."
     }
     $safe = ConvertTo-PosixArgument $source
     $kind = Invoke-Captured $git.Source @('-c', "safe.directory=$safe", '-C', $source, 'cat-file', '-t', $baseline.SDK_COMMIT) $Root 60
-    if ($kind.ExitCode -or $kind.Output.Trim() -ne 'commit') { throw "BLOCKED_BY_ENVIRONMENT: the pinned baseline commit $($baseline.SDK_COMMIT) is not in out/rexglue-sdk-src." }
+    $baseRef = $baseline.SDK_COMMIT
+    if ($kind.ExitCode -or $kind.Output.Trim() -ne 'commit') {
+        $treeKind = $null
+        if ($modular -and $baseline.SDK_GIT_TREE) {
+            $treeKind = Invoke-Captured $git.Source @('-c', "safe.directory=$safe", '-C', $source, 'cat-file', '-t', "$($baseline.SDK_GIT_TREE)^{tree}") $Root 60
+        }
+        if (-not $treeKind -or $treeKind.ExitCode -or $treeKind.Output.Trim() -ne 'tree') {
+            throw "BLOCKED_BY_ENVIRONMENT: the pinned baseline commit $($baseline.SDK_COMMIT) is not in out/$workName."
+        }
+        $baseRef = $baseline.SDK_GIT_TREE
+    }
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-linux-prepared-" + [Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $scratch)
     $script:LinuxScratch = $scratch
@@ -200,7 +215,7 @@ function Initialize-PreparedSdkTrees {
         [void](New-Item -ItemType Directory -Path $tree)
         $archive = Join-Path $scratch "$platform.tar"
         $code = Invoke-Bounded $git.Source @('-c', "safe.directory=$safe", '-C', $source, 'archive', '--format=tar', '-o', $archive,
-            $baseline.SDK_COMMIT, 'src', 'include', 'cmake', 'CMakeLists.txt', 'resources', 'tests') $Root 180
+            $baseRef, 'src', 'include', 'cmake', 'CMakeLists.txt', 'resources', 'tests') $Root 180
         if ($code) { throw "git archive of the baseline exited with $code" }
         $code = Invoke-Bounded $tar.Source @('-xf', $archive, '-C', $tree) $Root 180
         if ($code) { throw "tar exited with $code" }
@@ -236,7 +251,9 @@ function Test-LinuxAppDirGates {
 
         $expectations = @{
             'missing-program' = 'missing: usr/bin/iron_man_2'
-            'missing-gpu-plugin' = 'missing: usr/bin/librexgpu-xenos.so'
+            'missing-gpu-plugin' = 'missing: usr/bin/librexgpu-xenos-vulkan.so'
+            'missing-runtime-module' = 'missing: usr/bin/librexkernel.so'
+            'stock-monolithic-runtime' = 'library outside the ReXGlue stack in usr/bin: librexruntime.so'
             'missing-licenses' = 'missing: usr/share/doc/iron_man_2/THIRD-PARTY-LICENSES-LINUX.txt'
             'missing-icon' = 'is not in the AppDir root'
             'missing-hicolor-icon' = 'missing: usr/share/icons/hicolor/256x256/apps/iron_man_2.png'
@@ -570,6 +587,7 @@ $CompiledGroups = @(
     @{ Groups = @('BugReportFeedback'); Check = 'Bug Report client, receipts, messages, player feedback and crash dumps against the Worker protocol on loopback'; Target = 'iron_man_2_bug_report_feedback_group'; Label = '^bug-report-feedback$'; Runtime = $true; Service = $true }
     @{ Groups = @('BuildTestReleaseHardening'); Check = 'Host CPU requirements, release naming and version tests (compiled)'; Target = 'iron_man_2_build_test_release_hardening_group'; Label = '^build-test-release-hardening$'; Runtime = $true }
     @{ Groups = @('AdvancedGraphics'); Check = 'Spatial upscaling (FSR 1, CAS, NIS), temporal gate, HDR gate, MSAA and render target path, resource sizes, configuration and patches 0201 to 0204'; Target = 'iron_man_2_advanced_graphics_group'; Label = '^advanced-graphics$'; Runtime = $true; LinuxTree = $true }
+    @{ Groups = @('ReXGlueSdkMigration'); Check = 'v0.13.1 runtime identity and module hashes, settings migration of old player files, session log and lifecycle, Skip intro hook, physical heap, save persistence and render scale rules'; Target = 'iron_man_2_rexglue_sdk_migration_group'; Label = '^rexglue-sdk-migration$'; Runtime = $true }
     @{ Groups = @('LinuxVulkanParity'); Check = 'Vulkan pipeline cache helper, Linux patch contents, prepared Linux tree, RenderDoc policy and AppDir fixtures'; Target = 'iron_man_2_linux_vulkan_parity_group'; Label = '^linux-vulkan-parity$'; Runtime = $true; LinuxTree = $true }
 )
 $Selected = @($CompiledGroups | Where-Object { $Group -eq 'All' -or $_.Groups -contains $Group })
@@ -648,6 +666,12 @@ if ($Group -in 'All', 'BuildTestReleaseHardening') {
     }
 }
 
+if ($Group -in 'All', 'ReXGlueSdkMigration') {
+    Invoke-Check 'ReXGlue v0.13.1 migration: stack selector, baseline, patch inventory and ledger' {
+        Invoke-ScriptTest 'tests/rexglue_sdk_migration_tests.ps1' 120 $true
+    }
+}
+
 if ($ReadMedia) {
     Invoke-Check 'Original disc metadata and executable fingerprint' {
         if (-not $CTest) { throw 'Not run: the test build did not succeed.' }
@@ -661,9 +685,11 @@ if ($ReadMedia) {
 if ($Group -in 'All', 'LinuxVulkanParity') {
     Invoke-Check 'Linux AppDir release policy and glibc gate on synthetic AppDirs and ELF files' { Test-LinuxAppDirGates }
     Invoke-Check 'Linux AppRun selection of the bundled C++ runtime with a stand-in ldconfig and program' { Test-LinuxAppRunSelection }
+    . (Join-Path $PSScriptRoot 'test-linux-scripts.ps1')
+    Invoke-Check 'Modular Linux runtime scripts on a synthetic SDK with a stand-in compiler (not a Linux build)' { Test-LinuxRuntimeScripts }
 }
 
-if ($Group -in 'All', 'Runtime', 'LinuxVulkanParity', 'AdvancedGraphics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {
+if ($Group -in 'All', 'Runtime', 'ReXGlueSdkMigration', 'LinuxVulkanParity', 'AdvancedGraphics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {
     . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
     Invoke-Check 'ReXGlue patch inventory' {
         $baseline = Read-RuntimeBaseline
@@ -724,6 +750,14 @@ if ($Group -eq 'CpuRuntime') {
     }
 
     Invoke-Check 'Guest sources match the installed code generator' {
+        $hostPath = (Get-Process -Id $PID).Path
+        & $hostPath -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'codegen.ps1') -Check
+        if ($LASTEXITCODE) { throw "Codegen verification exited with $LASTEXITCODE" }
+    }
+}
+
+if ($Group -eq 'ReXGlueSdkMigration') {
+    Invoke-Check 'Guest sources match the installed v0.13.1 code generator' {
         $hostPath = (Get-Process -Id $PID).Path
         & $hostPath -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'codegen.ps1') -Check
         if ($LASTEXITCODE) { throw "Codegen verification exited with $LASTEXITCODE" }
@@ -839,7 +873,12 @@ if ($Group -eq 'LinuxVulkanParity') {
     $bash = Get-ProjectBash
     if ($env:OS -ne 'Windows_NT' -and $bash -and (Test-Path -LiteralPath (Join-Path $linuxBuild 'iron_man_2') -PathType Leaf)) {
         Invoke-Check 'Linux ELF symbols (GLIBC, GLIBCXX, CXXABI) and RUNPATH of the real release build' {
-            $files = 'iron_man_2', 'librexruntime.so', 'librexgpu-xenos.so' | ForEach-Object { Join-Path $linuxBuild $_ }
+            . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
+            # The Release libraries as tools/rexglue-stack.sh (rexglue_staged_names) stages them.
+            $omits = @(Get-RuntimeBaselineList 'SDK_RELEASE_OMITS')
+            $libraries = @(Get-RuntimeBaselineList 'SDK_LINUX_MODULES' | Where-Object { $omits -notcontains $_ } |
+                ForEach-Object { if ($_ -eq 'SDL3') { 'libSDL3.so.0' } else { "lib$_.so" } })
+            $files = @('iron_man_2') + $libraries | ForEach-Object { Join-Path $linuxBuild $_ }
             $code = Invoke-Bounded $bash (@((Join-Path $PSScriptRoot 'check-glibc-baseline.sh'), '--max', '2.31') + $files) $Root 120
             if ($code) { throw "check-glibc-baseline.sh exited with $code" }
         }

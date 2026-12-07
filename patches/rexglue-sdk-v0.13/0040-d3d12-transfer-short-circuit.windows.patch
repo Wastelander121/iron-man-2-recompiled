@@ -1,0 +1,39 @@
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index affa461ffe107d9d03d9f4c66fbaf6c57c9f20f9..43ff058fd773edcb8662d9312ed38c2497132d8d 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -3422,6 +3422,20 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+     const Transfer::Rectangle* resolve_clear_rectangle, u32 cutout_render_targets,
+     bool depth_only_cutout) {
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
++  // The usual draw has no transfers and no clear, and nothing below would be recorded for it.
++  if (command_processor_.GetD3D12Settings().transfer_short_circuit.Get() &&
++      !(render_target_resolve_clear_values && resolve_clear_rectangle)) {
++    bool any_transfers = false;
++    for (u32 i = 0; i < render_target_count; ++i) {
++      if (render_targets[i] && !render_target_transfers[i].empty()) {
++        any_transfers = true;
++        break;
++      }
++    }
++    if (!any_transfers) {
++      return;
++    }
++  }
+   auto get_cutout = [&](u32 render_target_index, bool stencil) -> const Transfer::Rectangle* {
+     if (!(cutout_render_targets & (static_cast<u32>(1) << render_target_index)) ||
+         (stencil && depth_only_cutout)) {
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_settings.h b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+index de20a1cbf234ad726e245682abb4adb9fba47a6b..32292c04844f7cec87524b00daa9c6c716287bfd 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_settings.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+@@ -40,6 +40,9 @@ class D3D12Settings : public SettingOwner {
+               "Number of pipeline creation threads, -1 for auto", Range{-1, 32}, kRequiresRestart);
+   REX_SETTING(bool, tessellation_wireframe, false, "Render tessellation as wireframe");
+   REX_SETTING(bool, native_stencil_value_output, true, "Enable native stencil value output");
++  REX_SETTING(bool, transfer_short_circuit, true,
++              "Skip the render target transfer pass of a draw that has no transfers and no "
++              "resolve clear");
+   REX_SETTING(bool, use_fuzzy_alpha_epsilon, false,
+               "Use approximate compare for alpha test values to prevent flickering on NVIDIA "
+               "graphics cards");

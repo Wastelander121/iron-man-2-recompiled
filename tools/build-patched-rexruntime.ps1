@@ -22,10 +22,12 @@ if ($SdkDir) {
 }
 $SdkZip = Join-Path $Root "tools\rexglue\rexglue-sdk-$($Baseline.SDK_VERSION)-win-amd64.zip"
 $Official = Get-OfficialRuntimeHashes $Baseline
-$WorkDir = if (-not $WorkDir) { Join-Path $Root 'out\rexglue-sdk-src' } elseif ([IO.Path]::IsPathRooted($WorkDir)) { $WorkDir } else { Join-Path $Root $WorkDir }
+$Modular = $Baseline['SDK_RUNTIME_LAYOUT'] -eq 'modular'
+$DefaultWorkDir = if ($Modular) { "out\rexglue-sdk-$($Baseline.SDK_VERSION)-$($Baseline.SDK_COMMIT.Substring(0, 12))" } else { 'out\rexglue-sdk-src' }
+$WorkDir = if (-not $WorkDir) { Join-Path $Root $DefaultWorkDir } elseif ([IO.Path]::IsPathRooted($WorkDir)) { $WorkDir } else { Join-Path $Root $WorkDir }
 $StampPath = Join-Path $Sdk $RuntimeStampName
 
-if (-not (Test-Path (Join-Path $Sdk 'lib\cmake\rexglue'))) { throw 'Missing tools\rexglue (run tools\setup-sdk.ps1 first)' }
+if (-not $Modular -and -not (Test-Path (Join-Path $Sdk 'lib\cmake\rexglue'))) { throw 'Missing tools\rexglue (run tools\setup-sdk.ps1 first)' }
 
 if ($Check) {
     $problems = @(Test-PatchedRuntime $Sdk)
@@ -41,6 +43,7 @@ if ($Check) {
 }
 
 if ($Restore) {
+    if ($Modular) { throw "-Restore is not supported for the modular ReXGlue $($Baseline.SDK_VERSION) runtime: no stock release hashes are recorded. Move the old SDK folder back to tools\rexglue\win-amd64 and set ACTIVE_SDK_STACK in patches\rexglue-sdk-stack.env to roll back." }
     if (-not (Test-Path $SdkZip)) { throw "Missing $SdkZip (run tools\setup-sdk.ps1)" }
     if ((Get-FileSha256 $SdkZip) -ne $Baseline.SDK_ZIP_SHA256) { throw "Unexpected SHA-256 for $SdkZip" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -56,6 +59,80 @@ if ($Restore) {
     Remove-Item -LiteralPath $StampPath -ErrorAction SilentlyContinue
     Write-Host 'Stock ReXGlue runtime and GPU plugin restored.'
     return
+}
+
+# Installs the modular runtime from the build into $Sdk: the CMake install of both configurations is staged first, the import
+# libraries the install rules omit are added, and only then does the SDK folder change.
+function Install-ModularRuntime([string]$Src, [string]$InputsSha256) {
+    $identity = @(Get-RuntimeSdkIdentityProblems $Sdk $Baseline)
+    $holdsSdk = Test-Path -LiteralPath (Join-Path $Sdk 'lib\cmake\rexglue\rexglueConfigVersion.cmake') -PathType Leaf
+    if ($holdsSdk -and $identity.Count) {
+        throw "$Sdk holds another ReXGlue install ($($identity[0])). Move it to tools\rexglue\win-amd64-<version> so it stays available for rollback, then run this again."
+    }
+    $binDir = Join-Path $Src 'out\build\win-amd64'
+    $stage = Confirm-LocalPath $Src (Join-Path $Src 'out\sdk-install')
+    if ((Split-Path $stage -Leaf) -ne 'sdk-install') { throw "Unexpected staging folder: $stage" }
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    $toolchain = Get-BuildToolchain
+    $savedEnv = Save-BuildEnvironment
+    try {
+        Import-BuildEnvironment $toolchain
+        foreach ($config in @('Release', 'RelWithDebInfo')) {
+            Invoke-Native "ReXGlue install ($config)" { & $toolchain.CMake --install $binDir --config $config --prefix $stage }
+        }
+    } finally { Restore-BuildEnvironment $savedEnv }
+    foreach ($config in $RuntimeBuildConfigs) {
+        $suffix = Get-RuntimeConfigSuffix $config
+        foreach ($module in @(Get-RuntimeBaselineList 'SDK_WINDOWS_PATCHED_IMPORT_LIBS')) {
+            $lib = Join-Path $Src "out\win-amd64\$config\$module$suffix.lib"
+            if (-not (Test-Path -LiteralPath $lib -PathType Leaf)) { throw "ReXGlue build output is missing $lib" }
+            Copy-Item -LiteralPath $lib -Destination (Join-Path $stage "lib\$module$suffix.lib") -Force
+        }
+    }
+    foreach ($leaf in Get-RuntimeFileLeaves) {
+        if (-not (Test-Path -LiteralPath (Join-Path $stage $leaf) -PathType Leaf)) { throw "The staged install is missing $leaf" }
+    }
+    foreach ($leaf in Get-RuntimeHeaderLeaves) {
+        $patched = Join-Path $Src $leaf
+        if (-not (Test-Path -LiteralPath $patched -PathType Leaf)) { throw "The patched header is missing in the source tree: $leaf" }
+        if ((Get-FileSha256 $patched) -ne (Get-FileSha256 (Join-Path $stage $leaf))) { throw "The installed header $leaf is not the patched one" }
+    }
+    $official = Get-OfficialRuntimeHashes $Baseline
+    foreach ($leaf in Get-RuntimeFileLeaves) {
+        $hash = Get-FileSha256 (Join-Path $stage $leaf)
+        if ($official.ContainsKey($leaf) -and $hash -eq $official[$leaf] -and $leaf -like 'bin/*') {
+            $isPatched = @(Get-RuntimeBaselineList 'SDK_WINDOWS_PATCHED_MODULES') -contains ([IO.Path]::GetFileNameWithoutExtension($leaf) -replace 'rd$', '')
+            if ($isPatched) { throw "$leaf came out identical to the stock release; the patch was not built in" }
+        }
+    }
+    foreach ($leaf in @(Get-RuntimeFileLeaves | Where-Object { $_ -like 'bin/*' -and $_ -notmatch 'rd\.dll$' })) {
+        $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes((Join-Path $stage $leaf)))
+        foreach ($needle in @($Src, $Src.Replace('\', '/'))) {
+            if ($text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$(Split-Path $leaf -Leaf) embeds the build folder" }
+        }
+    }
+    if ((Get-RuntimeInputsSha256) -ne $InputsSha256) { throw 'Runtime inputs changed during the build. Retry.' }
+
+    $copied = 0
+    $stageFull = [IO.Path]::GetFullPath($stage).TrimEnd('\') + '\'
+    foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
+        $relative = $file.FullName.Substring($stageFull.Length)
+        if (Copy-IfChanged $file.FullName (Confirm-LocalPath $Sdk (Join-Path $Sdk $relative))) { $copied++ }
+    }
+    $installedHeaders = Join-Path $Sdk 'include\rex'
+    if (Test-Path -LiteralPath $installedHeaders) {
+        foreach ($file in Get-ChildItem -LiteralPath $installedHeaders -Recurse -File) {
+            $relative = $file.FullName.Substring([IO.Path]::GetFullPath($Sdk).TrimEnd('\').Length + 1)
+            if (-not (Test-Path -LiteralPath (Join-Path $stage $relative) -PathType Leaf)) { [IO.File]::Delete((Confirm-LocalPath $Sdk $file.FullName)) }
+        }
+    }
+    $hashes = @{}
+    foreach ($leaf in Get-RuntimeStampLeaves) { $hashes[$leaf] = Get-FileSha256 (Join-Path $Sdk $leaf) }
+    $lines = Write-RuntimeStamp $Sdk $InputsSha256 $hashes
+    $problems = Test-PatchedRuntime $Sdk
+    if ($problems.Count) { throw "The installed runtime does not match the patches: $($problems -join '; ')" }
+    Write-Host "Patched ReXGlue $($Baseline.SDK_VERSION) runtime installed ($copied files changed):"
+    $lines | ForEach-Object { Write-Host "  $_" }
 }
 
 function Install-PatchedRuntime {
@@ -92,7 +169,12 @@ function Install-PatchedRuntime {
     }
     $safe = $src.Replace('\', '/')
     $commit = "$(git -c "safe.directory=$safe" -C $src rev-parse HEAD)".Trim()
-    if ($commit -ne $Baseline.SDK_COMMIT) { throw "$src is at $commit; expected $($Baseline.SDK_TAG) $($Baseline.SDK_COMMIT)" }
+    if ($commit -ne $Baseline.SDK_COMMIT) {
+        # A local checkout may lack the release commit but still hold its tree, which is the content the patches apply to.
+        $tree = $Baseline['SDK_GIT_TREE']
+        $hasTree = $Modular -and $tree -and -not [string]::IsNullOrEmpty("$(git -c "safe.directory=$safe" -C $src cat-file -t "$tree^{tree}" 2>$null)")
+        if (-not $hasTree) { throw "$src is at $commit; expected $($Baseline.SDK_TAG) $($Baseline.SDK_COMMIT)" }
+    }
     $top = "$(git -c "safe.directory=$safe" -C $src rev-parse --show-toplevel)".Trim()
     if (-not $top -or [IO.Path]::GetFullPath($top) -ne $src) {
         throw "ReXGlue work directory is not the root of the managed SDK clone: $src"
@@ -130,6 +212,7 @@ function Install-PatchedRuntime {
         REXGPU_PGO_USE = $pgo
         REXGLUE_ENABLE_TRACY = 'OFF'
     }
+    if ($Modular) { $settings['REXGLUE_BUILD_TESTS'] = 'OFF' }
     $toolchain = Get-BuildToolchain
     $savedEnv = Save-BuildEnvironment
     Push-Location $src
@@ -158,7 +241,7 @@ function Install-PatchedRuntime {
         }
         $jobPlan = Get-BuildJobLimit -RequestedJobs $Jobs -AvailableMemoryMB (Get-AvailableMemoryMB) -EnvOverride "$($env:IM2_BUILD_JOBS)"
         foreach ($config in $RuntimeBuildConfigs) {
-            $targets = if ($config -eq 'Release') { $RuntimeBuildTargets + $RuntimeReleaseOnlyTargets } else { $RuntimeBuildTargets }
+            $targets = Get-RuntimeTargets $config
             Invoke-Native "ReXGlue build ($config)" { & $toolchain.CMake --build $binDir --config $config --target $targets --parallel $jobPlan.Jobs }
         }
     } finally {
@@ -166,6 +249,10 @@ function Install-PatchedRuntime {
         Restore-BuildEnvironment $savedEnv
     }
 
+    if ($Modular) {
+        Install-ModularRuntime $src $inputsSha256
+        return
+    }
     $built = @{}
     $hashes = @{}
     foreach ($leaf in $RuntimeFiles) {

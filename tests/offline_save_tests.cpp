@@ -5,16 +5,16 @@
 #include <string>
 #include <vector>
 
-#include <rex/system/achievement_manager.h>
-#include <rex/system/achievement_store.h>
-#include <rex/system/kernel_state.h>
-#include <rex/system/xam/user_profile.h>
+#include <rex/xam/user_profile.h>
+
+#include "xam/achievement_manager.h"
 
 #include "test_isolation.h"
 
-using namespace rex::system;
-using namespace rex::system::xam;
-using AchievementInfo = rex::system::AchievementInfo;
+using rex::xam::AchievementManager;
+using rex::xam::AchievementNotification;
+using rex::xam::AchievementUnlockResult;
+using rex::xam::X_USER_PROFILE_SETTING;
 
 namespace {
 
@@ -49,9 +49,9 @@ void Check(bool condition, const std::string& what) {
 
 void TestProfileSettingLayout() {
   X_USER_PROFILE_SETTING s{};
-  s.from = 0;
+  s.from = 0u;
   s.xuid = 0x1234567890ABCDEULL;
-  s.setting_id = 0x00003F01;
+  s.setting_id = 0x00003F01u;
   s.data.type = 6;  // BINARY
 
   uint8_t raw[40];
@@ -82,13 +82,13 @@ void TestAchievementUnlockAndPersistence() {
   AchievementManager manager;
 
   // Register achievements (simulating XDBF metadata).
-  AchievementInfo a1{1, "Complete Mission 1", "Finish the first mission", "", "", 0, 50, 0};
-  AchievementInfo a2{2, "Complete Campaign", "Finish the campaign", "", "", 0, 200, 0};
-  manager.RegisterAchievement(a1);
-  manager.RegisterAchievement(a2);
+  const rex::Achievement a1{1, "Complete Mission 1", "Finish the first mission", "", "", 0, 50, 0};
+  const rex::Achievement a2{2, "Complete Campaign", "Finish the campaign", "", "", 0, 200, 0};
+  Check(manager.RegisterAchievement(a1).has_value(), "achievement 1 accepted");
+  Check(manager.RegisterAchievement(a2).has_value(), "achievement 2 accepted");
+  Check(!manager.RegisterAchievement(rex::Achievement{}).has_value(), "id 0 is refused");
 
-  Check(manager.FindAchievement(1).has_value(), "achievement 1 registered");
-  Check(manager.FindAchievement(2).has_value(), "achievement 2 registered");
+  Check(manager.ListAchievements().size() == 2, "both achievements listed");
   Check(!manager.IsUnlocked(1), "achievement 1 not unlocked initially");
   Check(!manager.IsUnlocked(2), "achievement 2 not unlocked initially");
 
@@ -96,7 +96,7 @@ void TestAchievementUnlockAndPersistence() {
   auto r1 = manager.UnlockAchievement(1, AchievementNotification::kSuppress);
   Check(r1 == AchievementUnlockResult::kUnlocked, "achievement 1 unlock returns kUnlocked");
   Check(manager.IsUnlocked(1), "achievement 1 is unlocked");
-  Check(manager.GetUnlockTime(1) > 0, "achievement 1 has unlock time");
+  Check(manager.GetUnlockTime(1).value_or(0) > 0, "achievement 1 has unlock time");
 
   // Re-unlocking should return kAlreadyUnlocked.
   auto r1b = manager.UnlockAchievement(1, AchievementNotification::kSuppress);
@@ -117,14 +117,14 @@ void TestAchievementUnlockAndPersistence() {
   manager.SaveUnlockState();
 
   AchievementManager manager2;
-  manager2.RegisterAchievement(a1);
-  manager2.RegisterAchievement(a2);
+  (void)manager2.RegisterAchievement(a1);
+  (void)manager2.RegisterAchievement(a2);
   manager2.SetUnlockSavePath(tmp_path);
   manager2.LoadUnlockState();
 
   Check(manager2.IsUnlocked(1), "achievement 1 persists after save/load");
   Check(!manager2.IsUnlocked(2), "achievement 2 remains locked after save/load");
-  Check(manager2.GetUnlockTime(1) > 0, "achievement 1 unlock time persists");
+  Check(manager2.GetUnlockTime(1).value_or(0) > 0, "achievement 1 unlock time persists");
 
   Check(sandbox.CleanupAll(), "temporary unlock state removed");
 }
