@@ -658,6 +658,7 @@ if ($Group -in 'All', 'BuildTestReleaseHardening') {
         @{ Check = 'Runtime workflow: baseline, fingerprint, stamp, stock and stale files, staging and platform independence'; Script = 'tests/runtime_workflow_tests.ps1'; Seconds = 150; Both = $true }
         @{ Check = 'Incremental build: timestamps, stable partitions, precompiled headers and write-if-changed on isolated fixtures'; Script = 'tests/incremental_build_tests.ps1'; Seconds = 400; Both = $false }
         @{ Check = 'Codegen and CPU gates: declared, compiled and linked symbols, instruction baseline'; Script = 'tests/codegen_cpu_gate_tests.ps1'; Seconds = 300; Both = $false }
+        @{ Check = 'Codegen publication: required headers, incomplete output, regeneration and write-if-changed'; Script = 'tests/codegen_publication_tests.ps1'; Seconds = 240; Both = $false }
         @{ Check = 'Test runner: progress, ETA, history, job plan, timeouts and exit codes'; Script = 'tests/test_runner_tests.ps1'; Seconds = 240; Both = $true }
         @{ Check = 'Release hardening: version, names, SHA-256, content scanner and packaging safety'; Script = 'tests/release_hardening_tests.ps1'; Seconds = 300; Both = $true }
     )
@@ -829,6 +830,35 @@ if ($Group -in 'All', 'Codegen') {
         }
     } else {
         Add-NotRun 'Discovered functions in the generated sources' 'generated sources are absent'
+    }
+}
+
+if ($Group -eq 'Codegen') {
+    Invoke-Check 'Codegen publication: required headers, incomplete output, regeneration and write-if-changed' {
+        Invoke-ScriptTest 'tests/codegen_publication_tests.ps1' 240 $false
+    }
+    if (Test-Path -LiteralPath (Join-Path $Root 'generated/codegen-inputs.stamp')) {
+        Invoke-Check 'Guest output is complete and current' {
+            $hostPath = (Get-Process -Id $PID).Path
+            $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'codegen.ps1'), '-Check') $Root 120
+            if ($code) { throw "Codegen verification exited with $code" }
+        }
+        Invoke-Check 'Generated declarations, definitions and registrations agree' {
+            $hostPath = (Get-Process -Id $PID).Path
+            $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'check-guest-symbols.ps1')) $Root 180
+            if ($code) { throw "Guest symbol check exited with $code" }
+        }
+        if ($env:OS -eq 'Windows_NT') {
+            Invoke-Check 'Generated guest units compile (PCH, init, register, first partition)' {
+                . (Join-Path $PSScriptRoot 'rexruntime-patch.ps1')
+                . (Join-Path $PSScriptRoot 'build-common.ps1')
+                . (Join-Path $PSScriptRoot 'test-build.ps1')
+                $directory = Resolve-TestBuildDir $Root $BuildDir
+                [void](Invoke-TestBuild $Root $directory @('iron_man_2_guest_compile_check') $false)
+            }
+        }
+    } else {
+        Add-NotRun 'Guest output is complete and current' 'generated sources are absent'
     }
 }
 

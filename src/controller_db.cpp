@@ -108,6 +108,13 @@ std::string FormatUnmappedJoystickDiagnostic(std::string_view name, std::string_
 
 ControllerDbChoice ConfigureHidMappingsFile(const fs::path& user_data_root, const fs::path& port_folder) {
   ControllerDbChoice choice;
+  const auto apply_mappings = [](std::string_view value) {
+    if (FindSetting(kHidMappingsFileSetting)) {
+      SetSettingText(kHidMappingsFileSetting, value);
+    } else {
+      QueueSettingText(kHidMappingsFileSetting, value, rex::SettingLayer::kTitle);
+    }
+  };
   const std::string configured = SettingText(kHidMappingsFileSetting);
   if (!configured.empty()) {
     choice = {ControllerDbSource::kCustom, rex::string::to_path(configured)};
@@ -116,7 +123,9 @@ ControllerDbChoice ConfigureHidMappingsFile(const fs::path& user_data_root, cons
     if (const auto found = FindFirstExistingControllerDb(candidates)) {
       const bool user = !user_data_root.empty() && *found == candidates.front();
       choice = {user ? ControllerDbSource::kUserData : ControllerDbSource::kPortFolder, *found};
-      SetSettingText(kHidMappingsFileSetting, rex::string::PathToUTF8(*found));
+      apply_mappings(rex::string::PathToUTF8(*found));
+    } else {
+      apply_mappings("");
     }
   }
   {

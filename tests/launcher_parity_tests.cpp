@@ -45,6 +45,7 @@
 #include "trg/platform.h"
 
 #include "achievement_toast_settings.h"
+#include "app_settings.h"
 #include "aspect_ratio.h"
 #include "controller_glyphs.h"
 #include "corner_overlay.h"
@@ -57,6 +58,7 @@
 #include "internal_render_scale.h"
 #include "keybinds.h"
 #include "language.h"
+#include "launcher.h"
 #include "launcher_pages.h"
 #include "launcher_quit.h"
 #include "localization/active_language.h"
@@ -65,12 +67,15 @@
 #include "platform.h"
 #include "play_gate.h"
 #include "presentation_setting.h"
+#include "relaunch_command.h"
 #include "report_history.h"
+#include "setting_access.h"
 #include "settings.h"
 #include "skip_intro.h"
 #include "test_isolation.h"
 #include "updater/update_ui.h"
 #include "user_data.h"
+#include "window_size.h"
 #include "window_title.h"
 
 // The guest originals behind the host hooks this executable links; nothing here runs guest code.
@@ -95,7 +100,7 @@ void Expect(bool ok, const char* expression, int line) {
 }
 #define EXPECT(condition) Expect(static_cast<bool>(condition), #condition, __LINE__)
 
-const std::string kWindowUnits = std::string("iron_man_2_window_size_units = \"physical\"\n");
+const std::string kWindowUnits = std::string("iron_man_2.window_size_units = \"physical\"\n");
 
 bool Has(const std::string& text, std::string_view needle) { return text.find(needle) != std::string::npos; }
 
@@ -2049,6 +2054,102 @@ void TestAchievementToast() {
   ApplyAchievementToastSettings(true);
 }
 
+void TestPlayRelaunchAndWindowMigration(isolation::TestSandbox& sandbox) {
+  std::printf("Play relaunch decision, CLI/TOML precedence, player window preservation and DPI migration\n");
+  im2_test::RegisterPortSettings();
+
+  const auto reset_launcher_flags = [] {
+    ResetSetting("iron_man_2.launcher");
+    ResetSetting("iron_man_2.skip_launcher");
+    ResetSetting("iron_man_2.relaunch_attempt");
+    ClearRememberedPlayerWindow();
+  };
+
+  const auto cli_from = [](std::initializer_list<std::string> items) {
+    const std::vector<std::string> vec(items);
+    return ResolveLauncherCliOverrides(vec);
+  };
+
+  // First run without skip_launcher opens the launcher when game files are ready.
+  reset_launcher_flags();
+  EXPECT(DecideShowLauncher(true, cli_from({}), false));
+
+  // Child process receiving canonical --iron_man_2.skip_launcher=true skips the launcher even if player TOML has
+  // iron_man_2.launcher = true and iron_man_2.skip_launcher = false.
+  {
+    const Folders folders = MakeFolders(sandbox, "iron_man_2.launcher = true\niron_man_2.skip_launcher = false\n");
+    LoadPlayerSettings(folders.settings);
+    const LauncherCliOverrides cli = cli_from({"--iron_man_2.skip_launcher=true", "--iron_man_2.relaunch_attempt=1"});
+    EXPECT(cli.skip_launcher.has_value() && *cli.skip_launcher);
+    EXPECT(cli.relaunch_attempt == 1);
+    EXPECT(!DecideShowLauncher(true, cli, false));
+    // Transient flag is reset after consumption so a later check does not skip unexpectedly.
+    EXPECT(!Settings().skip_launcher.Get());
+    EXPECT(DecideShowLauncher(true, cli_from({}), false));
+    // Missing game files always open the launcher even with skip_launcher=true.
+    EXPECT(ShouldShowLauncher(folders.game, cli));
+  }
+
+  // Legacy alias --iron_man_2_skip_launcher=true and bare --iron_man_2_skip_launcher are accepted.
+  reset_launcher_flags();
+  EXPECT(!DecideShowLauncher(true, cli_from({"--iron_man_2_skip_launcher=true"}), false));
+  EXPECT(!DecideShowLauncher(true, cli_from({"--iron_man_2_skip_launcher"}), false));
+
+  // Duplicate/conflicting CLI flags follow last-wins precedence; CLI --iron_man_2.launcher=true beats TOML false.
+  {
+    const Folders folders = MakeFolders(sandbox, "iron_man_2.launcher = false\n");
+    LoadPlayerSettings(folders.settings);
+    EXPECT(!DecideShowLauncher(true, cli_from({}), false));
+    EXPECT(DecideShowLauncher(true, cli_from({"--iron_man_2.launcher=true"}), false));
+    const LauncherCliOverrides dup_skip =
+        cli_from({"--iron_man_2_skip_launcher=true", "--iron_man_2.skip_launcher=false", "--iron_man_2.skip_launcher=true"});
+    EXPECT(dup_skip.skip_launcher.has_value() && *dup_skip.skip_launcher);
+    EXPECT(!DecideShowLauncher(true, dup_skip, false));
+    const LauncherCliOverrides dup_show = cli_from({"--iron_man_2.skip_launcher=true", "--no-iron_man_2.skip_launcher"});
+    EXPECT(dup_show.skip_launcher.has_value() && !*dup_show.skip_launcher);
+    EXPECT(DecideShowLauncher(true, cli_from({"--iron_man_2.launcher=true", "--no-iron_man_2.skip_launcher"}), false));
+  }
+
+  // RememberPlayerWindow preserves the player's 1280x720/monitor=1 settings across PrepareLauncherWindow, while
+  // MarkWindowCreated records the live created window so WindowChanged distinguishes unchanged vs changed windows.
+  reset_launcher_flags();
+  {
+    const Folders folders = MakeFolders(sandbox, "ui.window_width = 1280\nui.window_height = 720\nui.monitor = 1\n"
+                                                 "ui.fullscreen = false\n" + kWindowUnits);
+    LoadPlayerSettings(folders.settings);
+    RememberPlayerWindow();
+    SetSettingText("ui.window_width", "1600");
+    SetSettingText("ui.window_height", "900");
+    SetSettingText("ui.monitor", "0");
+    SetSettingText("ui.fullscreen", "false");
+    GameSettings settings;
+    settings.Capture(folders.settings, folders.shipped);
+    settings.CaptureLateRegistered();
+    settings.MarkWindowCreated();
+    EXPECT(settings.Get("window_width") == "1280" && settings.Get("window_height") == "720");
+    EXPECT(settings.Get("monitor") == "1" && settings.Get("fullscreen") == "false");
+    EXPECT(settings.WindowChanged());
+    settings.Set("window_width", "1600");
+    settings.Set("window_height", "900");
+    EXPECT(!settings.WindowChanged());
+    ClearRememberedPlayerWindow();
+  }
+
+  // Window-size units migration: legacy files convert once at 125% DPI, write canonical iron_man_2.window_size_units,
+  // and stay idempotent on repeated runs (whether marked with legacy or canonical key).
+  {
+    const std::string logical = "ui.window_width = 1280\nui.window_height = 720\n";
+    const std::string migrated = MigrateWindowSizeUnits(logical, 1.25);
+    EXPECT(Has(migrated, "ui.window_width = 1600") && Has(migrated, "ui.window_height = 900"));
+    EXPECT(Has(migrated, "iron_man_2.window_size_units = \"physical\""));
+    EXPECT(MigrateWindowSizeUnits(migrated, 1.25) == migrated);
+    const std::string legacy_marked = "iron_man_2_window_size_units = \"physical\"\nui.window_width = 1600\nui.window_height = 900\n";
+    EXPECT(MigrateWindowSizeUnits(legacy_marked, 1.25) == legacy_marked);
+  }
+
+  reset_launcher_flags();
+}
+
 }  // namespace
 
 int main() {
@@ -2082,6 +2183,7 @@ int main() {
   TestAboutLinks(sandbox);
   TestSizes(sandbox);
   TestLocalization(sandbox);
+  TestPlayRelaunchAndWindowMigration(sandbox);
   EXPECT(sandbox.CleanupAll());
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

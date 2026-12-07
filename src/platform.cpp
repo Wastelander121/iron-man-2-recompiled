@@ -513,9 +513,7 @@ void CheckWindowDisplay(void* native_window, int monitor) {
 
 bool RelaunchSelf(std::wstring_view extra_args) {
   BeginSessionLogHandoff();
-  std::wstring command_line = GetCommandLineW();
-  command_line += L' ';
-  command_line += extra_args;
+  std::wstring command_line = BuildWindowsRelaunchCommandLine(GetCommandLineW(), extra_args);
   wchar_t exe[MAX_PATH];
   if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
     CancelSessionLogHandoff();

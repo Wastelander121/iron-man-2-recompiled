@@ -69,8 +69,9 @@ function Get-GuestSymbolProblems($Inventory, [int]$Limit = 10) {
     }
     & $add 'defined more than once' @($Inventory.Defined.Keys | Where-Object { $Inventory.Defined[$_].Count -gt 1 } | Sort-Object)
     & $add 'declared but never defined' @($Inventory.Declared.Keys | Where-Object { -not $Inventory.Defined.ContainsKey($_) -and -not (Test-RuntimeImport $_) } | Sort-Object)
-    # ReXGlue 0.13 declares callees in per-partition headers; only an aggregate header lists every definition.
-    if ($Inventory.Files.Aggregate) { & $add 'defined but never declared' @($Inventory.Defined.Keys | Where-Object { -not $Inventory.Declared.ContainsKey($_) } | Sort-Object) }
+    # *_init.h includes the aggregate header, beside the per-partition ones.
+    if (-not $Inventory.Files.Aggregate) { $problems.Add('missing the aggregate declaration header *_funcs.h') }
+    else { & $add 'defined but never declared' @($Inventory.Defined.Keys | Where-Object { -not $Inventory.Declared.ContainsKey($_) } | Sort-Object) }
     & $add 'registered but never defined' @($byName.Keys | Where-Object { -not $Inventory.Defined.ContainsKey($_) -and -not (Test-RuntimeImport $_) } | Sort-Object)
     & $add 'defined but never registered' @($Inventory.Defined.Keys | Where-Object { -not $byName.ContainsKey($_) } | Sort-Object)
     & $add 'registered more than once' $duplicateNames

@@ -184,6 +184,9 @@ class WindowHost final : public rex::ui::IUIEventListener {
     using Type = rex::InputEvent::Type;
     switch (e.type) {
       case Type::kKeyDown:
+        if (launcher_open_) {
+          iron_man_2::NotifyLauncherInputActivity();
+        }
         OnKeyDown(e);
         break;
       case Type::kKeyUp:
@@ -198,12 +201,18 @@ class WindowHost final : public rex::ui::IUIEventListener {
         last_y_ = e.y;
         has_position_ = true;
         if (iron_man_2::MouseMotionIsActivity(dx, dy)) {
+          if (launcher_open_) {
+            iron_man_2::NotifyLauncherInputActivity();
+          }
           NoteMouse();
         }
         break;
       }
       case Type::kButtonDown:
       case Type::kWheel:
+        if (launcher_open_) {
+          iron_man_2::NotifyLauncherInputActivity();
+        }
         NoteMouse();
         break;
       default:
@@ -230,6 +239,9 @@ class WindowHost final : public rex::ui::IUIEventListener {
     ui->PostTask([this] {
       if (!active_.load(std::memory_order_relaxed)) {
         return;
+      }
+      if (launcher_open_) {
+        iron_man_2::NotifyLauncherInputActivity();
       }
       cursor_.ControllerActivity();
       UpdateCursor();

@@ -4,8 +4,13 @@
   SDK installation is kept in `tools/rexglue/win-amd64-0.10.0`. Going back is more than swapping the SDK folder; see
   [Rollback](#rollback).
 - **New baseline**: ReXGlue `v0.13.1` (commit `0834472ee354e10b90555019c89a921dc14369f0`, tree
-  `133b5acddcf5509a4c43fd560d954a525ba6ca1a`), stack `patches/rexglue-sdk-v0.13`. The tag's `CMakeLists.txt` still
-  declares `VERSION 0.13.0`; the identity is given by the commit and the tree.
+  `133b5acddcf5509a4c43fd560d954a525ba6ca1a`), stack `patches/rexglue-sdk-v0.13`.
+- **Version string**: `VERSION 0.13.0` in the tag's `CMakeLists.txt` is only a floor; upstream derives the version from
+  the `v*` tags of the source checkout (`cmake/rex_version.cmake`). A clone of tag `v0.13.1` reports `0.13.1`. A checkout
+  that holds the `v0.13.1` tree but only the `v0.13.0` tag reports `0.13.0`, which CMake, the launcher footer and the
+  codegen manifest then show; the SDK installed during the migration is such a build. Both strings are accepted when all
+  version files agree. The identity is given by the commit and the tree (`sdk_commit` and the input fingerprint in
+  `rexruntime-patch.txt`), not by the version string.
 - **Cutover state**: the selector names `rexglue-sdk-v0.13`, the patched SDK is installed in `tools/rexglue/win-amd64`,
   and the host, launcher, settings migration, codegen and headless test suites run on v0.13.1. The game, the launcher and
   the real Linux build have not been run on v0.13.1: gameplay, hardware-specific behavior and Linux remain unvalidated.
@@ -14,8 +19,8 @@
   `EA928EEEDA906E8E1B6D0BC3D67C0A8969E1C35BE42A349E3A2F94CDF003162C`. The hashes of the release's runtime files are not
   in `baseline.env` because no release file was verified.
 - **Original inventory**: `158` patches (`133` Windows, `119` Linux).
-- **v0.13.1 inventory**: `118` patches (`100` Windows, `87` Linux): the `115` carried from v0.10 with their original
-  numbers, plus `3` patches added afterwards (see [Added patches](#added-patches)).
+- **v0.13.1 inventory**: `119` patches (`101` Windows, `88` Linux): the `115` carried from v0.10 with their original
+  numbers, plus `4` patches added afterwards (see [Added patches](#added-patches)).
 - **Selector**: `patches/rexglue-sdk-stack.env` (`ACTIVE_SDK_STACK`), read by `tools/rexruntime-patch.ps1`
   (`Get-RexglueStackName`) and by `tools/rexglue-stack.sh`.
 
@@ -71,6 +76,12 @@ instead of `uint32_t`, `REX_STACK_STORE_*` for stack accesses) and gains the fil
 `codegen.build.stamp` and `codegen.mmio.json`. Codegen writes `sdk_version = "0.13.0"` to the manifest. For that reason
 the generated code can only be published together with the host cutover: mixing v0.13 code with v0.10 headers does not
 compile.
+
+The published `generated/default` holds 244 files: `sources.cmake`, the `_pch.h`, `_funcs.h`, `_init.h`, `_init.cpp` and
+`_register.cpp` files, 117 `_funcs.N.h` and `_recomp.N.cpp` pairs (stable partitioning keeps the earlier assignment),
+`codegen.partition.json`, `codegen.mmio.json` and the two generator stamps. `_init.h` includes the aggregate `_funcs.h`.
+Publication refuses a generator file that is not on its list and an include that would not be published, and
+`tools/test.ps1 -Group Codegen` compiles `_init.cpp`, `_register.cpp` and the first partition.
 
 ## Architecture conflicts
 
@@ -201,6 +212,7 @@ ledger test matches patches by name, not by number.
 | `0161-ui-export-image-decode.patch` | windows,linux | Crackdown | Exports `rex::ui::DecodeImageRGBA` from `rexui` in the public header `rex/ui/image_decode.h`, so the host decodes its own artwork with the SDK's stb copy |
 | `0162-filesystem-open-xex-title-xdbf.patch` | windows,linux | Crackdown | Adds `IFileSystemFactory::OpenXEXTitleXDBF` (interface version 3) so the launcher reads a title's achievements from its XEX before the title loads |
 | `0205-ui-achievement-toast-switch-and-heading.patch` | windows,linux | Crackdown | Exports `rex::ui::SetAchievementToastsEnabled` and `SetAchievementToastHeading` from `rexui` (public header `rex/ui/achievement_toast_text.h`), so `achievement_notifications` mutes the toast and the heading follows the selected language; Crackdown 0180 gave the heading, the switch and the bounded queue are added |
+| `0206-present-thread-overlay-pacing.patch` | windows,linux | Crackdown | Paces overlay-only presents in `rexgpu` (`src/gpu/present_thread.cpp`) while no title frames arrive instead of blocking on the 100 ms title frame wait, exporting `rex/gpu/overlay_pacing.h` for host 60/20/4 Hz pacing, immediate wake on input/resize/restore and separate wait/present timing; derived from Crackdown 0171 |
 
 ## Decisions per patch
 

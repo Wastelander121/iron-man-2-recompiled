@@ -53,6 +53,7 @@ const char kOldConfig[] =
     "vsync = false\n"
     "keybind_jump = \"Space\"\n"
     "hid_mappings_file = \"gamecontrollerdb.txt\"\n"
+    "iron_man_2_window_size_units = \"physical\"\n"
     "some_game_specific_key = 7\n"
     "\n"
     "[extra]\n"
@@ -68,7 +69,7 @@ void TestNamesAreRenamed() {
                               "iron_man_2.upscaler = ", "iron_man_2.upscaler_sharpness = ",
                               "gpu.xenos.present_fsr_sharpness_reduction = ", "gpu.xenos.native_2x_msaa = ",
                               "gpu.d3d12.render_target_path = ", "gpu.vsync = ", "hid.keybind_jump = ",
-                              "hid.sdl.mappings_file = "}) {
+                              "hid.sdl.mappings_file = ", "iron_man_2.window_size_units = "}) {
     CHECK(Has(migrated, current));
   }
   CHECK(!Has(migrated, "\ncache_root = \"D:"));
@@ -114,6 +115,10 @@ void TestRegistryAcceptsStoredAndCurrentNames() {
   CHECK(im2_test::GetFlag("resolution_scale") == "1");
   CHECK(im2_test::SetFlag("iron_man_2_frame_rate", "60") && im2_test::GetFlag("iron_man_2.frame_rate") == "60");
   CHECK(im2_test::SetFlag("iron_man_2_upscaler", "cas") && im2_test::GetFlag("iron_man_2.upscaler") == "cas");
+  CHECK(im2_test::SetFlag("iron_man_2_window_size_units", "physical") &&
+        im2_test::GetFlag("iron_man_2.window_size_units") == "physical");
+  CHECK(iron_man_2::CanonicalSettingName("iron_man_2_window_size_units") == "iron_man_2.window_size_units");
+  CHECK(iron_man_2::CanonicalSettingName("iron_man_2_relaunch_attempt") == "iron_man_2.relaunch_attempt");
   CHECK(!im2_test::SetFlag("iron_man_2_upscaler_sharpness", "not-a-number"));
   CHECK(!im2_test::SetFlag("a_setting_nobody_registered", "1"));
   CHECK(iron_man_2::CanonicalSettingName("vsync") == "gpu.vsync");
@@ -213,6 +218,30 @@ void TestSettingsInfrastructure() {
   }
   CHECK(!names.empty() && names.count("iron_man_2.achievement_notifications") == 1);
   CHECK(im2_test::GetFlag("iron_man_2.achievement_notifications") == "true");
+
+  // Transient relaunch flags must never be saved; window_size_units loads cleanly without unknown warnings.
+  CHECK(registry.SetText(rex::SettingLayer::kCommandLine, "iron_man_2.skip_launcher", "true").has_value());
+  CHECK(registry.SetText(rex::SettingLayer::kCommandLine, "iron_man_2.relaunch_attempt", "2").has_value());
+  const std::filesystem::path transient_dir = g_sandbox.NewDir("settings_transient");
+  const std::filesystem::path transient_file = transient_dir / "saved.toml";
+  CHECK(registry.Save(transient_file).has_value());
+  const std::string saved_text = isolation::ReadText(transient_file);
+  CHECK(!Has(saved_text, "skip_launcher"));
+  CHECK(!Has(saved_text, "relaunch_attempt"));
+  CHECK(iron_man_2::ResetSetting("iron_man_2.skip_launcher"));
+  CHECK(iron_man_2::ResetSetting("iron_man_2.relaunch_attempt"));
+
+  const std::filesystem::path units_file = transient_dir / "units.toml";
+  CHECK(g_sandbox.Write(units_file, "iron_man_2.window_size_units = \"physical\"\n"));
+  CHECK(registry.Find("iron_man_2.window_size_units").has_value());
+  CHECK(registry.IsAlias("iron_man_2_window_size_units"));
+  CHECK(registry.Find("iron_man_2_window_size_units").has_value());
+  CHECK(registry.Load(units_file, rex::SettingLayer::kFile).has_value());
+  CHECK(im2_test::GetFlag("iron_man_2.window_size_units") == "physical");
+  const std::filesystem::path legacy_units_file = transient_dir / "legacy_units.toml";
+  CHECK(g_sandbox.Write(legacy_units_file, "iron_man_2_window_size_units = \"physical\"\n"));
+  CHECK(registry.Load(legacy_units_file, rex::SettingLayer::kFile).has_value());
+  CHECK(im2_test::GetFlag("iron_man_2.window_size_units") == "physical");
 }
 
 int main() {

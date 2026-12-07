@@ -117,3 +117,4 @@
 0203-vulkan-presenter-spatial-upscalers.patch          windows,linux         rexgpu-xenos-vulkan                      reference pair:0202
 0204-d3d12-presenter-nvidia-image-scaling.windows.patch      windows        rexgpu-xenos-d3d12                       reference d3d12-only
 0205-ui-achievement-toast-switch-and-heading.patch          windows,linux  rexui,rexui-sdl3                         crackdown  shared
+0206-present-thread-overlay-pacing.patch                     windows,linux  rexgpu                                   crackdown  shared

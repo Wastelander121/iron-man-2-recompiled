@@ -1,0 +1,422 @@
+Paces overlay-only presents while the title produces no frames, with configurable rate and immediate wake.
+
+The present thread waited up to 100 ms for a new title frame before every present, and overlays are drawn only
+during a present. With no title frame arriving, as in the launcher before the title starts or while the title
+stalls, overlays refreshed at ~10 Hz and every frame stalled for the full 100 ms wait. Based on Crackdown's
+0171-present-thread-redraws-overlays-without-title-frames.patch, extended to support host-requested overlay
+frame rate limits (60 Hz active, 20 Hz idle, 4 Hz minimized), immediate condition-variable wake on input,
+resize or restore without busy-waiting, and separate measurement of wait and present durations via
+rex/gpu/overlay_pacing.h. While the title produces frames, or when no overlay is drawn and no overlay rate is
+requested, title presentation uses the 100 ms wait unchanged. Shared across Direct3D 12 and Vulkan.
+
+diff --git a/include/rex/gpu/overlay_pacing.h b/include/rex/gpu/overlay_pacing.h
+new file mode 100644
+index 00000000..c5d4c231
+--- /dev/null
++++ b/include/rex/gpu/overlay_pacing.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <cstdint>
++
++#include <rex/platform.h>
++
++namespace rex::gpu {
++
++struct OverlayFrameTiming {
++  int64_t wait_ns = 0;
++  int64_t present_ns = 0;
++  uint64_t sequence = 0;
++};
++
++/** Sets the overlay-only present rate in Hz while no title frames arrive (0 defaults to 60 Hz). */
++REX_GPU_API void SetOverlayFrameRateLimit(double hz);
++
++/** Wakes an idle or minimized overlay-only present wait immediately. */
++REX_GPU_API void WakeOverlayPresent();
++
++/** Returns the wait and present durations of the last completed overlay-only present. */
++REX_GPU_API OverlayFrameTiming GetLastOverlayFrameTiming();
++
++/** Resets recorded overlay-only frame timing (for dialog open/close transitions). */
++REX_GPU_API void ResetOverlayFrameTiming();
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/graphics_state.h b/src/gpu/graphics_state.h
+index d9a55521..4c9a8d6e 100644
+--- a/src/gpu/graphics_state.h
++++ b/src/gpu/graphics_state.h
+@@ -49,6 +49,7 @@ struct GraphicsSystem::State {
+   rex::gpu::IXenosGraphicsDriver* xenos = nullptr;
+   std::jthread present_thread;
+   std::atomic<bool> present_finished{false};
++  std::atomic<bool> title_attached{false};
+ 
+   mutable std::mutex stats_mutex;
+   std::deque<std::chrono::steady_clock::time_point> frame_times;
+diff --git a/src/gpu/graphics_system.cpp b/src/gpu/graphics_system.cpp
+index b2d79c11..8f31f0a2 100644
+--- a/src/gpu/graphics_system.cpp
++++ b/src/gpu/graphics_system.cpp
+@@ -5,6 +5,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/platform.h>
+ #include <rex/gpu/graphics_driver.h>
++#include <rex/gpu/overlay_pacing.h>
+ #include <rex/xenos/register.h>
+ #include <rex/utility.h>
+ 
+@@ -146,12 +147,14 @@ void GraphicsSystem::Stop() {
+   State& state = *state_;
+   if (state.present_thread.joinable()) {
+     state.present_thread.request_stop();
++    WakeOverlayPresent();
+     while (!state.present_finished.load() && state.serve_ui &&
+            state.serve_ui(std::chrono::milliseconds{2})) {}
+     state.present_thread.join();
+   }
+   state.driver = nullptr;
+   state.xenos = nullptr;
++  state.title_attached.store(false, std::memory_order_release);
+ }
+ 
+ Result<void> GraphicsSystem::AttachTitle(const TitleInfo& info, IPhysicalMemory& memory,
+@@ -161,12 +164,19 @@ Result<void> GraphicsSystem::AttachTitle(const TitleInfo& info, IPhysicalMemory&
+     state_->memory = &memory;
+     return {};
+   }
+-  return state_->driver->AttachTitle(info, memory, watch, interrupts);
++  auto attached = state_->driver->AttachTitle(info, memory, watch, interrupts);
++  if (attached) {
++    state_->title_attached.store(true, std::memory_order_release);
++    WakeOverlayPresent();
++  }
++  return attached;
+ }
+ 
+ void GraphicsSystem::DetachTitle() {
++  state_->title_attached.store(false, std::memory_order_release);
+   if (state_->driver != nullptr) {
+     state_->driver->DetachTitle();
++    WakeOverlayPresent();
+   } else {
+     state_->memory = nullptr;
+   }
+@@ -182,6 +192,7 @@ void GraphicsSystem::OnSurfaceResized(u32 width, u32 height) {
+   state_->width = width;
+   state_->height = height;
+   state_->resize_pending = true;
++  WakeOverlayPresent();
+ }
+ 
+ void GraphicsSystem::InitializeRingBuffer(u32 address, u32 size_log2) {
+diff --git a/src/gpu/overlay_pacing_policy.h b/src/gpu/overlay_pacing_policy.h
+new file mode 100644
+index 00000000..9e4f3b81
+--- /dev/null
++++ b/src/gpu/overlay_pacing_policy.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace rex::gpu {
++
++inline constexpr uint32_t kDefaultFrameWaitMs = 100;
++inline constexpr double kDefaultOverlayFrameHz = 60.0;
++inline constexpr double kMinOverlayFrameHz = 1.0;
++inline constexpr double kMaxOverlayFrameHz = 240.0;
++inline constexpr int64_t kOverlayNsPerSecond = 1'000'000'000;
++inline constexpr uint32_t kTitleAttachedOverlaySliceMs = 16;
++
++inline double EffectiveOverlayFrameHz(double requested_hz) {
++  if (!(requested_hz > 0.0)) {
++    return kDefaultOverlayFrameHz;
++  }
++  return std::clamp(requested_hz, kMinOverlayFrameHz, kMaxOverlayFrameHz);
++}
++
++inline int64_t OverlayFramePeriodNs(double requested_hz) {
++  return static_cast<int64_t>(double(kOverlayNsPerSecond) / EffectiveOverlayFrameHz(requested_hz));
++}
++
++inline bool ShouldPaceOverlayOnly(bool overlays_drawn, bool has_explicit_limit, bool title_idle) {
++  return title_idle && (overlays_drawn || has_explicit_limit);
++}
++
++inline int64_t AdvanceOverlayDeadlineNs(int64_t now_ns, int64_t current_deadline_ns,
++                                        int64_t period_ns, bool reset_grid) {
++  if (period_ns <= 0) {
++    return now_ns;
++  }
++  if (reset_grid || current_deadline_ns <= 0 || current_deadline_ns - now_ns > period_ns ||
++      now_ns - current_deadline_ns >= 2 * period_ns) {
++    return now_ns + period_ns;
++  }
++  int64_t next = current_deadline_ns + period_ns;
++  if (next <= now_ns) {
++    next = now_ns + period_ns;
++  }
++  return next;
++}
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/present_thread.cpp b/src/gpu/present_thread.cpp
+index e121e9b0..6e78a945 100644
+--- a/src/gpu/present_thread.cpp
++++ b/src/gpu/present_thread.cpp
+@@ -10,18 +10,36 @@
+  */
+ 
+ #include <algorithm>
++#include <cmath>
++#include <condition_variable>
++#include <mutex>
+ #include <thread>
+ 
++#include <rex/gpu/overlay_pacing.h>
++
+ #include "gpu/graphics_state.h"
++#include "gpu/overlay_pacing_policy.h"
+ 
+ namespace rex::gpu {
+ 
+ namespace {
+ 
+-constexpr u32 kFrameWaitMs = 100;
++constexpr u32 kFrameWaitMs = kDefaultFrameWaitMs;
+ constexpr auto kSkipDelay = std::chrono::milliseconds(5);
+ constexpr auto kSleepStep = std::chrono::milliseconds(20);
+ 
++std::mutex g_overlay_mutex;
++std::condition_variable g_overlay_cv;
++double g_overlay_limit_hz = 0.0;
++uint64_t g_overlay_wake_gen = 0;
++OverlayFrameTiming g_overlay_timing{};
++
++int64_t SteadyNowNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
+ void SleepUntil(std::chrono::steady_clock::time_point deadline, const std::stop_token& stop) {
+   while (!stop.stop_requested()) {
+     const auto now = std::chrono::steady_clock::now();
+@@ -33,14 +51,159 @@ void SleepUntil(std::chrono::steady_clock::time_point deadline, const std::stop_
+   }
+ }
+ 
++// Reports whether the overlay hook drew anything, so the loop knows when overlays need their own present cadence.
++class DrawTrackingRenderer final : public IOverlayRenderer {
++ public:
++  explicit DrawTrackingRenderer(IOverlayRenderer& inner) : inner_(inner) {}
++
++  void RenderOverlays(ImDrawData& draw_data) override {
++    drew_ = true;
++    inner_.RenderOverlays(draw_data);
++  }
++
++  bool drew() const { return drew_; }
++
++ private:
++  IOverlayRenderer& inner_;
++  bool drew_ = false;
++};
++
+ }  // namespace
+ 
++void SetOverlayFrameRateLimit(double hz) {
++  const double sanitized = hz > 0.0 ? std::clamp(hz, kMinOverlayFrameHz, kMaxOverlayFrameHz) : 0.0;
++  bool notify = false;
++  {
++    std::lock_guard lock(g_overlay_mutex);
++    if (std::abs(g_overlay_limit_hz - sanitized) > 0.001) {
++      g_overlay_limit_hz = sanitized;
++      ++g_overlay_wake_gen;
++      notify = true;
++    }
++  }
++  if (notify) {
++    g_overlay_cv.notify_all();
++  }
++}
++
++void WakeOverlayPresent() {
++  {
++    std::lock_guard lock(g_overlay_mutex);
++    ++g_overlay_wake_gen;
++  }
++  g_overlay_cv.notify_all();
++}
++
++OverlayFrameTiming GetLastOverlayFrameTiming() {
++  std::lock_guard lock(g_overlay_mutex);
++  return g_overlay_timing;
++}
++
++void ResetOverlayFrameTiming() {
++  std::lock_guard lock(g_overlay_mutex);
++  g_overlay_timing = {};
++}
++
+ void GraphicsSystem::State::PresentLoop(const std::stop_token& stop) {
+   auto next_present = std::chrono::steady_clock::now();
++  auto last_title_frame = next_present;
++  bool has_title_frame = false;
++  bool overlays_drawn = false;
++  uint64_t seen_wake = 0;
++  int64_t overlay_deadline_ns = 0;
++  double last_overlay_hz = 0.0;
++  {
++    std::lock_guard lock(g_overlay_mutex);
++    seen_wake = g_overlay_wake_gen;
++  }
++
+   while (!stop.stop_requested()) {
+-    const rex::gpu::FrameStatus status = driver->WaitForFrame(kFrameWaitMs);
++    const auto loop_now = std::chrono::steady_clock::now();
++    const bool title_idle = !has_title_frame || (loop_now - last_title_frame >= std::chrono::milliseconds(kFrameWaitMs));
++    double requested_hz = 0.0;
++    uint64_t wake_gen = 0;
++    {
++      std::lock_guard lock(g_overlay_mutex);
++      requested_hz = g_overlay_limit_hz;
++      wake_gen = g_overlay_wake_gen;
++    }
++    const bool overlay_only = ShouldPaceOverlayOnly(overlays_drawn, requested_hz > 0.0, title_idle);
++    rex::gpu::FrameStatus status{};
++    const int64_t wait_start_ns = SteadyNowNs();
++    bool overlay_woken = false;
++    if (!overlay_only) {
++      overlay_deadline_ns = 0;
++      last_overlay_hz = 0.0;
++      if (!title_attached.load(std::memory_order_acquire)) {
++        std::unique_lock lock(g_overlay_mutex);
++        g_overlay_cv.wait_for(lock, std::chrono::milliseconds(kFrameWaitMs), [&] {
++          return stop.stop_requested() || g_overlay_wake_gen != seen_wake || g_overlay_limit_hz > 0.0;
++        });
++        seen_wake = g_overlay_wake_gen;
++        lock.unlock();
++        status = driver->WaitForFrame(0);
++      } else {
++        status = driver->WaitForFrame(kFrameWaitMs);
++      }
++    } else {
++      const double effective_hz = EffectiveOverlayFrameHz(requested_hz);
++      const int64_t period_ns = OverlayFramePeriodNs(requested_hz);
++      const bool rate_changed = std::abs(effective_hz - last_overlay_hz) > 0.001;
++      overlay_woken = (wake_gen != seen_wake) || rate_changed;
++      last_overlay_hz = effective_hz;
++      if (overlay_woken) {
++        seen_wake = wake_gen;
++      } else if (overlay_deadline_ns > 0) {
++        const int64_t now_ns = SteadyNowNs();
++        if (now_ns < overlay_deadline_ns) {
++          if (title_attached.load(std::memory_order_acquire)) {
++            while (!stop.stop_requested()) {
++              const int64_t rem_ns = overlay_deadline_ns - SteadyNowNs();
++              if (rem_ns <= 0) {
++                break;
++              }
++              {
++                std::lock_guard lock(g_overlay_mutex);
++                if (g_overlay_wake_gen != seen_wake) {
++                  seen_wake = g_overlay_wake_gen;
++                  overlay_woken = true;
++                  break;
++                }
++              }
++              const u32 slice_ms = static_cast<u32>(
++                  std::clamp<int64_t>((rem_ns + 999'999) / 1'000'000, 1, kTitleAttachedOverlaySliceMs));
++              status = driver->WaitForFrame(slice_ms);
++              if (status.new_frame) {
++                break;
++              }
++            }
++          } else {
++            std::unique_lock lock(g_overlay_mutex);
++            const auto deadline_tp =
++                std::chrono::steady_clock::time_point(std::chrono::nanoseconds(overlay_deadline_ns));
++            g_overlay_cv.wait_until(lock, deadline_tp, [&] {
++              return stop.stop_requested() || g_overlay_wake_gen != seen_wake;
++            });
++            if (g_overlay_wake_gen != seen_wake) {
++              seen_wake = g_overlay_wake_gen;
++              overlay_woken = true;
++            }
++          }
++        }
++      }
++      if (!status.new_frame) {
++        status = driver->WaitForFrame(0);
++      }
++      overlay_deadline_ns = AdvanceOverlayDeadlineNs(SteadyNowNs(), overlay_deadline_ns, period_ns, overlay_woken);
++    }
++    const int64_t wait_ns = std::max<int64_t>(0, SteadyNowNs() - wait_start_ns);
++    if (stop.stop_requested()) {
++      break;
++    }
+     if (status.new_frame) {
+       CountFrame();
++      has_title_frame = true;
++      last_title_frame = std::chrono::steady_clock::now();
+     }
+ 
+     bool resize = false;
+@@ -57,30 +202,51 @@ void GraphicsSystem::State::PresentLoop(const std::stop_token& stop) {
+       driver->ResizeSurface(new_width, new_height);
+     }
+ 
++    const int64_t present_begin_ns = SteadyNowNs();
+     if (!driver->BeginPresent()) {
+-      SleepUntil(std::chrono::steady_clock::now() + kSkipDelay, stop);
++      if (!overlay_only) {
++        SleepUntil(std::chrono::steady_clock::now() + kSkipDelay, stop);
++      }
+       continue;
+     }
++    const int64_t hook_begin_ns = SteadyNowNs();
+     {
+       std::lock_guard lock(hook_mutex);
++      overlays_drawn = false;
+       if (overlay_hook) {
+-        overlay_hook(*driver);
++        DrawTrackingRenderer tracked(*driver);
++        overlay_hook(tracked);
++        overlays_drawn = tracked.drew();
+       }
+     }
++    const int64_t hook_end_ns = SteadyNowNs();
+     driver->EndPresent();
++    const int64_t present_end_ns = SteadyNowNs();
++    if (overlay_only) {
++      const int64_t actual_present_ns =
++          std::max<int64_t>(0, (hook_begin_ns - present_begin_ns) + (present_end_ns - hook_end_ns));
++      std::lock_guard lock(g_overlay_mutex);
++      g_overlay_timing.wait_ns = wait_ns;
++      g_overlay_timing.present_ns = actual_present_ns;
++      ++g_overlay_timing.sequence;
++      if (overlay_woken) {
++        const int64_t period_ns = OverlayFramePeriodNs(g_overlay_limit_hz);
++        overlay_deadline_ns = present_end_ns + period_ns;
++      }
++    }
+ 
+     const f64 limit = owner.GetSettings().frame_limit.Get();
+     const auto now = std::chrono::steady_clock::now();
+-    if (limit > 0.0) {
++    if (!overlay_only && limit > 0.0) {
+       const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+           std::chrono::duration<f64>(1.0 / limit));
+       next_present += period;
+       if (next_present + period < now) {
+         next_present = now;
+       }
+       SleepUntil(next_present, stop);
+     } else {
+       next_present = now;
+     }
+   }
+ }

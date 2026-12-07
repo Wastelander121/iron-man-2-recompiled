@@ -56,6 +56,7 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "modal_dialog.h"
 #include "platform.h"
 #include "port_version.h"
+#include "relaunch_command.h"
 #include "session_lifecycle.h"
 #include "session_log.h"
 #include "setting_access.h"
@@ -190,8 +191,13 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
       return;
     }
     EnterStartupPhase(StartupPhase::kRuntimeSetup);
-    if (LaunchTitle()) {
+    REXLOG_INFO("Title launch: starting guest module (entry {:08X})", manifest::kEntryPoint);
+    if (auto launched = LaunchTitle(); launched) {
+      relaunch_guard_.MarkSessionSucceeded();
+      EnterStartupPhase(StartupPhase::kRunning);
       Run();
+    } else {
+      ReportStartupFailure(StartupPhase::kRuntimeSetup, launched.error().GetDescription());
     }
   }
 
@@ -242,15 +248,17 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     logs_dir_ = LogsFolder(port_folder, user_root, ActiveLogFile(), port_folder != rex::platform::GetExecutableFolder());
     const fs::path game_root = GameRoot();
     guest_ready_ = HasVerifiedGuest(RuntimeFingerprint());
-    show_launcher_ = !guest_ready_ || ShouldShowLauncher(game_root);
+    cli_overrides_ = ResolveLauncherCliOverrides(args_.GetAll());
+    relaunch_guard_ = RelaunchLoopGuard(cli_overrides_.relaunch_attempt);
+    show_launcher_ = !guest_ready_ || ShouldShowLauncher(game_root, cli_overrides_);
+    ClearRememberedPlayerWindow();
     if (show_launcher_) {
+      RememberPlayerWindow();
       PrepareLauncherWindow();
     } else {
       RequestPreShowStartupCloak(false);
       FitGameWindow(MonitorForSetting(SettingInt("ui.monitor", 1)));
     }
-    settings_.Capture(player_file, shipped_config_);
-    settings_.MarkWindowCreated();
     return rex::Ok();
   }
 
@@ -298,12 +306,15 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
 #endif
     const fs::path player_file = PlayerSettingsPath(UserRoot());
     ApplyResolutionLimit(player_file);
+    settings_.Capture(player_file, shipped_config_);
     settings_.CaptureLateRegistered();
+    settings_.MarkWindowCreated();
     ApplyWindowIcon();
     ApplyButtonPrompts();
 
     void* handle = WindowNativeHandle(ui);
     ResetSetting("iron_man_2.skip_launcher");
+    ResetSetting("iron_man_2.relaunch_attempt");
     if (!show_launcher_ && ShiftHeldAfterWindowOpened()) {
       show_launcher_ = true;
     }
@@ -318,6 +329,8 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     const auto display = MonitorForSetting(ui.GetSettings().monitor.Get());
     const auto drawable = CurrentDrawableSize(ui);
     StartupWindowInfo startup;
+    startup.selected_width = std::atoi(settings_.Get("window_width", "0").c_str());
+    startup.selected_height = std::atoi(settings_.Get("window_height", "0").c_str());
     startup.configured_width = ui.GetSettings().window_width.Get();
     startup.configured_height = ui.GetSettings().window_height.Get();
     startup.output_width = drawable.width;
@@ -336,8 +349,8 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     REXLOG_INFO("{}", DescribeInternalRenderResolution(SupportedResolutionScale(SettingInt("resolution_scale", 1)),
                                                        SettingInt(kInternalRenderScaleSetting, 100)));
     LogSkipIntroState();
-    LogUltrawideDiagnosticsState();
     ApplyAchievementToastSettings(Settings().achievement_notifications.Get());
+    LogUltrawideDiagnosticsState();
     EnterStartupPhase(StartupPhase::kGuestExecution);
     achievements_key_ =
         std::make_unique<KeyToggle>(GetUI(), rex::VirtualKey::kF7, [this] { ToggleAchievements(); });
@@ -433,7 +446,13 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
       callbacks.play = [this] { launcher_choice_ = LauncherChoice::kPlay; };
       callbacks.window_changed = [this] { return settings_.WindowChanged(); };
       callbacks.restart = [this] {
-        if (!RelaunchSession([] { return RelaunchSelf(L"--iron_man_2_skip_launcher=true"); })) {
+        if (!relaunch_guard_.TryReserveRelaunch()) {
+          REXLOG_WARN("Relaunch blocked: bounded relaunch attempt limit ({}) reached", kMaxRelaunchAttempts);
+          return false;
+        }
+        const std::wstring extra = FormatRelaunchExtraWideArgs(relaunch_guard_.attempt());
+        if (!RelaunchSession([&extra] { return RelaunchSelf(extra); })) {
+          relaunch_guard_.CancelFailedRelaunch();
           return false;
         }
         launcher_choice_ = LauncherChoice::kRestart;
@@ -581,6 +600,8 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
   }
 
   rex::CLIArgList args_;
+  LauncherCliOverrides cli_overrides_;
+  RelaunchLoopGuard relaunch_guard_;
   GameSettings settings_;
   fs::path shipped_config_;
   fs::path logs_dir_;

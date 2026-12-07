@@ -366,9 +366,13 @@ function Get-SdkSourceFileHash([string]$Path) {
     return 'missing'
 }
 
-# The SDK folder must hold the baseline's package, not an older install: every file that names a version agrees with it.
+# The SDK folder must hold the baseline's package, not an older install. Upstream takes the version from the tags of the
+# source checkout (SDK_VERSION on the release tag, otherwise possibly the SDK_PACKAGE_VERSION floor); every file that
+# names a version states the same one. The source itself is identified by sdk_commit in the stamp.
 function Get-RuntimeSdkIdentityProblems([string]$SdkDir, $Baseline) {
-    $expected = if ($Baseline['SDK_PACKAGE_VERSION']) { $Baseline['SDK_PACKAGE_VERSION'] } else { $Baseline['SDK_VERSION'] }
+    $accepted = @(@($Baseline['SDK_VERSION'], $Baseline['SDK_PACKAGE_VERSION']) | Where-Object { $_ } | Select-Object -Unique)
+    $expected = $accepted -join ' or '
+    $stated = $null
     $sources = [ordered]@{
         'lib\cmake\rexglue\rexglueConfigVersion.cmake' = 'set\(PACKAGE_VERSION "([^"]+)"\)'
         'lib\cmake\rexglue\rexglueConfig.cmake'        = 'set\(REXGLUE_VERSION_STRING "([^"]+)"\)'
@@ -379,7 +383,9 @@ function Get-RuntimeSdkIdentityProblems([string]$SdkDir, $Baseline) {
         $match = if (Test-Path -LiteralPath $path -PathType Leaf) { Select-String -LiteralPath $path -Pattern $sources[$name] | Select-Object -First 1 }
         if (-not $match) { "$name does not state a ReXGlue version (missing or not an SDK $expected file)"; continue }
         $found = $match.Matches[0].Groups[1].Value
-        if ($found -ne $expected) { "wrong ReXGlue install: $name states $found; patches\$(Split-Path $RuntimePatchDir -Leaf) needs $expected" }
+        if ($accepted -notcontains $found) { "wrong ReXGlue install: $name states $found; patches\$(Split-Path $RuntimePatchDir -Leaf) needs $expected" }
+        elseif ($stated -and $found -ne $stated) { "mixed ReXGlue versions: $name states $found, another file states $stated" }
+        else { $stated = $found }
     }
 }
 

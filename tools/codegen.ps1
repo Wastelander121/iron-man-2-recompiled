@@ -60,6 +60,7 @@ function Invoke-GuestCodegen {
         }
         Assert-PlainScratchTree $scratch
         $names = @(Get-CodegenOutputFiles $folder $identity)
+        Assert-CodegenOutputListed $folder $names
         if ($CodegenPartition -notin $names) { throw 'Missing generated partition sidecar.' }
         if ((Get-CurrentInputs) -cne $inputs) { throw 'Codegen inputs changed while generating. Retry.' }
         $stamp = Join-Path $scratch 'codegen-inputs.stamp'

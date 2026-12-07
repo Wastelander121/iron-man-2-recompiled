@@ -13,7 +13,10 @@ class IronMan2Settings : public rex::SettingOwner {
   IronMan2Settings() : SettingOwner("iron_man_2") {}
 
   REX_SETTING(bool, launcher, true, "Show the launcher before the game starts (hold Shift at start to force it)");
-  REX_SETTING(bool, skip_launcher, false, "Skip the launcher once (set when the launcher restarts the game)");
+  REX_SETTING(bool, skip_launcher, false, "Skip the launcher once (set when the launcher restarts the game)",
+              rex::kNoSave);
+  REX_SETTING(rex::i32, relaunch_attempt, 0, "Bounded relaunch attempt count (transient)", rex::Range{0, 16},
+              rex::kNoSave);
   REX_SETTING(bool, skip_intro, false, "Start directly at the title screen");
   REX_SETTING(bool, show_fps, true, "Show the frame rate in the window title");
   REX_SETTING(bool, show_render_resolution, false, "Show the render resolution in the window title");

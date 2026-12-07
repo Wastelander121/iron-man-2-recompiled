@@ -28,8 +28,10 @@
 #include <windows.h>
 #endif
 
+#include <gpu/overlay_pacing_policy.h>
 #include <gpu/xenos/host/present_policy.h>
 #include <gpu/xenos/vblank_pacing.h>
+#include <rex/gpu/overlay_pacing.h>
 
 #include "aspect_ratio.h"
 #include "frame_rate.h"
@@ -577,6 +579,67 @@ void TestPatchSeries() {
   EXPECT(!Has(driver, "GetDisplayRefreshRate"));
   EXPECT(Has(ReadText(sdk / "src/gpu/xenos/host/d3d12/d3d12_presenter.cpp"),
              "WaitForSingleObjectEx(paint_context_.frame_latency_waitable, 100, TRUE);"));
+  EXPECT(Has(inventory, "0206-present-thread-overlay-pacing.patch                     windows,linux  rexgpu"));
+  const std::string overlay_patch = ReadText(patches / "0206-present-thread-overlay-pacing.patch");
+  EXPECT(Has(overlay_patch, "include/rex/gpu/overlay_pacing.h"));
+  EXPECT(Has(overlay_patch, "src/gpu/overlay_pacing_policy.h"));
+  EXPECT(Has(overlay_patch, "SetOverlayFrameRateLimit"));
+}
+
+void TestOverlayPacingPolicy() {
+  using namespace rex::gpu;
+  constexpr int64_t kNsPerMs = 1'000'000;
+  constexpr int64_t kNsPerSec = 1'000'000'000;
+
+  // Active 60 Hz, idle 20 Hz, minimized 4 Hz, and clamping.
+  EXPECT(EffectiveOverlayFrameHz(0.0) == kDefaultOverlayFrameHz);
+  EXPECT(EffectiveOverlayFrameHz(60.0) == 60.0);
+  EXPECT(EffectiveOverlayFrameHz(20.0) == 20.0);
+  EXPECT(EffectiveOverlayFrameHz(4.0) == 4.0);
+  EXPECT(EffectiveOverlayFrameHz(0.1) == kMinOverlayFrameHz);
+  EXPECT(EffectiveOverlayFrameHz(1000.0) == kMaxOverlayFrameHz);
+
+  // Active launcher cadence (~16.67 ms) has no 100 ms artificial stall; idle is 50 ms; minimized is 250 ms.
+  const int64_t active_period = OverlayFramePeriodNs(60.0);
+  const int64_t idle_period = OverlayFramePeriodNs(20.0);
+  const int64_t minimized_period = OverlayFramePeriodNs(4.0);
+  EXPECT(active_period >= 16 * kNsPerMs && active_period <= 17 * kNsPerMs);
+  EXPECT(idle_period == 50 * kNsPerMs);
+  EXPECT(minimized_period == 250 * kNsPerMs);
+
+  // Overlay-only pacing runs when the title is idle and overlays drew or an explicit limit is set;
+  // when title frames are actively arriving or no overlays/limit exist, guest WaitForFrame pacing stands.
+  EXPECT(ShouldPaceOverlayOnly(true, true, true));
+  EXPECT(ShouldPaceOverlayOnly(true, false, true));
+  EXPECT(ShouldPaceOverlayOnly(false, true, true));
+  EXPECT(!ShouldPaceOverlayOnly(true, true, false));
+  EXPECT(!ShouldPaceOverlayOnly(false, false, true));
+
+  // Monotonic deadline grid stays phase-locked on steady frames and resets immediately after a wake or stall.
+  int64_t deadline = AdvanceOverlayDeadlineNs(10 * kNsPerSec, 0, active_period, false);
+  EXPECT(deadline == 10 * kNsPerSec + active_period);
+  const int64_t next = AdvanceOverlayDeadlineNs(deadline + 2 * kNsPerMs, deadline, active_period, false);
+  EXPECT(next == deadline + active_period);
+  const int64_t after_wake = AdvanceOverlayDeadlineNs(next + 2 * kNsPerMs, next, active_period, true);
+  EXPECT(after_wake == next + 2 * kNsPerMs + active_period);
+  const int64_t after_stall = AdvanceOverlayDeadlineNs(next + 200 * kNsPerMs, next, active_period, false);
+  EXPECT(after_stall == next + 200 * kNsPerMs + active_period);
+
+  // Exported rexgpu.dll symbols are reachable and reset cleanly.
+  rex::gpu::ResetOverlayFrameTiming();
+  const rex::gpu::OverlayFrameTiming initial = rex::gpu::GetLastOverlayFrameTiming();
+  EXPECT(initial.sequence == 0 && initial.wait_ns == 0 && initial.present_ns == 0);
+  rex::gpu::SetOverlayFrameRateLimit(60.0);
+  rex::gpu::WakeOverlayPresent();
+  rex::gpu::SetOverlayFrameRateLimit(0.0);
+
+  // Both D3D12 (Windows) and Vulkan (Windows/Linux) share rexgpu's PresentThread and GraphicsSystem.
+  const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
+  const std::string present = ReadText(sdk / "src/gpu/present_thread.cpp");
+  EXPECT(Has(present, "ShouldPaceOverlayOnly(") && Has(present, "DrawTrackingRenderer"));
+  EXPECT(Has(present, "g_overlay_cv.wait_until("));
+  const std::string graphics = ReadText(sdk / "src/gpu/graphics_system.cpp");
+  EXPECT(Has(graphics, "title_attached.store(true") && Has(graphics, "WakeOverlayPresent();"));
 }
 
 // The True Ultrawide diagnostics only read: every hook calls the original once, unconditionally, and nothing writes
@@ -761,6 +824,7 @@ int main() {
                           {"runtime and GPU plugin configuration", TestRuntimeConfiguration},
                           {"render target ClearCache unreachable", TestClearCacheUnreachable},
                           {"patch series", TestPatchSeries},
+                          {"overlay-only present pacing policy and rexgpu API", TestOverlayPacingPolicy},
                           {"experimental frame rate policy and host limiter", TestFrameRatePolicy},
                           {"True Ultrawide diagnostics off by default and read-only", TestUltrawideDiagnostics}};
   for (const Group& group : groups) {

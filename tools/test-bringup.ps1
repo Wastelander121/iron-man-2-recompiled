@@ -305,7 +305,7 @@ function Test-LauncherSeries([string]$Trg) {
     if (-not $Trg) { throw 'Pass -TrgDir to the Launcher group.' }
     $Trg = (Resolve-Path -LiteralPath $Trg).ProviderPath
     $patches = @(Get-ChildItem -LiteralPath (Join-Path $Root 'patches/trg-launcher') -Filter '*.patch' | Sort-Object Name)
-    if ($patches.Count -lt 18) { throw "Expected the sidebar, footer, render scale, backdrop, open handler and navigation patches. Found $($patches.Count)." }
+    if ($patches.Count -lt 19) { throw "Expected the sidebar, footer, render scale, backdrop, open handler, navigation and UTF-8 path patches. Found $($patches.Count)." }
     for ($i = 0; $i -lt $patches.Count; ++$i) {
         if ($patches[$i].Name -notmatch ('^{0:D4}-' -f ($i + 1))) { throw "Patch numbering has a gap at $($patches[$i].Name)" }
     }
@@ -331,6 +331,10 @@ function Test-LauncherSeries([string]$Trg) {
         foreach ($needed in 'CancelPressed', 'ImGuiChildFlags_NavFlattened') {
             if ($source -notmatch $needed) { throw "Patched launcher.cpp lacks $needed." }
         }
+        # utf8_path.h keeps it in its C++17 branch only.
+        $deprecated = @(Get-ChildItem -LiteralPath (Join-Path $scratch 'src'), (Join-Path $scratch 'include') -Recurse -File |
+            Where-Object { $_.Name -ne 'utf8_path.h' } | Select-String -SimpleMatch 'std::filesystem::u8path')
+        if ($deprecated.Count) { throw "std::filesystem::u8path is deprecated in C++20: $($deprecated[0].Path):$($deprecated[0].LineNumber)" }
     } finally { Remove-BuildScratch $scratch }
 }
 

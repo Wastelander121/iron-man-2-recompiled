@@ -32,12 +32,14 @@
 #include "launcher_startup.h"
 #include "lifecycle.h"
 #include "play_gate.h"
+#include "relaunch_command.h"
 #include "retained_resources.h"
 #include "session_lifecycle.h"
 #if defined(IM2_ROBUSTNESS_LAUNCHER)
 #include "settings.h"
 #endif
 #include "test_isolation.h"
+#include "update_restart_arguments.h"
 #include "window_placement.h"
 #include "window_settings.h"
 
@@ -1070,6 +1072,91 @@ void TestResourceLifetime() {
   EXPECT(!Has(launcher_host, "\"bind_achievements\"") && !Has(launcher_host, "OnPostLoadXexImage"));
 }
 
+void TestRelaunchCommandAndOverlayPacing() {
+  std::printf("relaunch command line strips duplicate/legacy flags across repeated relaunches and bounds loops\n");
+  // Windows command line construction: strips legacy/canonical/negated/two-token transient flags, preserves unrelated
+  // quoted args, and appends canonical skip_launcher + relaunch_attempt without accumulation.
+  const std::wstring first = BuildWindowsRelaunchCommandLine(
+      L"\"C:\\Games\\Iron Man 2\\iron_man_2.exe\" --user_data_root \"C:\\My Data\\IM2\" --iron_man_2_skip_launcher=true",
+      FormatRelaunchExtraWideArgs(1));
+  EXPECT(first.find(L"\"C:\\Games\\Iron Man 2\\iron_man_2.exe\"") == 0);
+  EXPECT(first.find(L"--user_data_root") != std::wstring::npos);
+  EXPECT(first.find(L"\"C:\\My Data\\IM2\"") != std::wstring::npos);
+  EXPECT(first.find(L"iron_man_2_skip_launcher") == std::wstring::npos);
+  EXPECT(first.find(L"--iron_man_2.skip_launcher=true") != std::wstring::npos);
+  EXPECT(first.find(L"--iron_man_2.relaunch_attempt=1") != std::wstring::npos);
+
+  // Repeated relaunches must never accumulate flags even when prior runs had duplicates or two-token forms.
+  const std::wstring second = BuildWindowsRelaunchCommandLine(
+      first + L" --iron_man_2.skip_launcher true --iron_man_2.relaunch_attempt 1 --no-iron_man_2_skip_launcher",
+      FormatRelaunchExtraWideArgs(2));
+  const auto count_occurrences = [](std::wstring_view haystack, std::wstring_view needle) {
+    int n = 0;
+    for (size_t pos = 0; (pos = haystack.find(needle, pos)) != std::wstring_view::npos; pos += needle.size()) {
+      ++n;
+    }
+    return n;
+  };
+  EXPECT(count_occurrences(second, L"skip_launcher") == 1);
+  EXPECT(count_occurrences(second, L"relaunch_attempt") == 1);
+  EXPECT(second.find(L"--iron_man_2.skip_launcher=true") != std::wstring::npos);
+  EXPECT(second.find(L"--iron_man_2.relaunch_attempt=2") != std::wstring::npos);
+
+  // Linux argv relaunch command strips prior transient flags across repeated relaunches too.
+  const std::vector<std::string> linux_argv = {"/opt/im2/iron_man_2", "--user_data_root=/tmp/im2",
+                                               "--iron_man_2_skip_launcher=true", "--iron_man_2.relaunch_attempt=1"};
+  const auto linux_cmd = MakeRelaunchCommand(linux_argv, nullptr, "/opt/im2/iron_man_2",
+                                             "--iron_man_2.skip_launcher=true --iron_man_2.relaunch_attempt=2");
+  EXPECT(linux_cmd.has_value());
+  if (linux_cmd) {
+    EXPECT(linux_cmd->argv.size() == 4);
+    EXPECT(linux_cmd->argv[1] == "--user_data_root=/tmp/im2");
+    EXPECT(linux_cmd->argv[2] == "--iron_man_2.skip_launcher=true");
+    EXPECT(linux_cmd->argv[3] == "--iron_man_2.relaunch_attempt=2");
+  }
+
+  // Update restart strips both legacy and canonical launcher/relaunch flags and emits canonical launcher=true.
+  const std::vector<std::string> restart_args = UpdateRestartArguments(
+      {"--user_data_root=D:\\IM2", "--iron_man_2_skip_launcher=true", "--iron_man_2.skip_launcher=true",
+       "--iron_man_2.relaunch_attempt=2", "--iron_man_2_launcher=false"});
+  EXPECT(restart_args.size() == 2);
+  EXPECT(restart_args[0] == "--user_data_root=D:\\IM2");
+  EXPECT(restart_args[1] == "--iron_man_2.launcher=true");
+
+  // Relaunch loop guard blocks concurrent in-flight spawns, counts failed spawns toward the cap, and resets on success.
+  RelaunchLoopGuard guard(0);
+  EXPECT(guard.TryReserveRelaunch() && guard.attempt() == 1 && guard.in_flight());
+  EXPECT(!guard.TryReserveRelaunch());  // blocked while in-flight
+  guard.CancelFailedRelaunch();
+  EXPECT(!guard.in_flight() && guard.attempt() == 1);
+  EXPECT(guard.TryReserveRelaunch() && guard.attempt() == 2);
+  guard.CancelFailedRelaunch();
+  EXPECT(!guard.TryReserveRelaunch() && guard.attempt() == kMaxRelaunchAttempts);
+  guard.MarkSessionSucceeded();
+  EXPECT(!guard.in_flight() && guard.attempt() == 0 && guard.TryReserveRelaunch());
+  RelaunchLoopGuard inherited_limit(kMaxRelaunchAttempts);
+  EXPECT(!inherited_limit.TryReserveRelaunch() && inherited_limit.attempt() == kMaxRelaunchAttempts);
+
+  // Production wiring for relaunch handoff, title launch phase transition, and overlay pacing + input wake.
+  const std::string launcher = Source("src/launcher.cpp");
+  EXPECT(Has(launcher, "Launcher closed, handing off to relaunched process"));
+  EXPECT(Has(launcher, "rex::gpu::SetOverlayFrameRateLimit("));
+  EXPECT(Has(launcher, "rex::gpu::WakeOverlayPresent()"));
+  EXPECT(Has(launcher, "rex::gpu::GetLastOverlayFrameTiming()"));
+  EXPECT(Has(launcher, "kLauncherMinimizedFrameRate"));
+  EXPECT(Has(Source("src/launcher_frame_rate.h"), "inline constexpr int kLauncherMinimizedFrameRate = 4;"));
+  const std::string window_host = Source("src/window_host.cpp");
+  EXPECT(Has(window_host, "NotifyLauncherInputActivity();"));
+  const std::string host = Source("src/launcher_host.cpp");
+  EXPECT(Has(host, "ResolveLauncherCliOverrides(args_.GetAll())"));
+  EXPECT(Has(host, "RememberPlayerWindow();"));
+  EXPECT(Has(host, "FormatRelaunchExtraWideArgs(relaunch_guard_.attempt())"));
+  EXPECT(Has(host, "Title launch: starting guest module"));
+  EXPECT(Has(host, "EnterStartupPhase(StartupPhase::kRunning);"));
+  const std::string platform = Source("src/platform.cpp");
+  EXPECT(Has(platform, "BuildWindowsRelaunchCommandLine(GetCommandLineW(), extra_args)"));
+}
+
 }  // namespace
 
 int main() {
@@ -1088,6 +1175,7 @@ int main() {
   TestController();
   TestLifecycle();
   TestResourceLifetime();
+  TestRelaunchCommandAndOverlayPacing();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

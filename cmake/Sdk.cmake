@@ -33,7 +33,12 @@ if(IM2_REXGLUE_SDK_DIR)
     set(IM2_SDK_DIR "${IM2_REXGLUE_SDK_DIR}")
 endif()
 list(APPEND CMAKE_PREFIX_PATH "${IM2_SDK_DIR}")
-find_package(rexglue ${IM2_SDK_PACKAGE_VERSION} EXACT REQUIRED CONFIG PATHS "${IM2_SDK_DIR}" NO_DEFAULT_PATH)
+find_package(rexglue REQUIRED CONFIG PATHS "${IM2_SDK_DIR}" NO_DEFAULT_PATH)
+# Upstream takes the package version from the tags of its source checkout: the release tag or the floor.
+set(_im2_sdk_versions "${IM2_SDK_VERSION}" "${IM2_SDK_PACKAGE_VERSION}")
+if(NOT rexglue_VERSION IN_LIST _im2_sdk_versions)
+    message(FATAL_ERROR "ReXGlue ${rexglue_VERSION} in ${IM2_SDK_DIR} is not the pinned ${IM2_SDK_VERSION} SDK.")
+endif()
 set(IM2_REXGLUE_SDK_DIR "${IM2_SDK_DIR}")
 
 # rex::hid, rex::ui and rex::filesystem are runtime-loaded modules the package ships without an import library. The
@@ -57,10 +62,11 @@ im2_add_sdk_import(hid)
 im2_add_sdk_import(ui)
 im2_add_sdk_import(filesystem)
 im2_add_sdk_import(apu)
+im2_add_sdk_import(gpu)
 
 # What the port's code links: the SDK, the modules it calls into, and the SDL3 library the runtime's input driver loads.
 add_library(im2_sdk INTERFACE)
-target_link_libraries(im2_sdk INTERFACE rex::sdk im2::rexhid im2::rexui im2::rexfilesystem im2::rexapu
+target_link_libraries(im2_sdk INTERFACE rex::sdk im2::rexhid im2::rexui im2::rexfilesystem im2::rexapu im2::rexgpu
     SDL3::SDL3-shared)
 add_library(im2::sdk ALIAS im2_sdk)
 

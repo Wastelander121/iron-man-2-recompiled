@@ -76,7 +76,7 @@ function Get-CodegenOutputFiles([string]$Output, $Identity) {
     if (-not $parts.Count -or -not $names.Contains('iron_man_2_init.cpp') -or -not $names.Contains('iron_man_2_register.cpp')) {
         throw 'Incomplete generated source list'
     }
-    $names.AddRange([string[]]@('sources.cmake', 'iron_man_2_init.h', 'iron_man_2_pch.h'))
+    $names.AddRange([string[]]@('sources.cmake', 'iron_man_2_init.h', 'iron_man_2_funcs.h', 'iron_man_2_pch.h'))
     foreach ($part in $parts) { $names.Add(($part -replace '_recomp\.(\d+)\.cpp$', '_funcs.$1.h')) }
     foreach ($sidecar in $CodegenPartition, 'codegen.mmio.json', 'codegen.stamp', 'codegen.build.stamp') {
         if (Test-Path -LiteralPath (Join-Path $Output $sidecar)) { $names.Add($sidecar) }
@@ -87,6 +87,7 @@ function Get-CodegenOutputFiles([string]$Output, $Identity) {
             throw "Incomplete codegen output: $name"
         }
     }
+    Assert-CodegenIncludes $Output $names
 
     $pch = [IO.File]::ReadAllText((Join-Path $Output 'iron_man_2_pch.h'))
     if ($pch -notmatch "(?m)^#define REX_IMAGE_BASE $($Identity.ImageBase)ull\s*$") { throw 'Unexpected generated image base' }
@@ -95,6 +96,24 @@ function Get-CodegenOutputFiles([string]$Output, $Identity) {
     $entry = [regex]::Match($table.Groups[1].Value, "(?im)^\s*\{\s*$($Identity.EntryPoint),\s*(\w+)\s*\},")
     if (-not $entry.Success -or $entry.Groups[1].Value -eq 'nullptr') { throw "No mapping for guest entry point $($Identity.EntryPoint)" }
     return $names
+}
+
+# Generated includes sit at the top of each file; one that is not published would only fail in the compiler.
+function Assert-CodegenIncludes([string]$Output, $Names) {
+    foreach ($name in $Names) {
+        if ($name -cnotmatch '\.(h|cpp)$') { continue }
+        foreach ($line in Get-Content -LiteralPath (Join-Path $Output $name) -TotalCount 16) {
+            if ($line -cmatch '^#include "([^"]+)"' -and $Matches[1] -cnotin $Names) {
+                throw "Incomplete codegen output: $name includes $($Matches[1])"
+            }
+        }
+    }
+}
+
+# A staged file outside the list means the generator's layout changed; publishing would silently drop it.
+function Assert-CodegenOutputListed([string]$Staged, $Names) {
+    $unlisted = @(Get-ChildItem -LiteralPath $Staged -Force -File | Where-Object { $_.Name -cnotin $Names } | ForEach-Object Name)
+    if ($unlisted.Count) { throw "Unpublished generator output: $($unlisted -join ', ')" }
 }
 
 function Get-CodegenOutputStamp([string]$Output, $Names) {

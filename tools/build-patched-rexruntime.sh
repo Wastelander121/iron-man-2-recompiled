@@ -192,10 +192,10 @@ inputs_change() {  # stamp: which inputs differ from the ones the stamp was writ
 
 # What is wrong with the SDK folder itself: another SDK version than the baseline's, or versions that disagree.
 sdk_identity_problems() {  # SDK_DIR
-  local sdk="$1" package config header versions expected
-  # The v0.13.1 archive still states the 0.13.0 package version; baseline.env records what the release carries.
-  expected="$(baseline SDK_PACKAGE_VERSION)"
-  [ -n "$expected" ] || expected="$SDK_VERSION"
+  local sdk="$1" package config header versions floor
+  # Upstream takes the version from the tags of the source checkout: SDK_VERSION or the SDK_PACKAGE_VERSION floor.
+  floor="$(baseline SDK_PACKAGE_VERSION)"
+  [ -n "$floor" ] || floor="$SDK_VERSION"
   package="$(sed -n 's/^set(PACKAGE_VERSION "\(.*\)")$/\1/p' "$sdk/lib/cmake/rexglue/rexglueConfigVersion.cmake" 2>/dev/null | head -n 1)"
   config="$(sed -n 's/^set(REXGLUE_VERSION_STRING "\(.*\)")$/\1/p' "$sdk/lib/cmake/rexglue/rexglueConfig.cmake" 2>/dev/null | head -n 1)"
   header="$(sed -n 's/^#define REXGLUE_VERSION_STRING "\(.*\)"$/\1/p' "$sdk/include/rex/version.h" 2>/dev/null | head -n 1)"
@@ -205,8 +205,8 @@ sdk_identity_problems() {  # SDK_DIR
   versions="$(printf '%s\n' "$package" "$config" "$header" | sed '/^$/d' | sort -u)"
   if [ "$(printf '%s\n' "$versions" | sed '/^$/d' | wc -l)" -gt 1 ]; then
     echo "  mixed ReXGlue versions in $sdk: package $package, config $config, headers $header"
-  elif [ -n "$versions" ] && [ "$versions" != "$expected" ]; then
-    echo "  wrong ReXGlue baseline: $sdk holds ReXGlue $versions; patches/$STACK selects $SDK_VERSION (package $expected)"
+  elif [ -n "$versions" ] && [ "$versions" != "$SDK_VERSION" ] && [ "$versions" != "$floor" ]; then
+    echo "  wrong ReXGlue baseline: $sdk holds ReXGlue $versions; patches/$STACK selects $SDK_VERSION (package $floor)"
   fi
 }
 

@@ -31,6 +31,8 @@ constexpr auto kAliases = std::to_array<SettingAlias>({
     {"iron_man_2_launcher_height", "iron_man_2.launcher_height"},
     {"iron_man_2_launcher_maximized", "iron_man_2.launcher_maximized"},
     {"iron_man_2_launcher_fullscreen", "iron_man_2.launcher_fullscreen"},
+    {"iron_man_2_window_size_units", "iron_man_2.window_size_units"},
+    {"iron_man_2_relaunch_attempt", "iron_man_2.relaunch_attempt"},
     {"iron_man_2_button_prompts", "iron_man_2.button_prompts"},
     {"iron_man_2_frame_rate", "iron_man_2.frame_rate"},
     {"iron_man_2_ultrawide_diagnostics", "iron_man_2.ultrawide_diagnostics"},
@@ -181,6 +183,19 @@ bool SettingIsSet(std::string_view key) {
 bool SetSettingText(std::string_view key, std::string_view text, rex::SettingLayer layer) {
   rex::SettingBase* setting = FindSetting(key);
   return setting && setting->SetText(layer, text).has_value();
+}
+
+bool QueueSettingText(std::string_view key, std::string_view text, rex::SettingLayer layer) {
+  std::string keybind;
+  std::string_view name = CanonicalSettingName(key);
+  if (name == key && IsKeybind(key)) {
+    keybind = KeybindName(key);
+    name = keybind;
+  }
+  if (name.empty()) {
+    return false;
+  }
+  return rex::GetSettingsRegistry().SetText(layer, name, text).has_value();
 }
 
 bool ResetSetting(std::string_view key) {

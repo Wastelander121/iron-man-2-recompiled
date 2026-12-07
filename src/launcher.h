@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 
+#include "relaunch_command.h"
 #include "user_data.h"
 
 struct ImFont;
@@ -57,9 +58,12 @@ inline bool LauncherWanted(bool game_ready, bool skip_once, bool shift_held, boo
   return !skip_once && (shift_held || enabled);
 }
 
+// Evaluates whether the launcher opens for the current settings and CLI overrides, resetting transient skip flags.
+bool DecideShowLauncher(bool files_ready, const LauncherCliOverrides& cli, bool shift_held);
+
 // Shown when the game files are not ready, when Shift is held, or unless the
 // player turned it off. Not shown on the relaunch that follows a window change.
-bool ShouldShowLauncher(const std::filesystem::path& game_dir);
+bool ShouldShowLauncher(const std::filesystem::path& game_dir, const LauncherCliOverrides& cli = {});
 
 // Linux: SDL sees Shift only once the window has focus, so it is checked again then.
 // Always false on Windows, where ShouldShowLauncher already saw it.
@@ -75,9 +79,11 @@ void PrepareLauncherWindow();
 std::unique_ptr<rex::ui::IDialog> CreateLauncher(rex::ui::IUISystem& ui, LauncherPaths paths, GameSettings& settings,
                                                  LauncherCallbacks callbacks);
 
-// Window state notifications from the host so the launcher can throttle minimized work and classify resize stalls.
+// Window state notifications from the host so the launcher can throttle minimized work, wake on input and classify
+// resize stalls.
 void NotifyLauncherWindowMinimized(bool minimized);
 void NotifyLauncherWindowResized();
+void NotifyLauncherInputActivity();
 
 // Saves the launcher window's placement now, for a window closing before its last move has settled.
 void FlushLauncherPlacement();

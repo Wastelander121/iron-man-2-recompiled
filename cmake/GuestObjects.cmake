@@ -1,0 +1,13 @@
+# Compile settings of recompiled guest code, shared by the game and the compile check in the tests.
+function(im2_add_guest_objects target_name guest_dir)
+    add_library(${target_name} OBJECT EXCLUDE_FROM_ALL ${ARGN})
+    target_include_directories(${target_name} PRIVATE "${guest_dir}")
+    target_link_libraries(${target_name} PRIVATE im2::sdk)
+    rexglue_apply_target_settings(${target_name})
+    target_precompile_headers(${target_name} PRIVATE "${guest_dir}/iron_man_2_pch.h")
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /EHa)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${target_name} PRIVATE -fasync-exceptions -gline-tables-only)
+    endif()
+endfunction()

@@ -1,4 +1,5 @@
 option(IM2_REQUIRE_GUEST "Require verified locally recompiled guest sources" OFF)
+include("${CMAKE_CURRENT_LIST_DIR}/GuestObjects.cmake")
 
 function(im2_configure_guest_host target_name fingerprint)
     target_compile_definitions(${target_name} PRIVATE IM2_HAS_GUEST=1
@@ -53,17 +54,8 @@ function(rexglue_setup_target target_name)
             "${PROJECT_SOURCE_DIR}/tools/codegen.ps1" "${PROJECT_SOURCE_DIR}/tools/codegen-inputs.ps1"
         VERBATIM)
     add_custom_target(${target_name}_guest_check DEPENDS "${_guest_verified}")
-    add_library(${target_name}_recomp OBJECT EXCLUDE_FROM_ALL ${GENERATED_SOURCES})
+    im2_add_guest_objects(${target_name}_recomp "${_guest_dir}" ${GENERATED_SOURCES})
     add_dependencies(${target_name}_recomp ${target_name}_guest_check)
-    target_include_directories(${target_name}_recomp PRIVATE "${_guest_dir}")
-    target_link_libraries(${target_name}_recomp PRIVATE im2::sdk)
-    rexglue_apply_target_settings(${target_name}_recomp)
-    target_precompile_headers(${target_name}_recomp PRIVATE "${_guest_dir}/iron_man_2_pch.h")
-    if(MSVC)
-        target_compile_options(${target_name}_recomp PRIVATE /EHa)
-    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(${target_name}_recomp PRIVATE -fasync-exceptions -gline-tables-only)
-    endif()
     target_link_libraries(${target_name} PRIVATE ${target_name}_recomp)
 
     add_dependencies(${target_name}_host_source ${target_name}_guest_check)

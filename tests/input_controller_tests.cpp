@@ -556,6 +556,30 @@ void TestControllerDatabase() {
     tracker.FirstSight("guid-" + std::to_string(i + 100));
   }
   EXPECT(tracker.count() == UnmappedJoystickTracker::kMaxTracked);
+
+  // When hid.sdl.mappings_file is not yet registered (OnConfigure before rexhid-sdl3 loads), queuing at kTitle clears
+  // the SDK's default path when absent and preserves found files while still allowing kFile/kCommandLine overrides.
+  struct DeferredHidOwner final : rex::SettingOwner {
+    explicit DeferredHidOwner(const char* scope) : rex::SettingOwner(scope) {}
+    REX_SETTING(std::string, mappings_file, "{app.root}/gamecontrollerdb.txt", "Deferred mappings file");
+  };
+  rex::SettingsRegistry& registry = rex::GetSettingsRegistry();
+  EXPECT(QueueSettingText("im2_hid_deferred_empty.mappings_file", "", rex::SettingLayer::kTitle));
+  {
+    DeferredHidOwner owner("im2_hid_deferred_empty");
+    EXPECT(registry.Register(owner).has_value());
+    EXPECT(owner.mappings_file.Get().empty());
+    EXPECT(owner.mappings_file.SetText(rex::SettingLayer::kFile, "player/custom.txt").has_value());
+    EXPECT(owner.mappings_file.Get() == "player/custom.txt");
+    registry.Unregister(owner);
+  }
+  EXPECT(QueueSettingText("im2_hid_deferred_port.mappings_file", "port/gamecontrollerdb.txt", rex::SettingLayer::kTitle));
+  {
+    DeferredHidOwner owner("im2_hid_deferred_port");
+    EXPECT(registry.Register(owner).has_value());
+    EXPECT(owner.mappings_file.Get() == "port/gamecontrollerdb.txt");
+    registry.Unregister(owner);
+  }
   EXPECT(sandbox.CleanupAll());
 }
 

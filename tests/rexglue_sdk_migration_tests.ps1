@@ -179,4 +179,20 @@ Assert-Check (-not $build.Contains('builds the monolithic') -and -not $build.Con
 Assert-Check ($build.Contains('SDK_LINUX_MODULES') -and $build.Contains('SDK_LINUX_STATIC_LIBS') -and $build.Contains('SDK_PACKAGE_VERSION')) 'the Linux runtime build reads the modules, static libraries and package version from baseline.env'
 Assert-Check ($baseline.SDK_LINUX_MODULES -split ',' -contains 'rexgpu-xenos-vulkan') 'the Linux modules include the Vulkan GPU plugin'
 # The scripts are exercised on fixtures by tools/test-linux-scripts.ps1 (LinuxVulkanParity).
+
+# Upstream derives the version from the tags of its checkout, so the release tag and the floor are both one SDK.
+Use-Scratch {
+    param($scratch)
+    function Get-FixtureIdentity([string]$Package, [string]$Config, [string]$Header) {
+        Write-TestFile (Join-Path $scratch 'lib\cmake\rexglue\rexglueConfigVersion.cmake') "set(PACKAGE_VERSION `"$Package`")`n"
+        Write-TestFile (Join-Path $scratch 'lib\cmake\rexglue\rexglueConfig.cmake') "set(REXGLUE_VERSION_STRING `"$Config`")`n"
+        Write-TestFile (Join-Path $scratch 'include\rex\version.h') "#define REXGLUE_VERSION_STRING `"$Header`"`n"
+        return @(Get-RuntimeSdkIdentityProblems $scratch $baseline) -join '|'
+    }
+    foreach ($version in $baseline.SDK_VERSION, $baseline.SDK_PACKAGE_VERSION) {
+        Assert-Check (-not (Get-FixtureIdentity $version $version $version)) "an SDK that consistently states $version is accepted"
+    }
+    Assert-Check ((Get-FixtureIdentity '0.10.0' '0.10.0' '0.10.0') -match 'wrong ReXGlue install') 'another SDK version is refused'
+    Assert-Check ((Get-FixtureIdentity $baseline.SDK_VERSION $baseline.SDK_VERSION $baseline.SDK_PACKAGE_VERSION) -match 'mixed ReXGlue versions') 'headers from another install than the package are refused'
+}
 Complete-Tests 'ReXGlue SDK v0.13.1 migration'

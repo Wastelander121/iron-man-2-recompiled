@@ -40,6 +40,8 @@ The ReXGlue patch stack is selected by `ACTIVE_SDK_STACK` in `patches/rexglue-sd
 | `rexglue-sdk` | ReXGlue 0.10.0 | `patches/rexglue-sdk` |
 | `rexglue-sdk-v0.13` | ReXGlue 0.13.1 | `patches/rexglue-sdk-v0.13` |
 
+CMake can report the 0.13.1 SDK as `0.13.0`, depending on the tags of the source checkout it was built from; the pinned commit identifies it (see the ledger).
+
 `ACTIVE_SDK_STACK` currently names `rexglue-sdk-v0.13`, and the patched 0.13.1 SDK is installed in `tools/rexglue/win-amd64`. The migration is still in progress: the host is being ported to the 0.13.1 API, the Linux scripts build the modular stack but have only been checked on fixtures, and the game has not been built or validated on 0.13.1. The 0.10.0 installation is kept in `tools/rexglue/win-amd64-0.10.0`; returning to it also means restoring the sources, selector, runtime, GPU plugin, settings, generated code, stamps and ABI together (see the ledger's Rollback section). The state, the decision for every patch and the open work are in [rexglue-v0.13-migration-ledger.md](rexglue-v0.13-migration-ledger.md).
 
 ## CPU requirements

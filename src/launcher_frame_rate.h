@@ -8,6 +8,7 @@ inline constexpr char kShowAfterFirstPresentCvar[] = "window_show_after_first_pr
 
 inline constexpr int kLauncherFrameRate = 60;
 inline constexpr int kLauncherIdleFrameRate = 20;
+inline constexpr int kLauncherMinimizedFrameRate = 4;
 inline constexpr double kLauncherIdleSeconds = 10.0;
 
 // The launcher's frame rate: 60 Hz while in use, lower once nothing has been touched for a while and nothing is

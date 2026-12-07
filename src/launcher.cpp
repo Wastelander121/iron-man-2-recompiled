@@ -16,6 +16,7 @@
 
 #include <imgui.h>
 
+#include <rex/gpu/overlay_pacing.h>
 #include <rex/logging/log_category.h>
 #include <rex/platform/file.h>
 #include <rex/ui/ui_system.h>
@@ -170,6 +171,9 @@ class LauncherDialog final : public rex::ui::DialogBase {
         graphics_(GraphicsAdapters().Poll()) {
     g_dialog = this;
     reveal_.Begin(NowMonotonicNs());
+    rex::gpu::ResetOverlayFrameTiming();
+    ApplyOverlayRate(kLauncherFrameRate);
+    rex::gpu::WakeOverlayPresent();
     RecoverInterruptedInstall(paths_.game_dir);
     game_files_ = CheckAndLogGameFiles(paths_.game_dir);
     header_image_ = LoadLauncherImage("header-art.png");
@@ -195,6 +199,7 @@ class LauncherDialog final : public rex::ui::DialogBase {
     if (g_dialog == this) {
       g_dialog = nullptr;
     }
+    rex::gpu::SetOverlayFrameRateLimit(0.0);
     SetLauncherHandlesF11(false);
     SetGameInputGate(false);
     PopCursorOverlay();
@@ -202,15 +207,32 @@ class LauncherDialog final : public rex::ui::DialogBase {
 
   void NotifyMinimized(bool minimized) {
     minimized_ = minimized;
-    if (!minimized) {
+    if (minimized) {
+      ApplyOverlayRate(kLauncherMinimizedFrameRate);
+    } else {
       pacer_.WakeUp();
       loop_monitor_.Reset();
+      ApplyOverlayRate(kLauncherFrameRate);
+      rex::gpu::WakeOverlayPresent();
     }
   }
 
   void NotifyResized() {
     last_resize_ns_ = NowMonotonicNs();
     pacer_.WakeUp();
+    rex::gpu::WakeOverlayPresent();
+  }
+
+  void NotifyInputActivity() {
+    if (done_ || minimized_) {
+      return;
+    }
+    input_wake_pending_ = true;
+    if (applied_overlay_hz_ != kLauncherFrameRate) {
+      ApplyOverlayRate(kLauncherFrameRate);
+    } else {
+      rex::gpu::WakeOverlayPresent();
+    }
   }
 
   // The window is closing from its title bar or Alt+F4, before the last move or resize has settled.
@@ -316,7 +338,7 @@ class LauncherDialog final : public rex::ui::DialogBase {
         break;
       case trg::Result::kQuit:
         if (!starting_ && iron_man_2::LauncherQuitAllowed(ImGui::IsKeyPressed(ImGuiKey_Escape, false))) {
-          Finish(cb_.quit);
+          Finish(cb_.quit, FinishReason::kQuit);
         }
         break;
       case trg::Result::kNone:
@@ -327,12 +349,19 @@ class LauncherDialog final : public rex::ui::DialogBase {
     ++submitted_frames_;
     reveal_.OnFrameSubmitted();
     if (!minimized_) {
-      const LauncherFrameTimes times{frame_end_ns - frame_start_ns, 0, present_gap_ns};
+      int64_t measured_present_ns = present_gap_ns;
+      const rex::gpu::OverlayFrameTiming timing = rex::gpu::GetLastOverlayFrameTiming();
+      if (timing.sequence != 0 && timing.sequence != last_timing_seq_) {
+        last_timing_seq_ = timing.sequence;
+        measured_present_ns = timing.present_ns;
+        loop_monitor_.RecordWait(timing.wait_ns);
+      }
+      const LauncherFrameTimes times{frame_end_ns - frame_start_ns, 0, measured_present_ns};
       const bool resize_active = last_resize_ns_ > 0 && frame_end_ns >= last_resize_ns_ &&
                                  frame_end_ns - last_resize_ns_ < 500 * kLauncherNsPerMs;
       const PresentStallReport stall = stall_tracker_.Observe(
           frame_end_ns, {reveal_.revealed() ? "launcher_interactive" : "first_frame", "launcher",
-                         GraphicsBackendName(), WindowFullscreen() ? "fullscreen" : "windowed", present_gap_ns,
+                         GraphicsBackendName(), WindowFullscreen() ? "fullscreen" : "windowed", measured_present_ns,
                          resize_active, false});
       if (stall.should_log) {
         REXLOG_WARN("{}", stall.line);
@@ -361,6 +390,7 @@ class LauncherDialog final : public rex::ui::DialogBase {
   // Runs inside the last frame, with the ImGui context current.
   void CloseLauncher(ImGuiIO& io) {
     pacer_.RequestShutdown();
+    rex::gpu::SetOverlayFrameRateLimit(0.0);
     reveal_.OnCancel();
     SetWindowStartupCloak(WindowHandle(), false);
     if (updater_) {
@@ -393,13 +423,15 @@ class LauncherDialog final : public rex::ui::DialogBase {
     launcher_->SetStatus("", 0.0);
   }
 
+  enum class FinishReason { kQuit, kRelaunch, kStartTitle };
+
   void StartGame() {
     // The game builds its own runtime next; the one that read the achievements must be gone.
     achievements_.reset();
     achievements_tried_ = false;
     if (cb_.window_changed && cb_.window_changed()) {
       if (cb_.restart && cb_.restart()) {
-        Finish(nullptr, true);
+        Finish(nullptr, FinishReason::kRelaunch);
         return;
       }
       starting_ = false;
@@ -407,7 +439,7 @@ class LauncherDialog final : public rex::ui::DialogBase {
       return;
     }
     RestoreStartupWindow();
-    Finish(cb_.play, true);
+    Finish(cb_.play, FinishReason::kStartTitle);
   }
 
   // Drawn outside the disabled frame so the message keeps full brightness.
@@ -422,9 +454,10 @@ class LauncherDialog final : public rex::ui::DialogBase {
     ImGui::GetForegroundDrawList()->AddText(font, size, pos, ImGui::GetColorU32(kAccent), kText);
   }
 
-  void Finish(std::function<void()> action, bool starting_game = false) {
+  void Finish(std::function<void()> action, FinishReason reason = FinishReason::kQuit) {
     done_ = true;
     SetLauncherHandlesF11(false);
+    rex::gpu::SetOverlayFrameRateLimit(0.0);
     if (updater_) {
       updater_->Cancel();
       if (updater_->Busy()) {
@@ -435,7 +468,17 @@ class LauncherDialog final : public rex::ui::DialogBase {
     if (!skip_finish_save_) {
       SavePlacement(placement_.Flush());
     }
-    REXLOG_INFO("{}", starting_game ? "Launcher closed, starting the game" : "Launcher closed");
+    switch (reason) {
+      case FinishReason::kStartTitle:
+        REXLOG_INFO("Launcher closed, starting the game");
+        break;
+      case FinishReason::kRelaunch:
+        REXLOG_INFO("Launcher closed, handing off to relaunched process");
+        break;
+      case FinishReason::kQuit:
+        REXLOG_INFO("Launcher closed");
+        break;
+    }
     if (action) {
       action();
     }
@@ -445,13 +488,23 @@ class LauncherDialog final : public rex::ui::DialogBase {
 
   bool WindowFullscreen() const { return cb_.window_fullscreen && cb_.window_fullscreen(); }
 
+  void ApplyOverlayRate(int hz) {
+    if (hz == applied_overlay_hz_) {
+      return;
+    }
+    applied_overlay_hz_ = hz;
+    rex::gpu::SetOverlayFrameRateLimit(double(hz));
+  }
+
   void UpdateFrameRate(const ImGuiIO& io) {
-    bool input = io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseWheel != 0.0f ||
-                 io.MouseWheelH != 0.0f || io.InputQueueCharacters.Size > 0 || ImGui::IsAnyMouseDown();
+    bool input = std::exchange(input_wake_pending_, false) || io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f ||
+                 io.MouseWheel != 0.0f || io.MouseWheelH != 0.0f || io.InputQueueCharacters.Size > 0 ||
+                 ImGui::IsAnyMouseDown();
     for (int key = ImGuiKey_NamedKey_BEGIN; !input && key < ImGuiKey_NamedKey_END; ++key) {
       input = ImGui::IsKeyDown(ImGuiKey(key));
     }
     frame_rate_.Update(ImGui::GetTime(), input, starting_ || install_.running());
+    ApplyOverlayRate(minimized_ ? kLauncherMinimizedFrameRate : frame_rate_.rate());
   }
 
   // A window kept hidden until its first frame is placed once it is shown, when the pre-show placement has run.
@@ -963,7 +1016,10 @@ class LauncherDialog final : public rex::ui::DialogBase {
   PresentStallTracker stall_tracker_;
   int64_t last_frame_end_ns_ = 0;
   int64_t last_resize_ns_ = 0;
+  uint64_t last_timing_seq_ = 0;
+  int applied_overlay_hz_ = 0;
   int submitted_frames_ = 0;
+  bool input_wake_pending_ = false;
   bool minimized_ = false;
   bool closed_ = false;
   std::unique_ptr<trg::Launcher> launcher_;
@@ -1061,12 +1117,28 @@ namespace {
 bool g_skipped_once = false;
 }  // namespace
 
-bool ShouldShowLauncher(const std::filesystem::path& game_dir) {
-  RecoverInterruptedInstall(game_dir);
-  g_skipped_once = Settings().skip_launcher.Get();
+bool DecideShowLauncher(bool files_ready, const LauncherCliOverrides& cli, bool shift_held) {
+  const bool setting_skip = Settings().skip_launcher.Get();
+  if (cli.skip_launcher.has_value()) {
+    g_skipped_once = *cli.skip_launcher;
+  } else {
+    g_skipped_once = setting_skip;
+  }
+  const std::string_view skip_source =
+      cli.skip_launcher.has_value() ? std::string_view(cli.skip_source)
+                                    : (setting_skip ? std::string_view("setting") : std::string_view("none"));
+  const bool launcher_enabled = cli.launcher.value_or(Settings().launcher.Get());
   ResetSetting("iron_man_2.skip_launcher");
-  return LauncherWanted(CheckAndLogGameFiles(game_dir) == GameFiles::kReady, g_skipped_once, ShiftHeld(),
-                        Settings().launcher.Get());
+  const bool show = LauncherWanted(files_ready, g_skipped_once, shift_held, launcher_enabled);
+  REXLOG_INFO("Launcher decision: show={} (files_ready={}, skip_once={} [{}], shift={}, launcher={}, attempt={})",
+              show, files_ready, g_skipped_once, skip_source, shift_held, launcher_enabled, cli.relaunch_attempt);
+  return show;
+}
+
+bool ShouldShowLauncher(const std::filesystem::path& game_dir, const LauncherCliOverrides& cli) {
+  RecoverInterruptedInstall(game_dir);
+  const bool files_ready = CheckAndLogGameFiles(game_dir) == GameFiles::kReady;
+  return DecideShowLauncher(files_ready, cli, ShiftHeld());
 }
 
 bool ShiftHeldAfterWindowOpened() {
@@ -1119,6 +1191,12 @@ void NotifyLauncherWindowMinimized(bool minimized) {
 void NotifyLauncherWindowResized() {
   if (g_dialog) {
     g_dialog->NotifyResized();
+  }
+}
+
+void NotifyLauncherInputActivity() {
+  if (g_dialog) {
+    g_dialog->NotifyInputActivity();
   }
 }
 

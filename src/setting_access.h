@@ -52,6 +52,9 @@ bool SettingIsSet(std::string_view key);
 // Writes at the layer, the runtime one by default. False when the setting is unknown or refuses the value.
 bool SetSettingText(std::string_view key, std::string_view text,
                     rex::SettingLayer layer = rex::SettingLayer::kRuntime);
+// Writes through the registry so settings registered by plugins loaded after OnConfigure still receive the value.
+bool QueueSettingText(std::string_view key, std::string_view text,
+                      rex::SettingLayer layer = rex::SettingLayer::kTitle);
 bool ResetSetting(std::string_view key);
 
 }  // namespace iron_man_2

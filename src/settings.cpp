@@ -364,13 +364,36 @@ bool SavedLauncherFullscreen() {
   return Settings().launcher_fullscreen.Get();
 }
 
+namespace {
+
+constexpr const char* kPlayerWindowKeys[] = {"fullscreen", "window_width", "window_height", "monitor"};
+std::map<std::string, std::string, std::less<>> g_player_window;
+
+}  // namespace
+
+void RememberPlayerWindow() {
+  g_player_window.clear();
+  for (const char* key : kPlayerWindowKeys) {
+    g_player_window[key] = SettingText(key);
+  }
+}
+
+void ClearRememberedPlayerWindow() {
+  g_player_window.clear();
+}
+
+std::string PlayerSettingText(std::string_view key) {
+  const auto found = g_player_window.find(key);
+  return found == g_player_window.end() ? SettingText(key) : found->second;
+}
+
 void GameSettings::Capture(const std::filesystem::path& player_file, const std::filesystem::path& shipped_config) {
   player_file_ = player_file;
   shipped_config_ = shipped_config;
   saved_.clear();
   unregistered_.clear();
   for (const std::string& key : kGameSettingKeys) {
-    saved_[key] = SettingText(key);
+    saved_[key] = PlayerSettingText(key);
     if (!FindSetting(key)) {
       unregistered_.insert(key);
     }
@@ -426,7 +449,7 @@ bool GameSettings::Save() {
     window_size |= key == "window_width" || key == "window_height";
   }
   if (window_size) {
-    file.Set(kWindowSizeUnitsKey, TomlString(kPhysicalWindowUnits));
+    file.Set(StoredName(kWindowSizeUnitsKey), TomlString(kPhysicalWindowUnits));
   }
   if (!file.Save()) {
     REXLOG_ERROR("Cannot write player settings to {}", Utf8(player_file_.filename()));

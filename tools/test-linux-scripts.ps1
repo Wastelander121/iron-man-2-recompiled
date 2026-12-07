@@ -126,7 +126,16 @@ function Test-LinuxRuntimeScripts {
         $versionHeader = Join-Path $sdk 'include\rex\version.h'
         [IO.File]::WriteAllText($versionHeader, "#define REXGLUE_VERSION_STRING `"0.10.0`"`n", $utf8)
         & $expect (& $problem (& $sh @('--check', $sdkPosix)) 'mixed ReXGlue versions') 'an SDK whose headers disagree with its package is refused'
-        [IO.File]::WriteAllText($versionHeader, "#define REXGLUE_VERSION_STRING `"0.13.0`"`n", $utf8)
+        $versionFiles = 'lib\cmake\rexglue\rexglueConfigVersion.cmake', 'lib\cmake\rexglue\rexglueConfig.cmake', 'include\rex\version.h'
+        foreach ($case in @{ Version = '0.13.1'; Accepted = $true }, @{ Version = '0.10.0'; Accepted = $false }, @{ Version = '0.13.0'; Accepted = $true }) {
+            foreach ($file in $versionFiles) {
+                $path = Join-Path $sdk $file
+                [IO.File]::WriteAllText($path, ([IO.File]::ReadAllText($path) -replace '0\.\d+\.\d+', $case.Version), $utf8)
+            }
+            $result = & $sh @('--check', $sdkPosix)
+            if ($case.Accepted) { & $expect ($result.ExitCode -eq 0) "an SDK that consistently states $($case.Version) is current ($($result.Output))" }
+            else { & $expect (& $problem $result 'wrong ReXGlue baseline') "an SDK that states $($case.Version) is refused" }
+        }
 
         # Staged copies: the Release layout next to the program, and nothing of another configuration.
         $staged = Join-Path $scratch 'staged'

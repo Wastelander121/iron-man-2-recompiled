@@ -108,6 +108,11 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
 WindowPlacement SavedLauncherPlacement();
 bool SavedLauncherFullscreen();
 
+// Saves the player's own window settings before PrepareLauncherWindow overwrites them for the launcher window.
+void RememberPlayerWindow();
+void ClearRememberedPlayerWindow();
+std::string PlayerSettingText(std::string_view key);
+
 // Edits stay pending until Save() or Apply(), so nothing reaches the window while the launcher is open.
 class GameSettings final : public trg::SettingsStore {
  public:
