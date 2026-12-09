@@ -12,8 +12,6 @@ struct GuestFrameStats {
   double fps = 0;
   double frame_time_ms = 0;
   uint64_t frame_count = 0;
-  uint32_t guest_width = 0;
-  uint32_t guest_height = 0;
 };
 
 struct ImGuiIO;

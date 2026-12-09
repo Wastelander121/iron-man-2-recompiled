@@ -1,0 +1,26 @@
+A packet that fails inside an indirect buffer is reported with its location and contents.
+
+The message did not say which packet failed, and an unknown opcode is only logged at developer level, so a failure
+during title shutdown could not be told apart from the command processor stopping. Shared.
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index a2a25fe..1a385b2 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -673,8 +673,15 @@ void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+   memory::RingBuffer reader(indirect_buffer, count * sizeof(u32));
+   reader.SetWriteOffset(count * sizeof(u32));
+   do {
++    const size_t offset = reader.GetReadOffset();
++    memory::RingBuffer peek = reader;
++    const u32 packet = peek.ReadAndSwap<u32>();
+     if (!ExecutePacket(&reader)) {
+-      REXGPU_ERROR("indirect buffer failed to execute a packet");
++      REXGPU_ERROR(
++          "indirect buffer failed to execute a packet (buffer {:08X}, dword {} of {}, packet "
++          "{:08X}, type {}, opcode {:02X}, command processor {})",
++          ptr, offset / sizeof(u32), count, packet, packet >> 30, (packet >> 8) & 0x7F,
++          worker_running_ ? "running" : "stopping");
+       REX_ASSERT_ALWAYS();
+       break;
+     }

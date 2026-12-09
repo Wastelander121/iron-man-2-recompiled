@@ -1,0 +1,406 @@
+Temporary opt-in frame profile, enabled by gpu.xenos.frame_profile and logged every 5 seconds.
+
+Counts draws, resolves, texture cache hits, misses and loads, render target creations and the CPU time of waits,
+submissions, resolves, swaps and presents. The backends add GPU time from timestamp queries, read only once their
+submission completed, and the video memory budget. It follows the periodic summary of Marvel 0128. Off by default.
+Shared.
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 1a385b2..03a8f37 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -25,6 +25,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+ #include "gpu/xenos/command_processor.h"
++#include "gpu/xenos/frame_profile.h"
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+ #include <rex/xenos/texture.h>
+@@ -315,6 +316,7 @@ void CommandProcessor::WorkerThreadMain() {
+     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
+       REX_PROFILE_SCOPE_TEXT("gpu", "rex::gpu::CommandProcessor::Stall");
+       constexpr u32 kIdleYieldCount = 32;
++      const ProfileScope guest_wait(ProfileTime::kGuestWait);
+       PrepareForWait();
+       bool poll_background_work = PollBackgroundWork();
+       u32 loop_count = 0;
+@@ -1073,6 +1075,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+         break;
+     }
+     if (!matched) {
++      const ProfileScope guest_wait(ProfileTime::kGuestWait);
+       PollBackgroundWork();
+       PrepareForWait(is_memory, poll_reg_addr, attempts);
+       if (wait >= 0x100 && attempts >= 16 && graphics_system_->IsVSyncEnabled()) {
+@@ -1377,6 +1380,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+     if (!(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
+       bool major_mode_explicit =
+           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
++      FrameProfile::Get().Count(ProfileCount::kDraws);
+       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+       if (!draw_succeeded) {
+diff --git a/src/gpu/xenos/frame_profile.h b/src/gpu/xenos/frame_profile.h
+new file mode 100644
+index 0000000..ee3eb52
+--- /dev/null
++++ b/src/gpu/xenos/frame_profile.h
+@@ -0,0 +1,260 @@
++#pragma once
++
++// DEBUG_SAULO: temporary opt-in frame profile, enabled by gpu.xenos.frame_profile.
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <limits>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include <format>
++
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++enum class ProfileCount : u8 {
++  kDraws,
++  kResolves,
++  kResolveBytes,
++  kTextureHits,
++  kTextureMisses,
++  kTextureLoads,
++  kRenderTargetCreations,
++  kCount,
++};
++
++/** CPU time. */
++enum class ProfileTime : u8 { kGuestWait, kFenceWait, kSubmit, kResolve, kSwap, kPresent, kCount };
++
++/** GPU time from timestamp queries. */
++enum class ProfileSpan : u8 { kSubmission, kResolve, kFxaa, kCount };
++
++struct ProfileFrameState {
++  u32 render_width = 0;
++  u32 render_height = 0;
++  u64 texture_bytes = 0;
++  u64 video_memory_usage = 0;
++  /** Zero when the host does not report a budget. */
++  u64 video_memory_budget = 0;
++};
++
++class FrameProfile {
++ public:
++  using Clock = std::chrono::steady_clock;
++  static constexpr Clock::duration kWindow = std::chrono::seconds(5);
++
++  static FrameProfile& Get() {
++    static FrameProfile profile;
++    return profile;
++  }
++
++  bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
++
++  void SetEnabled(bool enabled) {
++    if (enabled_.exchange(enabled, std::memory_order_relaxed) != enabled) {
++      Clear();
++      window_start_ = {};
++    }
++  }
++
++  void Count(ProfileCount count, u64 amount = 1) {
++    if (enabled()) {
++      counts_[size_t(count)].fetch_add(amount, std::memory_order_relaxed);
++    }
++  }
++
++  void Time(ProfileTime time, Clock::duration duration) {
++    if (enabled()) {
++      times_[size_t(time)].fetch_add(Nanoseconds(duration), std::memory_order_relaxed);
++    }
++  }
++
++  void Span(ProfileSpan span, u64 nanoseconds) {
++    if (enabled()) {
++      spans_[size_t(span)].fetch_add(nanoseconds, std::memory_order_relaxed);
++      span_samples_[size_t(span)].fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++
++  /** Closes a frame on the command processor thread. Returns the report once per window. */
++  std::optional<std::pair<std::string, std::string>> EndFrame(Clock::time_point now,
++                                                             const ProfileFrameState& state) {
++    if (!enabled()) {
++      return std::nullopt;
++    }
++    if (window_start_ == Clock::time_point()) {
++      Clear();
++      window_start_ = frame_start_ = now;
++      return std::nullopt;
++    }
++    ++frames_;
++    longest_frame_ = std::max(longest_frame_, now - frame_start_);
++    frame_start_ = now;
++    const Clock::duration elapsed = now - window_start_;
++    if (elapsed < kWindow) {
++      return std::nullopt;
++    }
++
++    const double frames = double(frames_);
++    const auto time_ms = [&](ProfileTime time) {
++      return double(times_[size_t(time)].load(std::memory_order_relaxed)) / 1e6 / frames;
++    };
++    const auto span_text = [&](ProfileSpan span) {
++      if (!span_samples_[size_t(span)].load(std::memory_order_relaxed)) {
++        return std::string("n/a");
++      }
++      return std::format(
++          "{:.2f} ms", double(spans_[size_t(span)].load(std::memory_order_relaxed)) / 1e6 / frames);
++    };
++    const auto total = [&](ProfileCount count) {
++      return counts_[size_t(count)].load(std::memory_order_relaxed);
++    };
++    const double frame_ms = double(Nanoseconds(elapsed)) / 1e6 / frames;
++    const double busy_ms = std::max(
++        0.0, frame_ms - time_ms(ProfileTime::kGuestWait) - time_ms(ProfileTime::kFenceWait));
++    constexpr double kMegabyte = 1024.0 * 1024.0;
++
++    std::pair<std::string, std::string> report;
++    report.first = std::format(
++        "Frame profile: {:.1f} fps, frame {:.2f} ms (longest {:.2f}) | GPU {} (resolve {}, FXAA {}) "
++        "| CPU command thread {:.2f} ms, game wait {:.2f}, fence wait {:.2f}, queue submit {:.2f}, "
++        "resolve {:.2f}, swap {:.2f}, present {:.2f}",
++        1000.0 / frame_ms, frame_ms, double(Nanoseconds(longest_frame_)) / 1e6,
++        span_text(ProfileSpan::kSubmission), span_text(ProfileSpan::kResolve),
++        span_text(ProfileSpan::kFxaa), busy_ms, time_ms(ProfileTime::kGuestWait),
++        time_ms(ProfileTime::kFenceWait), time_ms(ProfileTime::kSubmit),
++        time_ms(ProfileTime::kResolve), time_ms(ProfileTime::kSwap),
++        time_ms(ProfileTime::kPresent));
++    report.second = std::format(
++        "Frame profile: per frame {:.0f} draws, {:.1f} resolves ({:.1f} MB), {:.0f} texture hits | "
++        "window {} texture misses, {} texture loads, {} render targets created | textures {:.0f} MB "
++        "| render {}x{} | video memory {}",
++        total(ProfileCount::kDraws) / frames, total(ProfileCount::kResolves) / frames,
++        total(ProfileCount::kResolveBytes) / kMegabyte / frames,
++        total(ProfileCount::kTextureHits) / frames, total(ProfileCount::kTextureMisses),
++        total(ProfileCount::kTextureLoads), total(ProfileCount::kRenderTargetCreations),
++        state.texture_bytes / kMegabyte, state.render_width, state.render_height,
++        state.video_memory_budget
++            ? std::format("{:.0f} of {:.0f} MB budget", state.video_memory_usage / kMegabyte,
++                          state.video_memory_budget / kMegabyte)
++            : std::string("n/a"));
++
++    Clear();
++    window_start_ = now;
++    return report;
++  }
++
++ private:
++  static u64 Nanoseconds(Clock::duration duration) {
++    return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
++  }
++
++  void Clear() {
++    for (auto& value : counts_) {
++      value.store(0, std::memory_order_relaxed);
++    }
++    for (auto& value : times_) {
++      value.store(0, std::memory_order_relaxed);
++    }
++    for (size_t i = 0; i < spans_.size(); ++i) {
++      spans_[i].store(0, std::memory_order_relaxed);
++      span_samples_[i].store(0, std::memory_order_relaxed);
++    }
++    frames_ = 0;
++    longest_frame_ = {};
++  }
++
++  std::atomic<bool> enabled_{false};
++  std::array<std::atomic<u64>, size_t(ProfileCount::kCount)> counts_{};
++  std::array<std::atomic<u64>, size_t(ProfileTime::kCount)> times_{};
++  std::array<std::atomic<u64>, size_t(ProfileSpan::kCount)> spans_{};
++  std::array<std::atomic<u64>, size_t(ProfileSpan::kCount)> span_samples_{};
++  Clock::time_point window_start_;
++  Clock::time_point frame_start_;
++  Clock::duration longest_frame_{};
++  u64 frames_ = 0;
++};
++
++/** Adds the CPU time of a scope while the profile is on. */
++class ProfileScope {
++ public:
++  explicit ProfileScope(ProfileTime time)
++      : time_(time),
++        start_(FrameProfile::Get().enabled() ? FrameProfile::Clock::now()
++                                             : FrameProfile::Clock::time_point()) {}
++  ~ProfileScope() {
++    if (start_ != FrameProfile::Clock::time_point()) {
++      FrameProfile::Get().Time(time_, FrameProfile::Clock::now() - start_);
++    }
++  }
++  ProfileScope(const ProfileScope&) = delete;
++  ProfileScope& operator=(const ProfileScope&) = delete;
++
++ private:
++  ProfileTime time_;
++  FrameProfile::Clock::time_point start_;
++};
++
++/**
++ * Pairs of timestamp queries in flight, query 2n beginning and 2n + 1 ending pair n. It never waits:
++ * a span that finds no free pair is not measured.
++ */
++class TimestampRing {
++ public:
++  static constexpr u32 kPairs = 1024;
++  static constexpr u32 kQueries = kPairs * 2;
++  static constexpr u32 kNone = std::numeric_limits<u32>::max();
++
++  /** Returns the pair to begin, or kNone. A span is open at most once. */
++  u32 Open(ProfileSpan span, u64 submission) {
++    if (open_[size_t(span)] != kNone || next_ - first_ >= kPairs) {
++      return kNone;
++    }
++    const u32 pair = u32(next_++ % kPairs);
++    slots_[pair] = {span, submission};
++    open_[size_t(span)] = pair;
++    return pair;
++  }
++
++  /** Returns the pair to end, or kNone when the span is not open. */
++  u32 Close(ProfileSpan span) { return std::exchange(open_[size_t(span)], kNone); }
++
++  /** Calls resolve(pair) for each pair of the submission. */
++  template <typename Resolve>
++  void ForEachOf(u64 submission, Resolve&& resolve) const {
++    for (u64 i = next_; i > first_ && slots_[(i - 1) % kPairs].submission == submission; --i) {
++      resolve(u32((i - 1) % kPairs));
++    }
++  }
++
++  /** Calls read(pair, span) for each pair whose submission completed, oldest first. */
++  template <typename Read>
++  void Retire(u64 completed_submission, Read&& read) {
++    while (first_ < next_ && slots_[first_ % kPairs].submission <= completed_submission) {
++      const u32 pair = u32(first_++ % kPairs);
++      read(pair, slots_[pair].span);
++    }
++  }
++
++  void Reset() {
++    first_ = next_ = 0;
++    open_.fill(kNone);
++  }
++
++ private:
++  struct Slot {
++    ProfileSpan span;
++    u64 submission;
++  };
++  std::array<Slot, kPairs> slots_{};
++  std::array<u32, size_t(ProfileSpan::kCount)> open_{kNone, kNone, kNone};
++  u64 first_ = 0;
++  u64 next_ = 0;
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 4aee80c..c29c80e 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -24,6 +24,7 @@
+ #if REX_PLATFORM_WIN32
+ #include <rex/utility.h>
+ #endif
++#include "gpu/xenos/frame_profile.h"
+ #include "gpu/xenos/host/present_policy.h"
+ #include "gpu/xenos/host/presenter.h"
+ 
+@@ -902,6 +903,7 @@ bool Presenter::IsSurfaceOnMonitorFromUIThread() const {
+ }
+ 
+ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
++  const ProfileScope present(ProfileTime::kPresent);
+   REX_ASSERT(!(execute_ui_drawers && !is_in_ui_thread_paint_));
+   REX_ASSERT(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
+   if (IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsVSyncEnabled())) {
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index 97c8202..02cff3b 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/assert.h>
+ #include "gpu/xenos/pipeline/render_target/cache.h"
+ #include "gpu/xenos/pipeline/render_target/diagnostics.h"
++#include "gpu/xenos/frame_profile.h"
+ #include <rex/xenos/register.h>
+ #include "gpu/xenos/draw_state.h"
+ #include <rex/xenos/fetch.h>
+@@ -1371,6 +1372,7 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(Rend
+     render_target = it_rt->second.get();
+   } else {
+     std::unique_ptr<RenderTarget> created = CreateRenderTarget(key);
++    FrameProfile::Get().Count(ProfileCount::kRenderTargetCreations);
+     render_target = created.get();
+     u32 width = key.GetWidth();
+     u32 height = GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples);
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index f639760..21fbcd8 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -16,6 +16,7 @@
+ #include <rex/assert.h>
+ #include <rex/chrono.h>
+ #include <rex/platform/perf.h>
++#include "gpu/xenos/frame_profile.h"
+ #include "gpu/xenos/pipeline/texture/cache.h"
+ #include <rex/xenos/texture.h>
+ #include <rex/xenos/register.h>
+@@ -265,6 +266,7 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+   if (!pending_load.texture || (!pending_load.load_base && !pending_load.load_mips)) {
+     return true;
+   }
++  FrameProfile::Get().Count(ProfileCount::kTextureLoads);
+ 
+   Texture& texture = *pending_load.texture;
+   TextureKey texture_key = texture.GetKey();
+@@ -795,8 +797,10 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+ 
+   auto found_texture_it = textures_.find(key);
+   if (found_texture_it != textures_.end()) {
++    FrameProfile::Get().Count(ProfileCount::kTextureHits);
+     return found_texture_it->second.get();
+   }
++  FrameProfile::Get().Count(ProfileCount::kTextureMisses);
+ 
+   Texture* texture;
+   {
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index 31d7948..8ef5b26 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -72,6 +72,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+   const XenosSettings& GetXenosSettings() const { return settings_; }
+   u32 GetDrawResolutionScaleX() const { return draw_resolution_scale_x_; }
+   u32 GetDrawResolutionScaleY() const { return draw_resolution_scale_y_; }
++  u64 GetTotalHostMemoryUsage() const { return textures_total_host_memory_usage_; }
+   bool IsDrawResolutionScaled() const {
+     return draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1;
+   }
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index ebced2b..3bc6cf1 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -134,6 +134,9 @@ class XenosSettings : public SettingOwner {
+               "Log each distinct render target, EDRAM ownership change, binding with its viewport "
+               "and scissor, and resolve once, up to a fixed number of each, for diagnosing "
+               "rendering issues");
++  REX_SETTING(bool, frame_profile, false,
++              "Log frame, GPU timestamp, CPU wait, resolve, texture cache and video memory totals "
++              "every 5 seconds");
+ 
+  protected:
+   XenosSettings() : SettingOwner("gpu.xenos") {}

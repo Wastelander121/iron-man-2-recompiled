@@ -1,0 +1,94 @@
+Two post-processing swizzle shaders take whole guest pixel positions at higher render resolutions.
+
+Both choose a pixel of each four-pixel group from frac(PsParamGen.xy / 4). Above 1x the translators pass a fractional
+guest position (host pixel / scale), which moves the phase inside a group and shows as vertical stripes. For these two
+microcode hashes the scaled position is rounded down to its guest pixel, in DXBC and SPIR-V; the interpolated texture
+coordinate still carries the host subpixels. ACA3348285D1DF4D matches Golden Axe screenFx_Swizzle_Depth_FS0
+(07228E48965639EA) in 40 of 42 dwords and A457483E8AABADCA shares its phase block; reuses Golden Axe 0080. Shared.
+
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+index 6ffe565..c5bf269 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/assert.h>
+ #include "gpu/xenos/pipeline/shader/dxbc.h"
+ #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
++#include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include <rex/xenos/fetch.h>
+ #include <rex/xenos/format.h>
+ #include <rex/xenos/state.h>
+@@ -515,6 +516,10 @@ void DXBCShaderTranslator::StartPixelShader() {
+       a_.OpMul(dxbc::Dest::R(param_gen_temp, resolution_scaled_axes), dxbc::Src::R(param_gen_temp),
+                dxbc::Src::LF(4.0f / static_cast<f32>(host_scale_quarters_x_),
+                              4.0f / static_cast<f32>(host_scale_quarters_y_), 1.0f, 1.0f));
++      if (NeedsIntegerGuestPixelPosition(GetCurrentShader().GetUcodeDataHash())) {
++        a_.OpRoundNI(dxbc::Dest::R(param_gen_temp, resolution_scaled_axes),
++                     dxbc::Src::R(param_gen_temp));
++      }
+     }
+     if (shader_modification.pixel.param_gen_point) {
+       a_.OpMov(dxbc::Dest::R(param_gen_temp, 0b0001),
+diff --git a/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+new file mode 100644
+index 0000000..f345e9e
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++// These shaders pick a pixel of each four-pixel group from frac(PsParamGen.xy / 4), so they need the
++// whole guest pixel position; their interpolated texture coordinates keep the host subpixels.
++constexpr bool NeedsIntegerGuestPixelPosition(u64 ucode_data_hash) {
++  return ucode_data_hash == 0xACA3348285D1DF4Dull ||  // screen swizzle, depth
++         ucode_data_hash == 0xA457483E8AABADCAull;    // screen swizzle, color
++}
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
+index a22ad5c..1328710 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.cpp
+@@ -21,6 +21,7 @@
+ #include <format>
+ 
+ #include <rex/assert.h>
++#include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include "gpu/xenos/pipeline/shader/spirv.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+ #include <rex/math.h>
+@@ -2903,6 +2904,8 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
+ 
+   if (param_gen_interpolator != UINT32_MAX) {
+     Modification modification = GetSPIRVShaderModification();
++    const bool integer_guest_pixel =
++        NeedsIntegerGuestPixelPosition(GetCurrentShader().GetUcodeDataHash());
+     // OpFNegate flips the sign bit of 0.0 only since SPIR-V 1.5 revision 2, so use OpBitwiseXor.
+     spv::Id const_sign_bit = builder_->makeUintConstant(UINT32_C(1) << 31);
+     REX_ASSERT(input_fragment_coordinates_ != spv::NoResult);
+@@ -2918,6 +2921,10 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
+       param_gen_x = builder_->CreateNoContractionBinOp(
+           spv::OpFMul, type_float, param_gen_x,
+           builder_->makeFloatConstant(4.0f / static_cast<f32>(host_scale_quarters_x_)));
++      if (integer_guest_pixel) {
++        param_gen_x = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
++                                                       GLSLstd450Floor, param_gen_x);
++      }
+     }
+     param_gen_x = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
+                                                    GLSLstd450FAbs, param_gen_x);
+@@ -2952,6 +2959,10 @@ void SPIRVShaderTranslator::StartFragmentShaderInMain() {
+       param_gen_y = builder_->CreateNoContractionBinOp(
+           spv::OpFMul, type_float, param_gen_y,
+           builder_->makeFloatConstant(4.0f / static_cast<f32>(host_scale_quarters_y_)));
++      if (integer_guest_pixel) {
++        param_gen_y = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
++                                                       GLSLstd450Floor, param_gen_y);
++      }
+     }
+     param_gen_y = builder_->CreateUnaryBuiltinCall(type_float, ext_inst_glsl_std_450_,
+                                                    GLSLstd450FAbs, param_gen_y);

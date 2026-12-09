@@ -19,7 +19,6 @@
 #include <rex/kernel/export.h>
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/logging/log_category.h>
-#include <rex/memory/endian.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 #include <rex/ppc/recompiled_code.h>
@@ -268,7 +267,7 @@ class WindowHost final : public rex::ui::IUIEventListener {
     const iron_man_2::WindowTitleParts parts{
         iron_man_2::Settings().show_fps.Get(), measured_fps_, iron_man_2::Settings().show_render_resolution.Get(),
         int(iron_man_2::Settings().resolution_scale.Get())};
-    const std::string title = iron_man_2::ComposeWindowTitle(parts, GetGuestFrameStats());
+    const std::string title = iron_man_2::ComposeWindowTitle(parts);
     if (title != shown_title_) {
       shown_title_ = title;
       (void)ui_->GetSettings().title.Set(title);
@@ -393,12 +392,12 @@ class CursorSync final : public rex::ui::DialogBase {
 CursorSync cursor_sync;
 rex::ScopeGuard cursor_sync_guard;
 
-void CountGuestFrame(uint32_t width, uint32_t height) {
+void CountGuestFrame() {
   const auto now = Clock::now();
   double fps = 0;
   {
     std::lock_guard lock(g_sample_mutex);
-    if (!g_sampler.Count(now, width, height)) {
+    if (!g_sampler.Count(now)) {
       return;
     }
     fps = g_sampler.Stats(now).fps;
@@ -506,18 +505,10 @@ REX_HOOK_RAW(__imp__VdSwap) {
     }
     return static_cast<PPCFunc*>(nullptr);
   }();
-  uint32_t width = 0;
-  uint32_t height = 0;
-  if (ctx.r11.u32 != 0 && ctx.r12.u32 != 0) {
-    width = rex::memory::load_and_swap<uint32_t>(base + ctx.r11.u32);
-    height = rex::memory::load_and_swap<uint32_t>(base + ctx.r12.u32);
-  }
   iron_man_2::PaceGuestFrame();
   if (original) {
     original(ctx, base);
   }
   iron_man_2::NoteGuestFrame();
-  if (width && height) {
-    CountGuestFrame(width, height);
-  }
+  CountGuestFrame();
 }

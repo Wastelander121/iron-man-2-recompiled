@@ -6,7 +6,6 @@
 #include <vector>
 
 #include "presentation_setting.h"
-#include "upscaling.h"
 
 namespace iron_man_2 {
 
@@ -18,8 +17,6 @@ inline std::vector<std::string> WindowSettingKeys() {
       "window_height",
       "monitor",
       "iron_man_2_graphics_adapter",
-      kUpscalerSetting,
-      kUpscalerSharpnessSetting,
   };
   for (std::string_view key : kVsyncOffSettings) {
     keys.emplace_back(key);

@@ -44,6 +44,10 @@ CMake can report the 0.13.1 SDK as `0.13.0`, depending on the tags of the source
 
 `ACTIVE_SDK_STACK` currently names `rexglue-sdk-v0.13`, and the patched 0.13.1 SDK is installed in `tools/rexglue/win-amd64`. The migration is still in progress: the host is being ported to the 0.13.1 API, the Linux scripts build the modular stack but have only been checked on fixtures, and the game has not been built or validated on 0.13.1. The 0.10.0 installation is kept in `tools/rexglue/win-amd64-0.10.0`; returning to it also means restoring the sources, selector, runtime, GPU plugin, settings, generated code, stamps and ABI together (see the ledger's Rollback section). The state, the decision for every patch and the open work are in [rexglue-v0.13-migration-ledger.md](rexglue-v0.13-migration-ledger.md).
 
+## Application icon
+
+`packaging/icons/app-icon.svg` is the source of the Windows `.ico` and the Linux PNG files, which are checked in. After changing it, regenerate them with `python tools/make-app-icon.py`, which rasterizes the SVG with a headless Microsoft Edge.
+
 ## CPU requirements
 
 The minimum CPU is x86-64 with SSE4.2 and POPCNT (x86-64-v2, Nehalem and Bulldozer or newer). AVX2 is not required:

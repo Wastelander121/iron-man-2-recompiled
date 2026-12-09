@@ -21,6 +21,7 @@ set(_runtime_inputs ${_runtime_patches} ${_runtime_modules}
     "${IM2_SDK_DIR}/bin/rexglue${CMAKE_EXECUTABLE_SUFFIX}")
 
 if(WIN32)
+    target_link_libraries(iron_man_2 PRIVATE iron_man_2_app_icon)
     set(_host_manifest "${PROJECT_SOURCE_DIR}/packaging/windows/iron_man_2.manifest")
     target_link_options(iron_man_2 PRIVATE "LINKER:/MANIFESTINPUT:${_host_manifest}")
     set_property(TARGET iron_man_2 APPEND PROPERTY LINK_DEPENDS "${_host_manifest}")

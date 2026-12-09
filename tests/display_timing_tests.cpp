@@ -35,7 +35,7 @@
 
 #include "aspect_ratio.h"
 #include "frame_rate.h"
-#include "internal_render_scale.h"
+#include "setting_migration.h"
 #include "log_policy.h"
 #include "presentation_setting.h"
 #include "settings_fixture.h"
@@ -300,7 +300,7 @@ void TestSettingIndependence() {
   for (std::string_view key : kVsyncOffSettings) {
     EXPECT(IsWindowSetting(keys, key));
   }
-  for (const char* key : {"resolution_scale", kInternalRenderScaleSetting, "iron_man_2_aspect_ratio",
+  for (const char* key : {"resolution_scale", "iron_man_2_aspect_ratio",
                           "present_letterbox", "fullscreen", "swap_post_effect", "video_mode_refresh_rate", "vsync"}) {
     EXPECT(!IsWindowSetting(keys, key));
   }
@@ -328,15 +328,12 @@ void TestSettingIndependence() {
   EXPECT(Count(launcher, "SetInt(\"resolution_scale\"") == 1);
   EXPECT(Has(launcher, "SetInt(\"resolution_scale\", max_scale);"));
   EXPECT(Count(launcher, "\"resolution_scale\"") == 3);
-  // Internal render resolution is its own row between Render resolution and Anti-aliasing, saved with the others.
-  EXPECT(Has(settings, "      \"resolution_scale\",\n      kInternalRenderScaleSetting,\n"));
+  // The render resolution row sits above Anti-aliasing and is saved with the other graphics choices.
+  EXPECT(Has(settings, "      \"resolution_scale\",\n      \"swap_post_effect\",\n"));
   const size_t render = launcher.find("ui.Combo(\"Render resolution\"");
-  const size_t internal = launcher.find("ui.Combo(\"Internal render resolution\"");
   const size_t anti_aliasing = launcher.find("ui.Choice(\"Anti-aliasing\"");
-  EXPECT(render != std::string::npos && internal != std::string::npos && anti_aliasing != std::string::npos);
-  EXPECT(render < internal && internal < anti_aliasing);
-  EXPECT(Count(launcher, "kInternalRenderScaleSetting") == 1);
-  EXPECT(Has(settings, "RequiredRenderTargetPath(percent, SettingText(\"render_target_path_d3d12\"))"));
+  EXPECT(render != std::string::npos && anti_aliasing != std::string::npos);
+  EXPECT(render < anti_aliasing);
 }
 
 // Only 16:9 reaches the game: True Ultrawide is not implemented, so other shapes are never stretched into it.
@@ -415,7 +412,7 @@ void TestPresenterOutputFit() {
 }
 
 // The v0.13 settings the display path reads: GPU plugin defaults from the patched sources, and the port's registry
-// keeping render resolution, internal render resolution and presentation independent of each other.
+// keeping render resolution and presentation independent of each other.
 void TestRuntimeConfiguration() {
   const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
   const std::string xenos = ReadText(sdk / "src/gpu/xenos/xenos_settings.h");
@@ -439,14 +436,14 @@ void TestRuntimeConfiguration() {
   for (std::string_view key : kVsyncOffSettings) {
     EXPECT(im2_test::HasFlag(key));
   }
-  for (const char* name : {"resolution_scale", kInternalRenderScaleSetting, "present_letterbox", "vsync"}) {
+  for (const char* name : {"resolution_scale", "gpu.xenos.internal_render_scale", "present_letterbox", "vsync"}) {
     EXPECT(im2_test::HasFlag(name));
     if (!im2_test::HasFlag(name)) {
       std::printf("  missing setting %s\n", name);
     }
   }
   EXPECT(im2_test::GetFlag("present_letterbox") == "true");
-  EXPECT(im2_test::GetFlag(kInternalRenderScaleSetting) == "100");
+  EXPECT(im2_test::GetFlag("gpu.xenos.internal_render_scale") == "100");
   EXPECT(im2_test::GetFlag("resolution_scale") == "1");
   EXPECT(!im2_test::SetFlag("resolution_scale", "0"));
   EXPECT(!im2_test::SetFlag("resolution_scale", "9"));
@@ -456,13 +453,6 @@ void TestRuntimeConfiguration() {
   }
   im2_test::ResetFlag("resolution_scale");
   EXPECT(im2_test::GetFlag("resolution_scale") == "1");
-  EXPECT(!im2_test::SetFlag(kInternalRenderScaleSetting, "25"));
-  EXPECT(!im2_test::SetFlag(kInternalRenderScaleSetting, "101"));
-  for (const char* value : {"75", "50", "100"}) {
-    EXPECT(im2_test::SetFlag(kInternalRenderScaleSetting, value));
-    EXPECT(im2_test::GetFlag("resolution_scale") == "1");
-  }
-  im2_test::ResetFlag(kInternalRenderScaleSetting);
 
   isolation::IsolatedTempDir temp("im2-display-timing");
   EXPECT(temp.ok());
@@ -480,25 +470,21 @@ void TestRuntimeConfiguration() {
   EXPECT(im2_test::LoadFile(config));
   EXPECT(im2_test::GetFlag("present_letterbox") == "false");
   EXPECT(im2_test::GetFlag("resolution_scale") == "2");
-  // Settings saved before Internal render resolution existed keep drawing at 100%.
-  EXPECT(im2_test::GetFlag(kInternalRenderScaleSetting) == "100");
-  EXPECT(DescribeInternalRenderResolution(3, 75) == "Internal render resolution: 75% 2880x1620 -> 3840x2160");
   im2_test::ResetFlag("present_letterbox");
   im2_test::ResetFlag("resolution_scale");
 
-  // Internal render resolution saves and loads beside Render resolution without touching it.
+  // A saved Internal render resolution has no control left, so the migration drops it and the game draws at 100%.
   const std::filesystem::path reduced = temp.path() / "reduced.toml";
   {
     std::ofstream out(reduced);
-    out << "iron_man_2.resolution_scale = 3\ngpu.xenos.internal_render_scale = 75\n";
+    out << MigrateSettingNames("iron_man_2.resolution_scale = 3\ngpu.xenos.internal_render_scale = 75\n"
+                               "internal_render_scale = 50\n");
   }
   EXPECT(im2_test::LoadFile(reduced));
   EXPECT(im2_test::GetFlag("resolution_scale") == "3");
-  EXPECT(im2_test::GetFlag(kInternalRenderScaleSetting) == "75");
+  EXPECT(im2_test::GetFlag("gpu.xenos.internal_render_scale") == "100");
   EXPECT(im2_test::GetFlag("present_letterbox") == "true");
-  for (const char* name : {"resolution_scale", "internal_render_scale"}) {
-    im2_test::ResetFlag(name);
-  }
+  im2_test::ResetFlag("resolution_scale");
 }
 
 // GraphicsSystem::ClearCaches has no caller, so the render target cache's ClearCache (which drops pending resolve
@@ -788,7 +774,7 @@ void TestFrameRatePolicy() {
   const std::filesystem::path src = std::filesystem::path(IM2_REPO_ROOT) / "src";
   const std::string host = ReadText(src / "window_host.cpp");
   const size_t pace = host.find("iron_man_2::PaceGuestFrame();");
-  EXPECT(pace != std::string::npos && pace < host.find("rex::kernel::xboxkrnl::VdSwap_entry(buffer"));
+  EXPECT(pace != std::string::npos && pace < host.find("original(ctx, base);"));
   const std::string rate = ReadText(src / "frame_rate.cpp");
   EXPECT(Has(rate, "REX_HOOK_RAW(sub_8241E0A0)"));
   EXPECT(Has(ReadText(src / "app_settings.h"), "REX_SETTING(rex::i32, frame_rate, 30,"));

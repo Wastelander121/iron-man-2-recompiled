@@ -6,13 +6,21 @@ The player-facing options are described in the [README](../README.md#graphics). 
 
 Direct3D 12 on Windows and Vulkan on Linux. There is no renderer choice. The ReXGlue SDK 0.10.0 Windows runtime is built without Vulkan. The 0.13.1 Windows module list includes the Vulkan plugin (patch `0203` applies to it), but which renderer the Windows host uses under 0.13.1 has not been decided or validated.
 
-## Resolutions and upscaling
+## Resolutions
 
-- **Render resolution** sets the size the game draws at.
-- **Internal render resolution** sets a smaller size inside it. On Direct3D 12 the reduced modes use host render targets (RTV), unless another path has been configured.
-- **Upscaling** works from the render resolution to the window. With an upscaler on, Internal render resolution is not used, so the picture is never scaled twice. The 16:9 aspect ratio and Presentation are preserved.
+- **Render resolution** sets the size the game draws at, from 1x to 4x of 1280×720. The window size is separate, and the 16:9 aspect ratio and Presentation are preserved.
 
-The startup log records, once, the renderer, the guest, render, internal and output resolutions, the requested and effective upscaling method, the sharpness, the render target path, MSAA and HDR. Bug reports carry the same data.
+FXAA is a pass of the GPU plugin on the game's output, at the render resolution. The presenter's `effects:` log line lists only the scaling to the window, so it never names FXAA.
+
+The presenter scales the picture to the window with bilinear filtering. While the picture is more than twice the output size in either dimension, it is first halved in separate bilinear passes (patch `0208`), because a single pass would skip pixels. A reduction of exactly 2x or 4x per dimension averages every rendered pixel; 3x is not an exact 3×3 average. Reductions of 2x or less, equal sizes and upscaling use one pass.
+
+The startup log records, once, the renderer, the guest and render resolutions, the render target path, MSAA, anti-aliasing and texture filtering. Bug reports carry the same data.
+
+The game draws fire, explosions, shots, thrusters, smoke and other particles into 4x MSAA surfaces that share memory with the full-size scene. Above 1x those draws shade every sample (patches `0223` to `0226`, Direct3D 12 and Vulkan), so the effects reach the render resolution instead of repeating one value over each 1280×720 pixel. This costs pixel shader work only in those draws.
+
+The game's two screen swizzle pixel shaders reorder each group of four pixels to match how the console stores those samples. The port keeps a pixel's samples together, so the shaders receive the position of the group's first pixel and the reorder does nothing, at every render resolution (patch `0223`, replacing `0216`). Without it, the effects were scrambled at 1x and read across the groups above 1x, which drew vertical stripes in fire and other screen effects.
+
+The runtime keeps the internal render scale and spatial upscaling patches (`0178` to `0180`, `0201` to `0204`) at their defaults: the port does not set them, and saved values from earlier versions are removed from the settings file.
 
 ## Ultrawide and render target diagnostics
 
@@ -22,6 +30,27 @@ Both options are off by default, record each distinct case only once up to a lim
 | --- | --- |
 | `iron_man_2_ultrawide_diagnostics = true` | The game's back buffer, render targets, projections and 2D canvas |
 | `render_target_diagnostics = true` | Host render targets, EDRAM ownership changes, the viewport and scissor of each target combination, and resolves |
+
+## Frame profile
+
+`gpu.xenos.frame_profile = true`, off by default, is a temporary diagnostic that writes two `Frame profile:` lines to the log about every five seconds without changing rendering. Add the line to `user_data/settings.toml` and remove it after measuring.
+
+| Line | Contents (averages per frame unless noted) |
+| --- | --- |
+| First | FPS, average and longest frame time; GPU time of the submissions, resolves and FXAA; command thread CPU time, time waiting for the game and for GPU fences, and the CPU time of queue submission, resolves, swap and present |
+| Second | Draws, resolves and resolved megabytes, texture cache hits; texture misses, texture loads and render targets created in the whole window; host texture memory, render resolution and video memory use against its budget |
+
+GPU times come from timestamp queries that are read after their submission completes, so nothing waits for them, and show `n/a` when none were measured. Command thread CPU time is the frame time minus the two waits. Present is timed on the presentation path and can overlap the other times. Intermediate buffer sizes are listed by `render_target_diagnostics`.
+
+## Frame capture
+
+Development builds (not Release) set `gpu.xenos.frame_capture_directory` to a `<log name>_captures` folder next to the session log; it is empty, and nothing is captured, otherwise. This temporary diagnostic does not change rendering.
+
+- Once the game has resolved at least 16 times a frame for 600 frames in a row (gameplay), one frame is captured, then at most two more, 3600 frames apart.
+- `index.txt` lists, for each captured frame, every resolve with its EDRAM source (base, pitch, MSAA, format, offset and size), destination (address, format, pitch, height, offset and range), window offset, draw resolution scale, resolve path and the shaders of the draw before it.
+- On Direct3D 12 the images are DDS files: each texture a draw samples that a resolve of the frame wrote, once per resolve, with its guest size, pitch, format, tiling, scaling and the shaders of the draw; the swap texture before gamma; the FXAA source; the presenter input; and the next presented back buffer.
+- Copies are read back after their GPU work completes, without waiting. A frame keeps at most 64 images and 320 MB, and a session 768 MB.
+- Vulkan writes the resolve list but no images yet.
 
 ## Shader storage
 

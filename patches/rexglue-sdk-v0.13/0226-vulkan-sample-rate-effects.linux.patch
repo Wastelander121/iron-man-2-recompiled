@@ -1,0 +1,46 @@
+Vulkan sets the per-sample shading bit of 0223.
+
+With a scaled draw resolution, a draw into a 4x MSAA surface gets pixel.sample_rate when the device supports
+sampleRateShading, and its pipeline enables sample shading with a minimum of 1. The fragment shader interlock path is
+left as it is. Linux Vulkan file of 0225 (after 0180, 0196 and 0200). Pair of the Direct3D 12 0224.
+
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+index ead7c77..f6430b2 100644
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -41,6 +41,7 @@
+ #include "gpu/xenos/pipeline_priority.h"
+ #include "gpu/xenos/shader_storage_validation.h"
+ #include "gpu/xenos/pipeline/shader/spirv_builder.h"
++#include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+ #include <rex/string/text.h>
+ #include <rex/xenos/register.h>
+@@ -866,6 +867,10 @@ SPIRVShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
+         modification.pixel.depth_stencil_mode = DepthStencilMode::kNoModifiers;
+       }
+     }
++    modification.pixel.sample_rate = static_cast<u32>(
++        command_processor_.GetVulkanDevice()->GetProperties().sampleRateShading &&
++        ShadesEveryHostSample(render_target_cache_.IsDrawResolutionScaled(),
++                              regs.Get<xenos::reg::RB_SURFACE_INFO>().msaa_samples));
+   }
+ 
+   return modification;
+@@ -1237,10 +1242,12 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
+         description_out.pixel_shader_modification);
+     using DepthStencilMode = SPIRVShaderTranslator::Modification::DepthStencilMode;
+     description_out.sample_rate_shading =
+-        !pixel_shader->GetShader().IsDepthWritten() &&
+-        (pixel_shader_modification.pixel.depth_stencil_mode ==
+-             DepthStencilMode::kFloat24Truncating ||
+-         pixel_shader_modification.pixel.depth_stencil_mode == DepthStencilMode::kFloat24Rounding);
++        pixel_shader_modification.pixel.sample_rate ||
++        (!pixel_shader->GetShader().IsDepthWritten() &&
++         (pixel_shader_modification.pixel.depth_stencil_mode ==
++              DepthStencilMode::kFloat24Truncating ||
++          pixel_shader_modification.pixel.depth_stencil_mode ==
++              DepthStencilMode::kFloat24Rounding));
+   }
+   description_out.render_pass_key = render_pass_key;
+ 

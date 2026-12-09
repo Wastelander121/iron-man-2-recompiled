@@ -1,0 +1,425 @@
+Temporary automatic capture of a few gameplay frames, enabled by gpu.xenos.frame_capture_directory.
+
+Once the title has resolved at least 16 times a frame for 600 frames in a row, one frame is captured, then at most two
+more, 3600 frames apart. A captured frame lists every resolve with its EDRAM source, pitch, MSAA, formats, rectangle,
+destination, window offset, draw resolution scale, path and the shaders of the draw before it; the backends report the
+resolves and add the images. At most 64 images and 320 MB a frame and 768 MB in all are written, as DDS files with an
+index, by one writer thread that the backend stops on shutdown. Off by default. Shared.
+
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index bc21058..ca7535c 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -25,6 +25,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+ #include "gpu/xenos/command_processor.h"
++#include "gpu/xenos/frame_capture.h"
+ #include "gpu/xenos/frame_profile.h"
+ #include "gpu/xenos/xenos_graphics_driver_base.h"
+ #include "gpu/xenos/physical_memory.h"
+@@ -986,6 +987,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
+   reader->AdvanceRead((count - 4) * sizeof(u32));
+ 
+   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
++  FrameCapture::Get().EndFrame(GetXenosSettings().frame_capture_directory.Get());
+   if (graphics_system_) {
+     graphics_system_->NotifySwap();
+   }
+diff --git a/src/gpu/xenos/frame_capture.h b/src/gpu/xenos/frame_capture.h
+new file mode 100644
+index 0000000..e8931bf
+--- /dev/null
++++ b/src/gpu/xenos/frame_capture.h
+@@ -0,0 +1,303 @@
++#pragma once
++
++// DEBUG_SAULO: temporary automatic capture of gameplay frames, enabled by gpu.xenos.frame_capture_directory.
++
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <cstring>
++#include <deque>
++#include <filesystem>
++#include <format>
++#include <fstream>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include <rex/string/text.h>
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++/** Tightly packed rows of one 2D image, stored as a DDS with a DX10 header. */
++struct CaptureImage {
++  std::string file_name;
++  u32 dxgi_format = 0;
++  u32 width = 0;
++  u32 height = 0;
++  u32 row_bytes = 0;
++  std::vector<u8> data;
++};
++
++inline std::vector<u8> EncodeCaptureDds(const CaptureImage& image) {
++  constexpr u32 kHeaderBytes = 4 + 124 + 20;
++  std::vector<u8> file(kHeaderBytes + image.data.size());
++  u32 header[kHeaderBytes / 4] = {};
++  header[0] = 0x20534444;  // "DDS "
++  header[1] = 124;
++  header[2] = 0x1 | 0x2 | 0x4 | 0x8 | 0x1000;  // caps, height, width, pitch, pixel format
++  header[3] = image.height;
++  header[4] = image.width;
++  header[5] = image.row_bytes;
++  header[19] = 32;
++  header[20] = 0x4;           // four CC
++  header[21] = 0x30315844;    // "DX10"
++  header[27] = 0x1000;        // texture
++  header[32] = image.dxgi_format;
++  header[33] = 3;  // 2D
++  header[35] = 1;  // array size
++  std::memcpy(file.data(), header, kHeaderBytes);
++  if (!image.data.empty()) {
++    std::memcpy(file.data() + kHeaderBytes, image.data.data(), image.data.size());
++  }
++  return file;
++}
++
++/**
++ * Picks a few gameplay frames, once the title has resolved at least kGameplayResolves times a
++ * frame for kGameplayFrames frames in a row, and bounds what they write.
++ */
++class FrameCapture {
++ public:
++  static constexpr u32 kGameplayResolves = 16;
++  static constexpr u32 kGameplayFrames = 600;
++  static constexpr u32 kFramesBetweenCaptures = 3600;
++  static constexpr u32 kMaxFrames = 3;
++  static constexpr u32 kMaxImagesPerFrame = 64;
++  static constexpr u64 kMaxImageBytes = u64(96) << 20;
++  static constexpr u64 kMaxFrameBytes = u64(320) << 20;
++  static constexpr u64 kMaxTotalBytes = u64(768) << 20;
++
++  static FrameCapture& Get() {
++    static FrameCapture capture;
++    return capture;
++  }
++
++  ~FrameCapture() { Stop(); }
++
++  bool capturing() const { return capturing_.load(std::memory_order_relaxed); }
++  u64 frame() const { return frame_; }
++
++  /** Command processor thread, once per guest swap. */
++  void EndFrame(const std::string& directory) {
++    if (directory != directory_) {
++      directory_ = directory;
++      streak_ = 0;
++      std::lock_guard lock(mutex_);
++      if (!writer_.joinable()) {
++        writer_directory_ = directory_;
++      }
++    }
++    if (capturing()) {
++      capturing_.store(false, std::memory_order_relaxed);
++      Note(std::format("f{} end: {} draws, {} resolves, {} images, {:.1f} MB", frame_, draw_,
++                       frame_resolves_, images_in_frame_, frame_bytes_ / 1048576.0));
++      ++captured_frames_;
++      frames_since_capture_ = 0;
++    }
++    streak_ = frame_resolves_ >= kGameplayResolves ? streak_ + 1 : 0;
++    frame_resolves_ = 0;
++    resolves_.clear();
++    captured_textures_.clear();
++    draw_ = 0;
++    ++frame_;
++    ++frames_since_capture_;
++    if (directory_.empty() || captured_frames_ >= kMaxFrames || total_bytes_ >= kMaxTotalBytes ||
++        streak_ < kGameplayFrames ||
++        (captured_frames_ && frames_since_capture_ < kFramesBetweenCaptures)) {
++      return;
++    }
++    images_in_frame_ = 0;
++    frame_bytes_ = 0;
++    capturing_.store(true, std::memory_order_relaxed);
++    Note(std::format("f{} begin: capture {} of {}, {} gameplay frames in a row", frame_,
++                     captured_frames_ + 1, kMaxFrames, streak_));
++  }
++
++  void Draw(u64 vertex_shader_hash, u64 pixel_shader_hash) {
++    if (capturing()) {
++      ++draw_;
++      vertex_shader_hash_ = vertex_shader_hash;
++      pixel_shader_hash_ = pixel_shader_hash;
++    }
++  }
++
++  std::string DrawText() const {
++    return std::format("draw {} vs {:016X} ps {:016X}", draw_, vertex_shader_hash_,
++                       pixel_shader_hash_);
++  }
++
++  /** Every resolve that writes memory, on both backends. */
++  void Resolve(u32 address, u32 length, std::string_view description) {
++    ++frame_resolves_;
++    if (!capturing() || !length) {
++      return;
++    }
++    resolves_.push_back({address, length});
++    Note(std::format("f{} resolve #{} {} | after {}", frame_, resolves_.size(), description,
++                     DrawText()));
++  }
++
++  /** Returns the resolve that last wrote the range this frame, 1-based, or 0. */
++  u32 LastResolveOf(u32 address, u32 length) const {
++    for (size_t i = resolves_.size(); i; --i) {
++      const auto& resolve = resolves_[i - 1];
++      if (resolve.first < address + length && address < resolve.first + resolve.second) {
++        return u32(i);
++      }
++    }
++    return 0;
++  }
++
++  /** Whether a texture holding the output of a resolve this frame was not captured yet. */
++  bool AdmitTexture(const void* texture, u32 resolve) {
++    if (!capturing() || !resolve) {
++      return false;
++    }
++    const std::pair<const void*, u32> key(texture, resolve);
++    if (std::find(captured_textures_.begin(), captured_textures_.end(), key) !=
++        captured_textures_.end()) {
++      return false;
++    }
++    captured_textures_.push_back(key);
++    return true;
++  }
++
++  /** Reserves an image of the current frame; returns its file name, or nothing over the limits. */
++  std::optional<std::string> Reserve(std::string_view label, u64 bytes) {
++    if (!capturing()) {
++      return std::nullopt;
++    }
++    if (images_in_frame_ >= kMaxImagesPerFrame || bytes > kMaxImageBytes ||
++        frame_bytes_ + bytes > kMaxFrameBytes || total_bytes_ + bytes > kMaxTotalBytes) {
++      Note(std::format("f{} skipped {} ({:.1f} MB): capture limit", frame_, label,
++                       bytes / 1048576.0));
++      return std::nullopt;
++    }
++    ++images_in_frame_;
++    frame_bytes_ += bytes;
++    total_bytes_ += bytes;
++    return std::format("f{}_{:03}_{}.dds", frame_, images_in_frame_, label);
++  }
++
++  /** The next presented frame shows a captured swap; the presenter takes this once. */
++  void RequestPresenterCapture(std::string metadata) {
++    std::lock_guard lock(mutex_);
++    presenter_request_.emplace(frame_, std::move(metadata));
++  }
++
++  std::optional<std::pair<u64, std::string>> TakePresenterRequest() {
++    std::lock_guard lock(mutex_);
++    return std::exchange(presenter_request_, std::nullopt);
++  }
++
++  /** The presenter's image is outside the command processor frame accounting. */
++  std::optional<std::string> ReservePresenter(u64 frame, u64 bytes) {
++    std::lock_guard lock(mutex_);
++    if (bytes > kMaxImageBytes || presenter_bytes_ + bytes > kMaxImageBytes * kMaxFrames) {
++      return std::nullopt;
++    }
++    presenter_bytes_ += bytes;
++    return std::format("f{}_presented.dds", frame);
++  }
++
++  void Note(std::string line) { Enqueue({std::move(line), std::nullopt}); }
++
++  /** Any thread. The metadata line goes into the index with the file name. */
++  void Write(std::string metadata, CaptureImage image) {
++    Enqueue({std::move(metadata), std::move(image)});
++  }
++
++  /** Writes what is queued and ends the writer thread. */
++  void Stop() {
++    {
++      std::lock_guard lock(mutex_);
++      stopping_ = true;
++    }
++    condition_.notify_all();
++    if (writer_.joinable()) {
++      writer_.join();
++    }
++    std::lock_guard lock(mutex_);
++    stopping_ = false;
++  }
++
++ private:
++  struct Item {
++    std::string metadata;
++    std::optional<CaptureImage> image;
++  };
++
++  void Enqueue(Item item) {
++    {
++      std::lock_guard lock(mutex_);
++      if (writer_directory_.empty()) {
++        return;
++      }
++      queue_.push_back(std::move(item));
++      if (!writer_.joinable() && !stopping_) {
++        writer_ = std::thread([this] { WriterMain(); });
++      }
++    }
++    condition_.notify_one();
++  }
++
++  void WriterMain() {
++    std::unique_lock lock(mutex_);
++    const std::filesystem::path directory = rex::string::to_path(writer_directory_);
++    std::error_code error;
++    std::filesystem::create_directories(directory, error);
++    std::ofstream index(directory / "index.txt", std::ios::app | std::ios::binary);
++    while (true) {
++      condition_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
++      if (queue_.empty()) {
++        return;
++      }
++      Item item = std::move(queue_.front());
++      queue_.pop_front();
++      lock.unlock();
++      if (item.image) {
++        const std::vector<u8> file = EncodeCaptureDds(*item.image);
++        std::ofstream out(directory / item.image->file_name, std::ios::binary);
++        out.write(reinterpret_cast<const char*>(file.data()), std::streamsize(file.size()));
++        index << item.image->file_name << " | " << item.metadata
++              << (out ? "" : " | write failed") << '\n';
++      } else {
++        index << item.metadata << '\n';
++      }
++      index.flush();
++      lock.lock();
++    }
++  }
++
++  std::string directory_;
++  std::atomic<bool> capturing_{false};
++  u64 frame_ = 0;
++  u32 streak_ = 0;
++  u32 frame_resolves_ = 0;
++  u32 frames_since_capture_ = 0;
++  u32 captured_frames_ = 0;
++  u32 images_in_frame_ = 0;
++  u32 draw_ = 0;
++  u64 vertex_shader_hash_ = 0;
++  u64 pixel_shader_hash_ = 0;
++  u64 frame_bytes_ = 0;
++  u64 total_bytes_ = 0;
++  std::vector<std::pair<u32, u32>> resolves_;
++  std::vector<std::pair<const void*, u32>> captured_textures_;
++
++  std::mutex mutex_;
++  std::condition_variable condition_;
++  std::deque<Item> queue_;
++  std::string writer_directory_;
++  std::optional<std::pair<u64, std::string>> presenter_request_;
++  u64 presenter_bytes_ = 0;
++  bool stopping_ = false;
++  std::thread writer_;
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index 02cff3b..3c1395c 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/assert.h>
+ #include "gpu/xenos/pipeline/render_target/cache.h"
+ #include "gpu/xenos/pipeline/render_target/diagnostics.h"
++#include "gpu/xenos/frame_capture.h"
+ #include "gpu/xenos/frame_profile.h"
+ #include <rex/xenos/register.h>
+ #include "gpu/xenos/draw_state.h"
+@@ -63,8 +64,14 @@ void RenderTargetCache::LogResolveDiagnostics(const draw_state::ResolveRequest&
+   if (!AdmitDiagnostic(g_resolves, DiagnosticHash(key, std::size(key)), "resolve")) {
+     return;
+   }
+-  REXGPU_INFO(
+-      "Render target diagnostics: resolve {} src base {} pitch {} {}xMSAA format {} offset {},{} "
++  REXGPU_INFO("Render target diagnostics: resolve {}", DescribeResolve(info));
++}
++
++std::string RenderTargetCache::DescribeResolve(const draw_state::ResolveRequest& info) const {
++  const bool depth = info.IsCopyingDepth();
++  const draw_state::ResolveEDRAMLayout source = depth ? info.depth_edram_info : info.color_edram_info;
++  return std::format(
++      "{} src base {} pitch {} {}xMSAA format {} offset {},{} "
+       "size {}x{} -> dest 0x{:08X} format {} pitch {} height {} offset {},{} extent 0x{:08X}+0x{:X} "
+       "clear depth {} color {}",
+       depth ? "depth" : "color", static_cast<u32>(source.base_tiles),
+@@ -82,6 +89,21 @@ void RenderTargetCache::LogResolveDiagnostics(const draw_state::ResolveRequest&
+       info.IsClearingColor());
+ }
+ 
++void RenderTargetCache::NoteResolve(const draw_state::ResolveRequest& info,
++                                    std::string_view path) {
++  FrameCapture& capture = FrameCapture::Get();
++  if (!capture.capturing()) {
++    capture.Resolve(info.copy_dest_extent_start, info.copy_dest_extent_length, {});
++    return;
++  }
++  const auto window_offset = GetRegisterFile().Get<xenos::reg::PA_SC_WINDOW_OFFSET>();
++  capture.Resolve(info.copy_dest_extent_start, info.copy_dest_extent_length,
++                  std::format("{} | window offset {},{} | scale {}x{} | {}", DescribeResolve(info),
++                              static_cast<i32>(window_offset.window_x_offset),
++                              static_cast<i32>(window_offset.window_y_offset),
++                              GetDrawResolutionScaleX(), GetDrawResolutionScaleY(), path));
++}
++
+ void RenderTargetCache::GetPSIColorClampsAndKeepMasks(xenos::ColorRenderTargetFormat format,
+                                                       u32 write_mask, f32& clamp_rgb_low,
+                                                       f32& clamp_alpha_low, f32& clamp_rgb_high,
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.h b/src/gpu/xenos/pipeline/render_target/cache.h
+index 3c30c19..0ac23b5 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -16,6 +16,8 @@
+ #include <functional>
+ #include <map>
+ #include <memory>
++#include <string>
++#include <string_view>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -170,6 +172,9 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+  protected:
+   bool RenderTargetDiagnosticsEnabled() const { return settings_.render_target_diagnostics.Get(); }
+   void LogResolveDiagnostics(const draw_state::ResolveRequest& resolve_info);
++  std::string DescribeResolve(const draw_state::ResolveRequest& resolve_info) const;
++  // DEBUG_SAULO: counts every resolve for the frame capture and describes those of captured frames.
++  void NoteResolve(const draw_state::ResolveRequest& resolve_info, std::string_view path);
+ 
+   RenderTargetCache(const xenos::RegisterFile& register_file, const XenosSettings& settings,
+                     IPhysicalMemory& memory, u32 draw_resolution_scale_x,
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 3bc6cf1..a9e22e5 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -137,6 +137,9 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, frame_profile, false,
+               "Log frame, GPU timestamp, CPU wait, resolve, texture cache and video memory totals "
+               "every 5 seconds");
++  REX_SETTING(std::string, frame_capture_directory, "",
++              "Write a few gameplay frames, their resolve outputs, post effects and presented image "
++              "to this directory as DDS files with an index; empty for none");
+ 
+  protected:
+   XenosSettings() : SettingOwner("gpu.xenos") {}

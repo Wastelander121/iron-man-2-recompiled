@@ -4,9 +4,15 @@
 #include <string>
 #include <string_view>
 
-#include "upscaling.h"
-
 namespace iron_man_2 {
+
+enum class GraphicsBackend { kDirect3D12, kVulkan };
+
+#if defined(_WIN32)
+inline constexpr GraphicsBackend kHostBackend = GraphicsBackend::kDirect3D12;
+#else
+inline constexpr GraphicsBackend kHostBackend = GraphicsBackend::kVulkan;
+#endif
 
 // Host samples per pixel the render target caches give a guest render target with guest_samples samples. The guest's
 // MSAA itself is the game's choice; native_2x_msaa only decides whether a 2x target stays 2x on the host.
@@ -31,7 +37,7 @@ inline std::string EffectiveRenderTargetPath(GraphicsBackend backend, std::strin
   return path != "rtv" && !pixel_shader_edram_supported ? "rtv" : std::string(path);
 }
 
-// native_2x_msaa and the Internal render resolution only reach host render targets. With rasterizer-ordered views or
+// native_2x_msaa only reaches host render targets. With rasterizer-ordered views or
 // fragment shader interlock the EDRAM is emulated in pixel shaders at a forced sample count.
 inline bool HostRenderTargetsUsed(std::string_view effective_path) {
   return effective_path == "rtv";

@@ -75,18 +75,6 @@ constexpr double kPlayFeedbackSeconds = 0.4;
 constexpr size_t kPageIconSizesKept = 4;
 constexpr ImGuiConfigFlags kNavFlags = ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
 
-const ImVec4 kAccent = ImVec4(0.98f, 0.72f, 0.33f, 1.0f);
-const ImVec4 kGood = ImVec4(0.23f, 0.14f, 0.07f, 1.0f);
-const ImVec4 kAction = ImVec4(0.65f, 0.18f, 0.20f, 1.0f);
-const ImVec4 kActionLink = ImVec4(1.0f, 0.74f, 0.39f, 1.0f);
-
-trg::Theme LauncherTheme() {
-  trg::Theme theme = trg::Theme::Midnight().WithAccent(kAccent).WithAction(kAction, kAccent, kActionLink);
-  theme.good = kGood;
-  theme.good_dot = kAccent;
-  return theme;
-}
-
 trg::HeaderPainter LauncherHeader(std::function<ImTextureID()> art_id, float aspect) {
   return [art_id, aspect](const trg::HeaderContext& c) {
     const ImTextureID art = art_id();
@@ -451,7 +439,7 @@ class LauncherDialog final : public rex::ui::DialogBase {
     const ImVec2 text_size = font->CalcTextSizeA(size, FLT_MAX, 0.0f, kText);
     const ImVec2 pos(vp->Pos.x + (vp->Size.x - text_size.x) * 0.5f,
                      vp->Pos.y + (vp->Size.y - text_size.y) * 0.5f);
-    ImGui::GetForegroundDrawList()->AddText(font, size, pos, ImGui::GetColorU32(kAccent), kText);
+    ImGui::GetForegroundDrawList()->AddText(font, size, pos, ImGui::GetColorU32(LauncherTheme().accent), kText);
   }
 
   void Finish(std::function<void()> action, FinishReason reason = FinishReason::kQuit) {

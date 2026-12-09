@@ -49,9 +49,9 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "graphics_failure.h"
 #include "hang_watchdog.h"
 #include "input_summary.h"
-#include "internal_render_scale.h"
 #include "launcher.h"
 #include "log_filter.h"
+#include "dev_gpu_diagnostics.h"
 #include "log_path.h"
 #include "modal_dialog.h"
 #include "platform.h"
@@ -231,16 +231,18 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
       MigrateSettingNamesInFile(shipped_config_);
       (void)registry.Load(shipped_config_, rex::SettingLayer::kTitle);
     }
+    // DEBUG_SAULO: temporary automatic GPU diagnostics in non-Release builds.
+    ApplyDevGpuDiagnostics(registry);
     EnterStartupPhase(StartupPhase::kSettingsLoad);
     LoadPlayerSettings(player_file);
     ConfigureHidMappingsFile(user_root, port_folder);
 
     derived_settings_ = rex::Bind([this](const auto&...) { ApplyDerivedSettings(); }, Settings().language,
-                                  Settings().graphics_adapter, Settings().resolution_scale, Settings().upscaler,
-                                  Settings().upscaler_sharpness);
+                                  Settings().graphics_adapter, Settings().resolution_scale);
 
     ApplyDetailedLogging();
     AttachLog(user_root);
+    ApplyDevGpuCaptureDirectory(registry, ActiveLogFile());
     InstallCrashReports();
     BeginSession();
     ApplyDerivedSettings();
@@ -346,8 +348,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
 
   rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime&) override {
     TeardownTitleUi();
-    REXLOG_INFO("{}", DescribeInternalRenderResolution(SupportedResolutionScale(SettingInt("resolution_scale", 1)),
-                                                       SettingInt(kInternalRenderScaleSetting, 100)));
     LogSkipIntroState();
     ApplyAchievementToastSettings(Settings().achievement_notifications.Get());
     LogUltrawideDiagnosticsState();
@@ -486,13 +486,11 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
   }
 
   // The player's choices become the settings the runtime starts from. Runs while the app configures, before any device
-  // exists, so the graphics adapter, render target path and upscaler are in place.
+  // exists, so the graphics adapter and render resolution are in place.
   void ApplyDerivedSettings() {
     ApplyResolutionScale();
     ApplyLanguage();
     ApplyGraphicsAdapter(PlayerSettingsPath(UserRoot()));
-    ApplyInternalRenderPath();
-    ApplyUpscaler();
   }
 
   void AttachLog(const fs::path& user_root) {

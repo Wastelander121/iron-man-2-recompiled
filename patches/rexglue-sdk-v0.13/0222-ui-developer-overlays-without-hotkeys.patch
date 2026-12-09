@@ -1,0 +1,46 @@
+The debug, console and settings overlays register without a hotkey.
+
+F3, Backtick and F4 toggled ReXGlue's developer overlays, and each registered a ui.bind.<name> setting that a config
+file could set back to a chord. With no default key the overlay registry registers no bind and no setting, so the keys
+reach the game and the player's remapping, and a saved chord has nothing to rebind. The overlays stay registered, the
+log capture behind the console keeps running and F7 still toggles the achievements overlay. Shared.
+
+diff --git a/src/ui/ui_system.cpp b/src/ui/ui_system.cpp
+index bb28dfa..2fe8b8d 100644
+--- a/src/ui/ui_system.cpp
++++ b/src/ui/ui_system.cpp
+@@ -33,10 +33,11 @@ namespace rex::ui {
+ 
+ namespace {
+ 
++// The developer overlays get no hotkey, so no ui.bind setting exists that a saved chord could rebind.
+ constexpr rex::ui::OverlayConfig kStandardOverlayEntries[] = {
+-    {"debug", {VirtualKey::kF3}, nullptr},
+-    {"console", {VirtualKey::kOem3}, nullptr},
+-    {"settings", {VirtualKey::kF4}, nullptr},
++    {"debug", {}, nullptr},
++    {"console", {}, nullptr},
++    {"settings", {}, nullptr},
+     {"achievements", {VirtualKey::kF7}, nullptr},
+ };
+ 
+diff --git a/tests/unit/ui/ui_system_test.cpp b/tests/unit/ui/ui_system_test.cpp
+index 8492229..95409bb 100644
+--- a/tests/unit/ui/ui_system_test.cpp
++++ b/tests/unit/ui/ui_system_test.cpp
+@@ -773,10 +773,13 @@ REX_TEST_CASE("the UI starts without an input system and shows bindings as text"
+   UIApp app;
+   app.without_input = true;
+   REQUIRE(app.Start());
+-  auto found = REX_SETTINGS().Find("ui.bind.console");
++  CHECK_FALSE(REX_SETTINGS().Find("ui.bind.debug"));
++  CHECK_FALSE(REX_SETTINGS().Find("ui.bind.console"));
++  CHECK_FALSE(REX_SETTINGS().Find("ui.bind.settings"));
++  auto found = REX_SETTINGS().Find("ui.bind.achievements");
+   REQUIRE(found);
+   CHECK((*found)->GetText().empty());
+-  REQUIRE(REX_SETTINGS().SetText("ui.bind.console", "Ctrl+K"));
++  REQUIRE(REX_SETTINGS().SetText("ui.bind.achievements", "Ctrl+K"));
+   CHECK((*found)->GetText() == "Ctrl+K");
+   CHECK(app.Pump());
+   app.Shutdown();

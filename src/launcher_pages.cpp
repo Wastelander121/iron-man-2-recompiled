@@ -17,8 +17,6 @@
 #include "aspect_ratio.h"
 #include "controller_glyphs.h"
 #include "frame_rate.h"
-#include "hdr_capability.h"
-#include "internal_render_scale.h"
 #include "keybinds.h"
 #include "language.h"
 #include "localization/ui_text.h"
@@ -26,6 +24,7 @@
 #include "multisampling.h"
 #include "port_version.h"
 #include "presentation_setting.h"
+#include "render_resolution.h"
 #include "setting_access.h"
 #include "settings.h"
 #include "skip_intro.h"
@@ -50,11 +49,12 @@ std::string DisplayUrl(const char* url) {
   return scheme == std::string::npos ? text : text.substr(scheme + 3);
 }
 
+constexpr const char* kRecommendedFor1440p = " \xE2\x80\x94 Recommended for 1440p";
+
 std::vector<trg::Option> RenderResolutionOptions(int max_scale) {
   std::vector<trg::Option> options;
   for (int scale = 1; scale <= max_scale; ++scale) {
-    options.push_back({std::to_string(scale), ResolutionScaleLabel(scale, Tr("Original"))});
-  }
+    options.push_back({std::to_string(scale), ResolutionScaleLabel(scale, Tr("Original"), Tr(kRecommendedFor1440p))});  }
   return options;
 }
 
@@ -230,10 +230,14 @@ void GraphicsCardRow(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters, 
                               ? "The saved graphics card is not available, so this one is used until it returns."
                               : "Selects which GPU renders the game and restarts the game window.");
   const std::string selected = GraphicsAdapterKey(choice->adapter, adapters);
-  if (ImGui::BeginCombo("##graphics_card", GraphicsAdapterLabel(choice->adapter, adapters).c_str())) {
+  if (ImGui::BeginCombo("##graphics_card", GraphicsAdapterLabel(choice->adapter, adapters).c_str(),
+                        ImGuiComboFlags_HeightLarge)) {
     for (const auto& [key, label] : GraphicsAdapterOptions(adapters)) {
       if (ImGui::Selectable(label.c_str(), key == selected)) {
         ui.settings().Set(kGraphicsAdapterSetting, key);
+      }
+      if (key == selected) {
+        ImGui::SetItemDefaultFocus();
       }
     }
     ImGui::EndCombo();
@@ -394,6 +398,13 @@ void DrawAchievementsPage(trg::Ui& ui, bool installed, const std::vector<Achieve
   ui.AchievementGrid(cards, 1);
 }
 
+trg::Theme LauncherTheme() {
+  const ImVec4 gold(0.98f, 0.72f, 0.33f, 1.0f);
+  const ImVec4 red(0.65f, 0.18f, 0.20f, 1.0f);
+  const ImVec4 gold_link(1.0f, 0.74f, 0.39f, 1.0f);
+  return trg::Theme::Midnight().WithAccent(gold).WithAction(red, gold, gold_link);
+}
+
 void ForwardShiftModifier(ImGuiIO& io) {
   io.AddKeyEvent(ImGuiMod_Shift, ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift));
 }
@@ -453,89 +464,29 @@ void DrawDisplayPage(trg::Ui& ui, const std::vector<MonitorInfo>& monitors) {
            kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str(), FrameRateOptions());
 }
 
-namespace {
-
-// The method the pending (unsaved) choice would run, so the rows follow the launcher's own selection.
-UpscalerChoice PendingUpscaler(trg::Ui& ui) {
-  return ResolveUpscaler(ui.settings().Get(kUpscalerSetting, "off"), RuntimeUpscalers());
-}
-
-void UpscalingRows(trg::Ui& ui) {
-  const UpscalerMask available = RuntimeUpscalers();
-  if (available == UpscalerBit(Upscaler::kOff)) {
-    ui.Info("Upscaling", "Not available in this runtime");
-    return;
-  }
-  std::vector<trg::Option> options;
-  for (const UpscalerInfo& info : kUpscalers) {
-    if (available & UpscalerBit(info.upscaler)) {
-      options.push_back({info.key, info.label});
-    }
-  }
-  ui.Choice("Upscaling",
-            "Scales the finished picture to your window using the current frame only. Off keeps the picture as it is "
-            "today. It is separate from Render resolution (how large the game draws) and Internal render resolution "
-            "(a smaller draw size): an upscaler works on the render resolution, so the internal reduction is not used "
-            "while it is on. Takes effect after the game restarts.",
-            kUpscalerSetting, "off", options);
-  const UpscalerChoice choice = PendingUpscaler(ui);
-  switch (choice.fallback) {
-    case UpscalerFallback::kUnavailable:
-      ui.Info("Upscaling in use", "Off: the saved method is not available on this graphics API");
-      break;
-    case UpscalerFallback::kTemporalNotSupported:
-      ui.Info("Upscaling in use", "Off: DLSS and FSR 3 are not supported");
-      break;
-    case UpscalerFallback::kUnrecognizedValue:
-      ui.Info("Upscaling in use", "Off: the saved method is not recognized");
-      break;
-    default:
-      break;
-  }
-  if (choice.effective == Upscaler::kOff) {
-    return;
-  }
-  ui.Row("Sharpness",
-         "How much the upscaler sharpens the image. Higher is crisper and can show halos. The method's own default is "
-         "used until you move the slider.");
-  int sharpness = SharpnessPercentFor(choice.effective, ParseSharpness(ui.settings().Get(kUpscalerSharpnessSetting, "-1")));
-  ImGui::PushID(kUpscalerSharpnessSetting);
-  ImGui::SetNextItemWidth(-FLT_MIN);
-  if (ImGui::SliderInt("##slider", &sharpness, 0, 100, "%d", ImGuiSliderFlags_AlwaysClamp)) {
-    ui.settings().SetInt(kUpscalerSharpnessSetting, sharpness);
-  }
-  ImGui::PopID();
-}
-
-}  // namespace
-
 void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters, bool detecting) {
   GraphicsCardRow(ui, adapters, detecting);
-  ui.Info("Renderer", GraphicsBackendName());
   RenderResolutionRow(ui, adapters);
-  if (PendingUpscaler(ui).effective == Upscaler::kOff) {
-    ui.Combo("Internal render resolution",
-             "Renders the game internally at a lower resolution, then scales it to the selected render resolution. "
-             "Lower values improve GPU performance but reduce image sharpness.",
-             kInternalRenderScaleSetting, "100",
-             {{"100", "100% Native"}, {"75", "75% Performance"}, {"50", "50% Low-end"}});
-  } else {
-    ui.Info("Internal render resolution", "Not used while Upscaling is on");
-  }
-  UpscalingRows(ui);
   ui.Choice("Anti-aliasing", "Smooths jagged edges after the frame is drawn. Extreme is softer but cleaner.",
             "swap_post_effect", "none", {{"none", "Off"}, {"fxaa", "FXAA"}, {"fxaa_extreme", "FXAA Extreme"}});
   if (FindSetting("native_2x_msaa")) {
-    if (!detecting && !HostRenderTargetsUsed(ActiveRenderTargetPath(adapters))) {
+    const auto card = ResolveGraphicsAdapter(ui.settings().Get(kGraphicsAdapterSetting), adapters);
+    const std::string render_target_path = RenderTargetPathFor(adapters, card ? card->adapter.index : -1);
+    if (!detecting && !HostRenderTargetsUsed(render_target_path)) {
       ui.Info("Multisampling", "Fixed: the pixel shader render target path sets the samples");
     } else {
-      ui.Toggle("Multisampling", "Lets the renderer use native 2\xC3\x97 MSAA where supported.",
-                "native_2x_msaa", true, "4\xC3\x97 MSAA (Compatibility)", "2\xC3\x97 MSAA");
+      // The SDK setting is true for 2x, so Ui::Toggle would put 4x on the left.
+      ui.Row("Multisampling",
+             "Use 2\xC3\x97 MSAA for best performance. Try 4\xC3\x97 only if you see graphics problems with 2\xC3\x97.");
+      const bool native_2x = ui.settings().GetBool("native_2x_msaa", true);
+      if (int i = ui.Segmented("native_2x_msaa", {"2\xC3\x97 MSAA", "4\xC3\x97 MSAA (Compatibility)"}, native_2x ? 0 : 1);
+          i >= 0) {
+        ui.settings().SetBool("native_2x_msaa", i == 0);
+      }
     }
   }
-  ui.Info("HDR", "Off: the game draws in SDR and no HDR output is available");
   ui.Choice("Texture filtering", "Anisotropic filtering keeps textures sharp at oblique angles. Game leaves it to the game.",
-            "anisotropic_override", "-1",
+            "anisotropic_override", "3",
             {{"-1", "Game"},
              {"0", "Off"},
              {"2", "2\xC3\x97"},

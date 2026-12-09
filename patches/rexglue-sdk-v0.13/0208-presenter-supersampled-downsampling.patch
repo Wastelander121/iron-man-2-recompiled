@@ -1,0 +1,72 @@
+The presenter reduces a guest output more than twice the output size in bilinear halvings.
+
+One bilinear tap reads 2 by 2 texels, so a 5120x2880 source presented at 1280x720 in a single pass used 4 of the 16
+texels behind each pixel and lost the antialiasing of the render resolution. Axes more than twice the output are now
+halved into intermediate images before the final pass, which makes a 4x reduction an exact box filter. Reductions of up
+to 2x, equal sizes and enlargements keep one pass. Golden Axe 0079 filters by area in a D3D12 shader; this reuses the
+existing bilinear shaders so Direct3D 12 and Vulkan behave the same. Shared.
+
+diff --git a/src/gpu/xenos/host/present_policy.h b/src/gpu/xenos/host/present_policy.h
+index ac38d32..289ad0a 100644
+--- a/src/gpu/xenos/host/present_policy.h
++++ b/src/gpu/xenos/host/present_policy.h
+@@ -226,6 +226,14 @@ constexpr PresentRect ComputePresentRect(u32 surface_width, u32 surface_height,
+   return rect;
+ }
+ 
++/**
++ * Returns the size of the next pass of a bilinear reduction. One bilinear tap averages at most 2 by
++ * 2 texels, so an axis more than twice the output is halved before the final pass.
++ */
++constexpr u32 NextDownsampleSize(u32 input, u32 output) {
++  return static_cast<u64>(input) > static_cast<u64>(output) * 2 ? (input + 1) / 2 : input;
++}
++
+ /**
+  * Returns how long an overlay only paint waits so overlay paints keep kOverlayPaintInterval apart.
+  * It is zero when the interval has passed.
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index c914a84..4aee80c 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -606,6 +606,19 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+     }
+   }
+ 
++  if (!flow.effect_count) {
++    std::pair<u32, u32> size(properties.frontbuffer_width, properties.frontbuffer_height);
++    while (flow.effect_count + 1 < flow.effects.size()) {
++      const std::pair<u32, u32> next(NextDownsampleSize(size.first, output_width),
++                                     NextDownsampleSize(size.second, output_height));
++      if (next == size) {
++        break;
++      }
++      size = {std::min(next.first, max_rt_width), std::min(next.second, max_rt_height)};
++      add_effect(GuestOutputPaintEffect::kBilinear, size);
++    }
++  }
++
+   std::pair<u32, u32>* last_pre_bilinear_effect_size =
+       flow.effect_count ? &flow.effect_output_sizes[flow.effect_count - 1] : nullptr;
+   if (!last_pre_bilinear_effect_size || last_pre_bilinear_effect_size->first != output_width ||
+diff --git a/src/gpu/xenos/host/presenter.h b/src/gpu/xenos/host/presenter.h
+index ba8f746..a89e87c 100644
+--- a/src/gpu/xenos/host/presenter.h
++++ b/src/gpu/xenos/host/presenter.h
+@@ -304,7 +304,6 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+   static constexpr bool CanGuestOutputPaintEffectBeIntermediate(GuestOutputPaintEffect effect) {
+     switch (effect) {
+       /** Dithering is never done in intermediate passes, later passes could take it for detail. */
+-      case GuestOutputPaintEffect::kBilinear:
+       case GuestOutputPaintEffect::kBilinearDither:
+       case GuestOutputPaintEffect::kCasSharpenDither:
+       case GuestOutputPaintEffect::kCasResampleDither:
+@@ -329,7 +328,7 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
+   /**
+    * The longest chain is the EASU passes, RCAS and bilinear, when upscaling by more than
+    * 2^kFsrMaxUpscalingPassesMax along an axis. NIS is the NVScaler passes or one NVSharpen, then
+-   * bilinear.
++   * bilinear. A reduction is bilinear halvings, then the final bilinear pass.
+    */
+   static constexpr size_t kMaxGuestOutputPaintEffects =
+       GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax + 2;

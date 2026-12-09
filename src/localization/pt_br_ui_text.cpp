@@ -735,7 +735,6 @@ Circle	Círculo
 Square	Quadrado
 Triangle	Triângulo
 Render resolution lowered to what this graphics card supports.	Resolução de render reduzida ao que esta placa de vídeo suporta.
-100% Native	100% Nativo
 16:9. True Ultrawide is not available yet.	16:9. O True Ultrawide ainda não está disponível.
 30 (Original)	30 (Original)
 30 is the game's own pacing. Higher targets are not yet validated in gameplay: the game scales its updates by the measured frame time, but some effects may still run faster or behave differently.	30 é o ritmo original do jogo. Metas mais altas ainda não foram validadas no gameplay: o jogo ajusta as atualizações pelo tempo de quadro medido, mas alguns efeitos podem continuar mais rápidos ou se comportar de outro modo.
@@ -743,11 +742,7 @@ Frame rate (experimental)	Taxa de quadros (experimental)
 GNU GPL version 2. Component licenses and credits are listed in the repository.	GNU GPL versão 2. As licenças e os créditos dos componentes estão no repositório.
 Graphics card, render resolution, anti-aliasing and texture filtering.	Placa de vídeo, resolução de render, antisserrilhamento e filtragem de texturas.
 How the picture fits a window or display of another shape. Letterbox keeps the game's proportions with bars; Stretch fills the screen.	Como a imagem se ajusta a uma janela ou tela de outro formato. Barras pretas mantém as proporções do jogo; Esticar preenche a tela.
-50% Low-end	50% Baixo desempenho
-75% Performance	75% Desempenho
 Install the game using your original Xbox 360 disc image or its extracted files.	Instale o jogo usando a imagem do seu disco original de Xbox 360 ou os arquivos extraídos dele.
-Lets the renderer use native 2× MSAA where supported.	Permite ao renderizador usar o MSAA 2× nativo onde houver suporte.
-Internal render resolution	Resolução interna de render
 Iron Man 2 for Xbox 360. The launcher uses the game files from your original disc.	Iron Man 2 de Xbox 360. O launcher usa os arquivos do jogo do seu disco original.
 Language, intro and on-screen information.	Idioma, introdução e informações na tela.
 Letterbox	Barras pretas
@@ -757,7 +752,6 @@ Open user folder	Abrir pasta do usuário
 Patched ReXGlue runtime	Runtime ReXGlue corrigido
 Presentation	Apresentação
 Renderer	Renderizador
-Renders the game internally at a lower resolution, then scales it to the selected render resolution. Lower values improve GPU performance but reduce image sharpness.	Renderiza o jogo internamente em resolução menor e depois escala para a resolução de render escolhida. Valores menores melhoram o desempenho da GPU, mas reduzem a nitidez.
 Shift+Up	Shift+Cima
 Shows the game's frame rate in the window title.	Mostra a taxa de quadros do jogo no título da janela.
 Shows the game's render resolution in the window title.	Mostra a resolução de render do jogo no título da janela.
@@ -853,22 +847,7 @@ An earlier report was not finished	Um relatório anterior não foi concluído
 It may or may not have reached the service. Sending it again uses the same report and does not create a second one.	Ele pode ou não ter chegado ao serviço. Enviar de novo usa o mesmo relatório e não cria um segundo.
 Resume sending	Retomar envio
 Discard	Descartar
-Upscaling	Upscaling
-Scales the finished picture to your window using the current frame only. Off keeps the picture as it is today. It is separate from Render resolution (how large the game draws) and Internal render resolution (a smaller draw size): an upscaler works on the render resolution, so the internal reduction is not used while it is on. Takes effect after the game restarts.	Amplia a imagem pronta para a sua janela usando somente o quadro atual. Desligado mantém a imagem como está hoje. É diferente da Resolução de render (o tamanho em que o jogo desenha) e da Resolução interna de render (um tamanho de desenho menor): o upscaler trabalha sobre a resolução de render, então a redução interna não é usada enquanto ele estiver ligado. Vale depois de reiniciar o jogo.
-AMD FSR 1	AMD FSR 1
-AMD CAS	AMD CAS
-NVIDIA NIS	NVIDIA NIS
-Not available in this runtime	Não disponível neste runtime
-Upscaling in use	Upscaling em uso
-Off: the saved method is not available on this graphics API	Desligado: o método salvo não está disponível nesta API gráfica
-Off: DLSS and FSR 3 are not supported	Desligado: DLSS e FSR 3 não são compatíveis
-Off: the saved method is not recognized	Desligado: o método salvo não é reconhecido
-Sharpness	Nitidez
-How much the upscaler sharpens the image. Higher is crisper and can show halos. The method's own default is used until you move the slider.	Quanto o upscaler afia a imagem. Valores maiores ficam mais nítidos e podem mostrar halos. O padrão do próprio método é usado até você mexer no controle.
-Not used while Upscaling is on	Não usada enquanto o Upscaling está ligado
 Fixed: the pixel shader render target path sets the samples	Fixo: o caminho de render targets em pixel shader define as amostras
-HDR	HDR
-Off: the game draws in SDR and no HDR output is available	Desligado: o jogo desenha em SDR e não há saída HDR disponível
 )PTBR";
 
 }  // namespace iron_man_2::localization

@@ -102,6 +102,15 @@ add_executable(dump_xex_image EXCLUDE_FROM_ALL
     tools/xex-dump/mspack/lzxd.c)
 target_include_directories(dump_xex_image PRIVATE tools/xex-dump/mspack)
 
+if(WIN32)
+    # Resource 1 is the executable's first icon, which Explorer and SDL's window class use. Its own library keeps the
+    # host's quoted compile definitions away from the resource compiler.
+    enable_language(RC)
+    add_library(iron_man_2_app_icon OBJECT EXCLUDE_FROM_ALL packaging/windows/iron_man_2.rc)
+    set_source_files_properties(packaging/windows/iron_man_2.rc PROPERTIES
+        OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/packaging/icons/app-icon.ico")
+endif()
+
 option(IM2_BUILD_LAUNCHER "Configure the ReXGlue/TRG launcher library" OFF)
 if(IM2_BUILD_LAUNCHER)
     include(cmake/Launcher.cmake)
@@ -142,6 +151,10 @@ if(BUILD_TESTING)
         VERBATIM)
     add_executable(iron_man_2_icon_tests tests/page_icon_tests.cpp src/page_icons.cpp "${_test_icon_code}")
     target_include_directories(iron_man_2_icon_tests PRIVATE src)
+    target_compile_definitions(iron_man_2_icon_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
+    if(WIN32)
+        target_link_libraries(iron_man_2_icon_tests PRIVATE iron_man_2_app_icon)
+    endif()
     add_test(NAME iron_man_2_icon_tests COMMAND iron_man_2_icon_tests)
     set_tests_properties(iron_man_2_icon_tests PROPERTIES LABELS "launcher;icons" TIMEOUT 60)
 
@@ -205,6 +218,20 @@ if(BUILD_TESTING)
     target_link_libraries(iron_man_2_gpu_performance_tests PRIVATE im2::sdk Threads::Threads)
     add_test(NAME iron_man_2_gpu_performance_tests COMMAND iron_man_2_gpu_performance_tests)
     set_tests_properties(iron_man_2_gpu_performance_tests PROPERTIES LABELS "gpu-performance" TIMEOUT 180)
+
+    add_executable(iron_man_2_gpu_presentation_tests tests/gpu_presentation_tests.cpp)
+    target_include_directories(iron_man_2_gpu_presentation_tests PRIVATE src "${IM2_SDK_SOURCE_DIR}/src"
+        "${IM2_SDK_SOURCE_DIR}/include" "${IM2_SDK_DIR}/include")
+    target_compile_definitions(iron_man_2_gpu_presentation_tests PRIVATE
+        "IM2_SDK_SOURCE_DIR=\"${IM2_SDK_SOURCE_DIR}\""
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        $<$<NOT:$<CONFIG:Release>>:IM2_DEV_GPU_DIAGNOSTICS=1>)
+    target_link_libraries(iron_man_2_gpu_presentation_tests PRIVATE im2::sdk Threads::Threads)
+    if(WIN32)
+        target_link_libraries(iron_man_2_gpu_presentation_tests PRIVATE d3d12 dxgi)
+    endif()
+    add_test(NAME iron_man_2_gpu_presentation_tests COMMAND iron_man_2_gpu_presentation_tests)
+    set_tests_properties(iron_man_2_gpu_presentation_tests PROPERTIES LABELS "gpu-performance" TIMEOUT 120)
 
     # The Linux pipeline cache helper is compiled from the patch that ships it, as the Linux GPU plugin builds it.
     set(_vkpc_dir "${CMAKE_CURRENT_BINARY_DIR}/linux-vulkan-parity/include")
@@ -371,6 +398,7 @@ if(BUILD_TESTING)
         add_executable(iron_man_2_launcher_parity_tests tests/launcher_parity_tests.cpp)
         target_include_directories(iron_man_2_launcher_parity_tests PRIVATE tests "${IM2_SDK_DIR}/include" "${IM2_SDK_SOURCE_DIR}/src")
         target_compile_definitions(iron_man_2_launcher_parity_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+            "IM2_SDK_SOURCE_DIR=\"${IM2_SDK_SOURCE_DIR}\""
             "IM2_RUNTIME_FILE=\"$<TARGET_FILE_NAME:rex::app>\"")
         target_link_libraries(iron_man_2_launcher_parity_tests PRIVATE iron_man_2_launcher Threads::Threads)
         if(MSVC)
@@ -500,6 +528,39 @@ if(BUILD_TESTING)
         list(APPEND _updater_hardening_tests iron_man_2_updater_helper_tests)
     endif()
 
+    # The SDK's input system and SDL3 driver against stand-ins for SDL and the UI thread. The baseline build uses the
+    # driver without patch 0207 and passes only when it deadlocks.
+    set(_input_hid "${IM2_SDK_SOURCE_DIR}/src/hid")
+    set(_input_pump_patch "${IM2_PATCH_DIR}/0207-sdl-input-pump-does-not-wait-for-ui-thread.patch")
+    set(_input_baseline "${CMAKE_CURRENT_BINARY_DIR}/input_deadlock/sdl3_input_driver_baseline.cpp")
+    add_custom_command(OUTPUT "${_input_baseline}"
+        COMMAND "${CMAKE_COMMAND}" "-DPATCH=${_input_pump_patch}" -DFILE=src/hid/sdl3/sdl3_input_driver.cpp
+            "-DSOURCE=${_input_hid}/sdl3/sdl3_input_driver.cpp" "-DOUTPUT=${_input_baseline}"
+            -P "${PROJECT_SOURCE_DIR}/tests/revert_patch_file.cmake"
+        DEPENDS "${_input_pump_patch}" "${_input_hid}/sdl3/sdl3_input_driver.cpp"
+            "${PROJECT_SOURCE_DIR}/tests/revert_patch_file.cmake"
+        VERBATIM)
+    foreach(_variant IN ITEMS deadlock deadlock_baseline)
+        if(_variant STREQUAL "deadlock")
+            set(_input_driver "${_input_hid}/sdl3/sdl3_input_driver.cpp")
+        else()
+            set(_input_driver "${_input_baseline}")
+        endif()
+        set(_input_test iron_man_2_input_${_variant}_tests)
+        add_executable(${_input_test} tests/input_deadlock_tests.cpp "${_input_driver}"
+            "${_input_hid}/assignment.cpp" "${_input_hid}/binding.cpp" "${_input_hid}/idle_pad.cpp"
+            "${_input_hid}/input_system.cpp" "${_input_hid}/key_capture.cpp" "${_input_hid}/keyboard_mouse_pad.cpp"
+            "${_input_hid}/keystroke.cpp" "${_input_hid}/merge.cpp")
+        target_include_directories(${_input_test} PRIVATE "${IM2_SDK_DIR}/include" "${IM2_SDK_SOURCE_DIR}/src")
+        target_compile_definitions(${_input_test} PRIVATE REX_BUILDING_HID)
+        target_link_libraries(${_input_test} PRIVATE rex::sdk Threads::Threads)
+        rexglue_apply_target_settings(${_input_test})
+        rexglue_link_host_allocator(${_input_test})
+        add_test(NAME ${_input_test} COMMAND ${_input_test})
+        set_tests_properties(${_input_test} PROPERTIES LABELS "input-controller" TIMEOUT 60)
+    endforeach()
+    target_compile_definitions(iron_man_2_input_deadlock_baseline_tests PRIVATE IM2_EXPECT_DEADLOCK)
+
     # Real SDL virtual controllers. Linux only: SDL's Windows joystick driver always opens a device window.
     set(_input_sdl_device_tests)
     if(NOT WIN32)
@@ -603,13 +664,15 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
     im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests)
-    im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests)
+    im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests
+        iron_man_2_gpu_presentation_tests)
     im2_add_test_group(iron_man_2_linux_vulkan_parity_group iron_man_2_linux_vulkan_parity_tests
         iron_man_2_shader_storage_tests)
     im2_add_test_group(iron_man_2_advanced_graphics_group iron_man_2_advanced_graphics_tests)
     im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
         iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
-    im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests ${_input_sdl_device_tests})
+    im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests
+        iron_man_2_input_deadlock_tests iron_man_2_input_deadlock_baseline_tests ${_input_sdl_device_tests})
     im2_add_test_group(iron_man_2_launcher_parity_group iron_man_2_launcher_parity_tests
         iron_man_2_skip_intro_fixture_tests)
     im2_add_test_group(iron_man_2_launcher_robustness_group iron_man_2_launcher_robustness_tests)

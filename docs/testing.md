@@ -49,6 +49,8 @@ Without a window or graphics device, tests the GPU helpers of the installed plug
 
 It also checks the default values and sources of the GPU options, the patch series and ThinLTO/PGO, and prints informational microbenchmarks.
 
+`iron_man_2_gpu_presentation_tests` checks the presenter's downsampling passes, the frame profile report and its timestamp ring, and that the title's threads stop before the GPU detaches. It recomputes the hashes of the game's screen swizzle shader microcode, checks the pixel each host pixel reads at 1x to 4x render resolution and which draws shade every sample. It also checks the frame capture's gameplay selection, limits, band resolve tracking and DDS output, in an isolated temporary folder, and the capture folder of development builds. On Windows it also runs the presenter's bilinear shader on the Direct3D 12 software adapter, without a window, and compares the reduced synthetic image with the exact average. The Vulkan presentation path has no image test.
+
 ### DisplayTiming
 
 Without a window or graphics device, tests:
@@ -68,7 +70,7 @@ Without a window or graphics device, tests:
 
 ### InputController
 
-Without a window or real devices, tests keyboard remapping and conflicts, option persistence in a temporary folder, Xbox and PlayStation button names, the cursor, focus, the optional SDL controller database and logging of unrecognized devices, controller assignment, rumble (including with several controllers), InputSystem hotplug with simulated drivers, reading the launcher's controllers through the runtime's SDL, and the patch series. On Linux it also navigates the launcher with SDL virtual controllers (Xbox, DualShock 4, DualSense, hotplug, several controllers, dead zones and mapping precedence). Requires the TRG checkout.
+Without a window or real devices, tests keyboard remapping and conflicts, option persistence in a temporary folder, Xbox and PlayStation button names, the cursor, focus, the optional SDL controller database and logging of unrecognized devices, controller assignment, rumble (including with several controllers), InputSystem hotplug with simulated drivers, reading the launcher's controllers through the runtime's SDL, that F3, F4 and Backtick no longer open ReXGlue's developer overlays and Backtick can be bound, and the patch series. A concurrency test runs the real InputSystem and the patched SDL input driver, with SDL and the UI thread simulated, to check that no caller holding the input lock waits for the UI thread (title calls, focus changes, hotplug, overlays and shutdown); a second build of the driver without patch `0207` must deadlock. On Linux it also navigates the launcher with SDL virtual controllers (Xbox, DualShock 4, DualSense, hotplug, several controllers, dead zones and mapping precedence). Requires the TRG checkout.
 
 ### LauncherParity
 
@@ -81,8 +83,10 @@ Without a window or network access, tests the real launcher:
 - sizes at 100%, 150% and 225%, and fitting the game window;
 - the Portuguese translations and persistence in a temporary folder;
 - graphics card identity (including identical cards and the real adapter query);
-- Render resolution limits and the conversion of 8x settings;
+- Render resolution limits (1x to 4x) and the conversion of larger saved values;
+- Render resolution and Anti-aliasing from the dropdown through the settings file to the renderer settings and the window title;
 - FPS with synthetic time, the title, the counter and the F2 key;
+- saved F3, F4 and Backtick overlay bindings dropped from the settings file, with F2 and F7 kept;
 - Skip intro on the real recompiled functions of the game's video player.
 
 Requires the TRG checkout and the generated sources.
@@ -171,12 +175,11 @@ Vulkan is disabled in the Windows build of the 0.10.0 runtime. The group also ru
 
 Without a window, graphics device or Linux, only in temporary folders, tests:
 
-- upscaler selection and fallback (FSR 1, CAS and NIS against what the runtime accepts) and the sharpness;
-- guest, render, internal and output sizes with a 16:9 aspect ratio and without double scaling;
-- the presenter's pass chain and its limits;
-- the blocking of temporal upscalers and HDR;
+- the five Graphics page options, their order and choices;
+- the removal of retired graphics options from the page, settings, translations, diagnostics and saved files;
+- that the port never reads or changes the system's HDR or color settings;
 - MSAA and the render target path against the SDK code;
-- the settings (defaults, restart, migration of old settings, Portuguese texts, and log and Bug Report metadata);
+- the settings (saving, restart, Portuguese texts, and log and Bug Report metadata);
 - patches 0201 to 0204, the DXBC and SPIR-V shader bytecode, the offline compilation of the NIS shader with fxc when installed, and the licenses.
 
 Nothing was built or run on Linux.

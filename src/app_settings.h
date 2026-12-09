@@ -29,9 +29,7 @@ class IronMan2Settings : public rex::SettingOwner {
   REX_SETTING(std::string, ui_language, "en", "Launcher language");
   REX_SETTING(std::string, graphics_adapter, "auto",
               "Graphics card: auto, or the index gpu.d3d12.adapter (Windows) or gpu.vulkan.device (Linux) takes");
-  REX_SETTING(std::string, upscaler, "off",
-              "Upscaling: off, fsr (AMD FSR 1), cas (AMD CAS) or nis (NVIDIA NIS, Direct3D 12 only); applied at start");
-  REX_SETTING(rex::i32, upscaler_sharpness, -1, "Upscaling sharpness 0 to 100, or -1 for the method's own default");
+  // Up to 8 so a value saved by an earlier version loads and is lowered instead of being refused.
   REX_SETTING(rex::i32, resolution_scale, 1, "Render resolution multiplier applied to both gpu.resolution_scale axes",
               rex::Range{1, 8}, rex::kRequiresRestart);
   REX_SETTING(rex::i32, frame_rate, 30, "Experimental frame-rate target: 30 (original), 60, 90, 120, 144, 165 or 240");

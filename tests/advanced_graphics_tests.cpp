@@ -1,10 +1,9 @@
-// Spatial upscaling (FSR 1, CAS, NIS), the temporal and HDR gates, MSAA and the render target path, internal and output
-// sizes, configuration and the patches 0201 to 0204, checked without a graphics device, a window or a game. Shader
-// bytecode is validated from the sources; the NIS compute shader is also compiled offline when fxc is installed.
+// The Graphics page and its settings, the removed graphics options, MSAA and the render target path, and the presenter
+// patches 0201 to 0204 the runtime still carries, checked without a graphics device, a window or a game. Shader bytecode
+// is validated from the sources; the NIS compute shader is also compiled offline when fxc is installed.
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,11 +28,10 @@
 
 #include "diagnostics.h"
 #include "graphics_adapters.h"
-#include "hdr_capability.h"
-#include "internal_render_scale.h"
+#include "render_resolution.h"
 #include "multisampling.h"
+#include "setting_migration.h"
 #include "test_isolation.h"
-#include "upscaling.h"
 #include "window_settings.h"
 
 namespace {
@@ -95,264 +93,7 @@ std::string NewFileFromPatch(const std::string& patch, const std::string& path) 
   return out;
 }
 
-constexpr std::string_view kStockEffects[] = {"bilinear"};
-constexpr std::string_view kVulkanEffects[] = {"bilinear", "cas", "fsr"};
-constexpr std::string_view kD3D12Effects[] = {"bilinear", "cas", "fsr", "nis"};
-
-UpscalerMask Available(GraphicsBackend backend, std::span<const std::string_view> effects) {
-  return AvailableUpscalers(backend, effects);
-}
-
-void TestUpscalerSelection() {
-  const UpscalerMask off = UpscalerBit(Upscaler::kOff);
-  EXPECT(Available(GraphicsBackend::kDirect3D12, kStockEffects) == off);
-  EXPECT(Available(GraphicsBackend::kVulkan, kStockEffects) == off);
-  EXPECT(Available(GraphicsBackend::kDirect3D12, {}) == off);
-
-  const UpscalerMask d3d12 = Available(GraphicsBackend::kDirect3D12, kD3D12Effects);
-  EXPECT(d3d12 == (off | UpscalerBit(Upscaler::kFsr1) | UpscalerBit(Upscaler::kCas) | UpscalerBit(Upscaler::kNis)));
-  const UpscalerMask vulkan = Available(GraphicsBackend::kVulkan, kVulkanEffects);
-  EXPECT(vulkan == (off | UpscalerBit(Upscaler::kFsr1) | UpscalerBit(Upscaler::kCas)));
-  // NIS is a Direct3D 12 compute path: a Vulkan runtime that listed it still could not run it.
-  EXPECT(Available(GraphicsBackend::kVulkan, kD3D12Effects) == vulkan);
-
-  // The default is the current behavior: no upscaler and the presenter's bilinear pass.
-  for (const UpscalerMask mask : {off, d3d12, vulkan}) {
-    for (const char* saved : {"off", ""}) {
-      const UpscalerChoice choice = ResolveUpscaler(saved, mask);
-      EXPECT(choice.requested == Upscaler::kOff && choice.effective == Upscaler::kOff);
-      EXPECT(choice.fallback == UpscalerFallback::kNone);
-    }
-  }
-  EXPECT(std::string(UpscalerInfoFor(Upscaler::kOff).present_effect) == "bilinear");
-
-  for (const UpscalerInfo& info : kUpscalers) {
-    const UpscalerChoice choice = ResolveUpscaler(info.key, d3d12);
-    EXPECT(choice.requested == info.upscaler && choice.effective == info.upscaler);
-    EXPECT(choice.fallback == UpscalerFallback::kNone);
-  }
-
-  // A method the backend or runtime lacks falls back to Off and says why; the request is kept.
-  const UpscalerChoice nis_on_vulkan = ResolveUpscaler("nis", vulkan);
-  EXPECT(nis_on_vulkan.requested == Upscaler::kNis && nis_on_vulkan.effective == Upscaler::kOff);
-  EXPECT(nis_on_vulkan.fallback == UpscalerFallback::kUnavailable);
-  const UpscalerChoice fsr_on_stock = ResolveUpscaler("fsr", off);
-  EXPECT(fsr_on_stock.requested == Upscaler::kFsr1 && fsr_on_stock.effective == Upscaler::kOff);
-  EXPECT(fsr_on_stock.fallback == UpscalerFallback::kUnavailable);
-
-  // The same saved value is used again once the method is available, and resolving never changes it.
-  const std::string saved = "nis";
-  EXPECT(ResolveUpscaler(saved, vulkan).effective == Upscaler::kOff);
-  EXPECT(ResolveUpscaler(saved, d3d12).effective == Upscaler::kNis);
-  EXPECT(saved == "nis");
-
-  // Temporal names and unknown names map to Off with a distinct reason and never to a spatial method.
-  for (const char* temporal : {"dlss", "fsr2", "fsr3"}) {
-    const UpscalerChoice choice = ResolveUpscaler(temporal, d3d12);
-    EXPECT(choice.effective == Upscaler::kOff && choice.fallback == UpscalerFallback::kTemporalNotSupported);
-  }
-  for (const char* unknown : {"FSR", "xess", "fsr 1", "nis ", "bilinear", "1"}) {
-    const UpscalerChoice choice = ResolveUpscaler(unknown, d3d12);
-    EXPECT(choice.effective == Upscaler::kOff && choice.fallback == UpscalerFallback::kUnrecognizedValue);
-  }
-
-  // Requested and effective stay distinguishable in the text the log and the Bug Report carry.
-  EXPECT(UpscalingText(ResolveUpscaler("nis", vulkan)).find("requested NVIDIA NIS") != std::string::npos);
-  EXPECT(UpscalingText(ResolveUpscaler("fsr", d3d12)) == "AMD FSR 1");
-  EXPECT(UpscalingText(ResolveUpscaler("dlss", d3d12)).find("saved value") != std::string::npos);
-}
-
-void TestSharpness() {
-  EXPECT(ParseSharpness("0") == 0 && ParseSharpness("100") == 100 && ParseSharpness("37") == 37);
-  for (const char* bad : {"", "-1", "101", "abc", "5x", " 5", "1e2", "999999999999"}) {
-    EXPECT(ParseSharpness(bad) == kSharpnessUnset);
-  }
-  EXPECT(DefaultSharpnessPercent(Upscaler::kFsr1) == 90);
-  EXPECT(DefaultSharpnessPercent(Upscaler::kCas) == 0);
-  EXPECT(DefaultSharpnessPercent(Upscaler::kNis) == 50);
-  EXPECT(SharpnessPercentFor(Upscaler::kNis, kSharpnessUnset) == 50);
-  EXPECT(SharpnessPercentFor(Upscaler::kNis, 80) == 80);
-  EXPECT(SharpnessPercentFor(Upscaler::kNis, 101) == 50);
-
-  // The unset slider reproduces the presenter's own defaults: FSR reduction 0.2, CAS 0, NIS 0.5.
-  EXPECT(std::fabs(PresentSharpnessFor(Upscaler::kFsr1, kSharpnessUnset).fsr_reduction_stops - 0.2) < 1e-9);
-  EXPECT(std::fabs(PresentSharpnessFor(Upscaler::kCas, kSharpnessUnset).cas_additional) < 1e-9);
-  EXPECT(std::fabs(PresentSharpnessFor(Upscaler::kNis, kSharpnessUnset).nis - 0.5) < 1e-9);
-  // A sharper slider means less FSR reduction, and every value stays inside the cvar ranges.
-  for (int percent = 0; percent <= 100; ++percent) {
-    const PresentSharpness values = PresentSharpnessFor(Upscaler::kFsr1, percent);
-    EXPECT(values.fsr_reduction_stops >= 0.0 && values.fsr_reduction_stops <= 2.0);
-    EXPECT(values.cas_additional >= 0.0 && values.cas_additional <= 1.0);
-    EXPECT(values.nis >= 0.0 && values.nis <= 1.0);
-    if (percent) EXPECT(values.fsr_reduction_stops < PresentSharpnessFor(Upscaler::kFsr1, percent - 1).fsr_reduction_stops);
-  }
-  EXPECT(PresentSharpnessFor(Upscaler::kFsr1, 0).fsr_reduction_stops == 2.0);
-  EXPECT(PresentSharpnessFor(Upscaler::kFsr1, 100).fsr_reduction_stops == 0.0);
-}
-
-void TestSizesAndDoubleScaling() {
-  const GraphicsSizes native = ComputeGraphicsSizes(1, 100, Upscaler::kOff, {1920, 1080});
-  EXPECT(native.valid && native.guest == PixelSize{1280, 720} && native.render == PixelSize{1280, 720});
-  EXPECT(native.host_internal == native.render && native.upscaler_output == PixelSize{1920, 1080});
-
-  // The Internal render resolution alone draws smaller inside the render resolution.
-  const GraphicsSizes reduced = ComputeGraphicsSizes(2, 75, Upscaler::kOff, {2560, 1440});
-  EXPECT(reduced.render == PixelSize{2560, 1440} && reduced.host_internal == PixelSize{1920, 1080});
-  EXPECT(!reduced.upscaled_twice);
-
-  // With an upscaler the internal reduction is not used, so the picture is scaled once.
-  for (int scale = 1; scale <= kMaxResolutionScale; ++scale) {
-    for (const int percent : {100, 75, 50, 80, 0, -5, 1000}) {
-      for (const UpscalerInfo& info : kUpscalers) {
-        const GraphicsSizes sizes = ComputeGraphicsSizes(scale, percent, info.upscaler, {3840, 2160});
-        EXPECT(sizes.render == PixelSize{uint32_t(1280 * scale), uint32_t(720 * scale)});
-        if (info.upscaler != Upscaler::kOff) {
-          EXPECT(sizes.host_internal == sizes.render);
-          EXPECT(!sizes.upscaled_twice);
-        } else {
-          EXPECT(sizes.host_internal.width <= sizes.render.width && sizes.host_internal.height <= sizes.render.height);
-          EXPECT(sizes.host_internal.width > 0 && sizes.host_internal.height > 0);
-        }
-        EXPECT(sizes.render.width <= kMaxPresenterDimension && sizes.render.height <= kMaxPresenterDimension);
-      }
-    }
-  }
-  EXPECT(EffectiveInternalRenderScale(Upscaler::kFsr1, 50) == 100);
-  EXPECT(EffectiveInternalRenderScale(Upscaler::kOff, 50) == 50);
-  EXPECT(EffectiveInternalRenderScale(Upscaler::kOff, 80) == 100);
-
-  // The output rectangle: zero, absurd and ordinary windows.
-  EXPECT(!ComputeGraphicsSizes(1, 100, Upscaler::kFsr1, {}).valid);
-  EXPECT(!ComputeGraphicsSizes(1, 100, Upscaler::kFsr1, {0, 1080}).valid);
-  EXPECT(!ComputeGraphicsSizes(1, 100, Upscaler::kFsr1, {kMaxPresenterDimension + 1, 1080}).valid);
-  EXPECT(ComputeGraphicsSizes(1, 100, Upscaler::kFsr1, {kMaxPresenterDimension, kMaxPresenterDimension}).valid);
-
-  // The guest picture keeps 16:9 in any window; the bars are not scaled.
-  EXPECT(FitGuestOutputSize({1920, 1080}) == PixelSize({1920, 1080}));
-  EXPECT(FitGuestOutputSize({2560, 1080}) == PixelSize({1920, 1080}));
-  EXPECT(FitGuestOutputSize({1080, 1920}) == PixelSize({1080, 607}));
-  EXPECT(FitGuestOutputSize({1000, 1000}) == PixelSize({1000, 562}));
-  EXPECT(FitGuestOutputSize({0, 1080}) == PixelSize({}));
-  EXPECT(FitGuestOutputSize({1080, 0}) == PixelSize({}));
-  for (const PixelSize window : {PixelSize{853, 480}, PixelSize{1366, 768}, PixelSize{3440, 1440}, PixelSize{5120, 1440},
-                                 PixelSize{16384, 16384}, PixelSize{7, 3}, PixelSize{1, 1}}) {
-    const PixelSize fit = FitGuestOutputSize(window);
-    EXPECT(fit.width <= window.width && fit.height <= window.height);
-    EXPECT(fit.width == window.width || fit.height == window.height);
-    // 16:9 within the rounding of one pixel on the shorter side.
-    EXPECT(std::abs(int64_t(fit.width) * 9 - int64_t(fit.height) * 16) <= 16);
-  }
-}
-
-bool ChainSane(const PassChain& chain, PixelSize input, PixelSize output) {
-  if (!chain.valid || chain.count == 0 || chain.count > kMaxChainPasses) return false;
-  PixelSize previous = input;
-  for (size_t i = 0; i < chain.count; ++i) {
-    const PixelSize size = chain.passes[i].size;
-    if (!size.width || !size.height || size.width > kMaxPresenterDimension || size.height > kMaxPresenterDimension) {
-      return false;
-    }
-    if (size.width < previous.width || size.height < previous.height) {
-      return false;
-    }
-    previous = size;
-  }
-  return chain.passes[chain.count - 1].size == output;
-}
-
-void TestPassChains() {
-  const PixelSize input{1280, 720};
-  EXPECT(!PlanPassChain(Upscaler::kFsr1, {}, {1920, 1080}).valid);
-  EXPECT(!PlanPassChain(Upscaler::kFsr1, input, {}).valid);
-  EXPECT(!PlanPassChain(Upscaler::kNis, input, {0, 1080}).valid);
-
-  // 1x to 2x: one EASU then RCAS at the output size, no extra stretch.
-  PassChain chain = PlanPassChain(Upscaler::kFsr1, input, {1920, 1080});
-  EXPECT(chain.count == 2 && chain.passes[0].kind == PassKind::kFsrEasu && chain.passes[1].kind == PassKind::kFsrRcas);
-  EXPECT(chain.passes[0].size == PixelSize({1920, 1080}) && ChainSane(chain, input, {1920, 1080}));
-  // 4x along both axes: two doubling EASU passes.
-  chain = PlanPassChain(Upscaler::kFsr1, input, {5120, 2880});
-  EXPECT(chain.count == 3 && chain.passes[0].size == PixelSize({2560, 1440}) &&
-         chain.passes[1].size == PixelSize({5120, 2880}) && chain.passes[2].kind == PassKind::kFsrRcas);
-  // The chain is bounded for any output, with a stretch pass only when the doubling stops short.
-  for (const PixelSize output : {PixelSize{1, 1}, PixelSize{1281, 721}, PixelSize{4096, 4096}, PixelSize{16384, 16384},
-                                 PixelSize{40000, 40000}, PixelSize{1280, 40000}}) {
-    for (const Upscaler upscaler : {Upscaler::kFsr1, Upscaler::kCas, Upscaler::kNis, Upscaler::kOff}) {
-      chain = PlanPassChain(upscaler, input, output);
-      const PixelSize clamped{std::min(output.width, kMaxPresenterDimension), std::min(output.height, kMaxPresenterDimension)};
-      EXPECT(chain.valid && chain.count >= 1 && chain.count <= kMaxChainPasses);
-      EXPECT(chain.passes[chain.count - 1].size == output || chain.passes[chain.count - 1].size == clamped);
-      for (size_t i = 0; i < chain.count; ++i) {
-        EXPECT(chain.passes[i].size.width <= kMaxPresenterDimension || chain.passes[i].size == output);
-      }
-    }
-  }
-  EXPECT(PlanPassChain(Upscaler::kFsr1, input, {40000, 40000}).count == kMaxChainPasses);
-
-  // Off is the current behavior: the one bilinear pass to the output.
-  chain = PlanPassChain(Upscaler::kOff, input, {1920, 1080});
-  EXPECT(chain.count == 1 && chain.passes[0].kind == PassKind::kBilinear && chain.passes[0].size == PixelSize({1920, 1080}));
-  // CAS sharpens at the input size when there is nothing to scale, and resamples to the output otherwise.
-  chain = PlanPassChain(Upscaler::kCas, input, input);
-  EXPECT(chain.count == 1 && chain.passes[0].kind == PassKind::kCasSharpen);
-  chain = PlanPassChain(Upscaler::kCas, input, {1920, 1080});
-  EXPECT(chain.passes[0].kind == PassKind::kCasResample && chain.passes[chain.count - 1].size == PixelSize({1920, 1080}));
-  // FSR with nothing to upscale falls to the CAS pass the presenter uses.
-  chain = PlanPassChain(Upscaler::kFsr1, input, input);
-  EXPECT(chain.count == 1 && chain.passes[0].kind == PassKind::kCasSharpen);
-
-  // NIS: NVScaler doubles up to four times, NVSharpen keeps the size, and a bilinear pass fits the output.
-  chain = PlanPassChain(Upscaler::kNis, input, {1920, 1080});
-  EXPECT(chain.count == 2 && chain.passes[0].kind == PassKind::kNisScale && chain.passes[1].kind == PassKind::kBilinear);
-  chain = PlanPassChain(Upscaler::kNis, input, input);
-  EXPECT(chain.count == 2 && chain.passes[0].kind == PassKind::kNisSharpen && chain.passes[1].kind == PassKind::kBilinear);
-  chain = PlanPassChain(Upscaler::kNis, input, {40000, 40000});
-  EXPECT(chain.count == kMaxFsrPasses + 1 && chain.passes[kMaxFsrPasses - 1].kind == PassKind::kNisScale);
-
-  for (const PixelSize output : {PixelSize{1920, 1080}, PixelSize{2560, 1440}, PixelSize{3840, 2160}, PixelSize{1280, 720}}) {
-    EXPECT(ChainSane(PlanPassChain(Upscaler::kFsr1, input, output), input, output));
-    EXPECT(ChainSane(PlanPassChain(Upscaler::kNis, input, output), input, output));
-  }
-  EXPECT(std::string(PassKindText(PassKind::kNisSharpen)) == "nis sharpen");
-}
-
-void TestTemporalGate() {
-  static_assert(!TemporalUpscalerAvailable(), "temporal upscaling needs validated game inputs");
-  EXPECT(!TemporalUpscalerAvailable());
-  std::set<std::string> names;
-  for (const TemporalInput& input : kTemporalInputs) {
-    EXPECT(!input.validated);
-    EXPECT(std::string(input.evidence).size() > 8);
-    EXPECT(names.insert(input.name).second);
-  }
-  for (const char* required : {"scene color without HUD", "motion vectors", "depth", "jitter", "exposure",
-                               "history reset signals"}) {
-    EXPECT(names.count(required) == 1);
-  }
-  // No temporal method is ever offered or applied.
-  for (const UpscalerInfo& info : kUpscalers) {
-    EXPECT(!IsTemporalUpscalerKey(info.key));
-    EXPECT(std::string(info.present_effect).find("fsr2") == std::string::npos);
-    EXPECT(std::string(info.present_effect).find("fsr3") == std::string::npos);
-  }
-  EXPECT(IsTemporalUpscalerKey("dlss") && IsTemporalUpscalerKey("fsr2") && IsTemporalUpscalerKey("fsr3"));
-}
-
-void TestHdrGate() {
-  for (const bool hdr_output : {false, true}) {
-    for (const bool float_targets : {false, true}) {
-      for (const bool requested : {false, true}) {
-        const HdrDecision decision = DecideHdr({hdr_output, float_targets}, requested);
-        EXPECT(!decision.enabled);
-        EXPECT(decision.blocker == HdrBlocker::kNoGameEvidence);
-      }
-    }
-  }
-  static_assert(!kGameHdrEvidence && !kRuntimeHdrPath, "HDR needs evidence from the game's render targets");
-  const std::string text = HdrLogText(DecideHdr({true, true}, true));
-  EXPECT(text.rfind("SDR sRGB", 0) == 0);
-  EXPECT(std::string(HdrBlockerText(HdrBlocker::kNone)).empty());
-
+void TestNoSystemColorChanges() {
   // The port never reads or changes the system's HDR or color settings.
   const fs::path source(IM2_REPO_ROOT);
   size_t checked = 0;
@@ -429,101 +170,134 @@ void TestMsaaAndRenderTargetPath() {
 
 void TestConfiguration() {
   const fs::path repo(IM2_REPO_ROOT);
-  const std::string settings = ReadText(repo / "src/settings.cpp") + ReadText(repo / "src/app_settings.h");
+  const std::string settings = ReadText(repo / "src/settings.cpp");
   const std::string pages = ReadText(repo / "src/launcher_pages.cpp");
-  const std::string host = ReadText(repo / "src/launcher_host.cpp");
   const std::string pt = ReadText(repo / "src/localization/pt_br_ui_text.cpp");
-  EXPECT(!settings.empty() && !pages.empty() && !host.empty() && !pt.empty());
+  EXPECT(!settings.empty() && !pages.empty() && !pt.empty());
 
-  // Defaults: no upscaler, the method's own sharpness.
-  EXPECT(Has(settings, "REX_SETTING(std::string, upscaler, \"off\""));
-  EXPECT(Has(settings, "REX_SETTING(rex::i32, upscaler_sharpness, -1"));
-  EXPECT(std::string(kUpscalerSetting) == "iron_man_2_upscaler");
-  EXPECT(std::string(kUpscalerSharpnessSetting) == "iron_man_2_upscaler_sharpness");
+  // The Graphics page holds exactly five rows, in this order.
+  const size_t begin = pages.find("void DrawGraphicsPage(");
+  const size_t end = pages.find("void DrawGameplayPage(");
+  EXPECT(begin != std::string::npos && end != std::string::npos && begin < end);
+  const std::string page = pages.substr(begin, end - begin);
+  size_t previous = 0;
+  for (const char* row : {"GraphicsCardRow(ui", "RenderResolutionRow(ui", "ui.Choice(\"Anti-aliasing\"",
+                          "ui.Row(\"Multisampling\"", "ui.Choice(\"Texture filtering\""}) {
+    const size_t at = page.find(row);
+    EXPECT(at != std::string::npos && at > previous);
+    previous = at;
+  }
+  EXPECT(Count(page, "ui.Choice(") == 2 && Count(page, "ui.Row(") == 1 && Count(page, "ui.Info(") == 1);
+  EXPECT(Has(page, "!HostRenderTargetsUsed(render_target_path)"));
+  EXPECT(Has(page, "ui.Info(\"Multisampling\", \"Fixed: the pixel shader render target path sets the samples\");"));
+  for (const char* widget : {"ui.Combo(", "ui.Toggle(", "ui.Section(", "ImGui::"}) {
+    EXPECT(!Has(page, widget));
+  }
+  EXPECT(Has(page, "{{\"none\", \"Off\"}, {\"fxaa\", \"FXAA\"}, {\"fxaa_extreme\", \"FXAA Extreme\"}}"));
+  EXPECT(Has(page, "ui.settings().GetBool(\"native_2x_msaa\", true)"));
+  EXPECT(Has(page, "{\"2\\xC3\\x97 MSAA\", \"4\\xC3\\x97 MSAA (Compatibility)\"}, native_2x ? 0 : 1)"));
+  EXPECT(Has(page, "ui.settings().SetBool(\"native_2x_msaa\", i == 0);"));
+  EXPECT(Has(page, "\"anisotropic_override\", \"3\","));
+  EXPECT(Has(ReadText(fs::path(IM2_SDK_SOURCE_DIR) / "include/rex/gpu/graphics_system.h"),
+             "REX_SETTING(i32, anisotropic_override, 3,"));
+  previous = 0;
+  for (const char* option : {"{\"-1\", \"Game\"}", "{\"0\", \"Off\"}", "{\"2\", \"2\\xC3\\x97\"}",
+                             "{\"3\", \"4\\xC3\\x97\"}", "{\"4\", \"8\\xC3\\x97\"}", "{\"5\", \"16\\xC3\\x97\"}"}) {
+    const size_t at = page.find(option, page.find("\"anisotropic_override\""));
+    EXPECT(at != std::string::npos && at > previous);
+    previous = at;
+  }
 
-  // Both are saved with the other settings and need a new process; Render and Internal resolution do not.
-  EXPECT(Has(settings, "kUpscalerSetting,\n      kUpscalerSharpnessSetting,\n      \"swap_post_effect\""));
+  // Nothing offers, stores, applies or logs a removed option; only the migration still names the old keys.
+  for (const char* file : {"src/launcher_pages.cpp", "src/launcher.cpp", "src/launcher_host.cpp", "src/app_settings.h",
+                           "src/settings.cpp", "src/settings.h", "src/setting_access.cpp", "src/window_settings.h",
+                           "src/diagnostics.cpp", "src/diagnostics.h", "src/localization/pt_br_ui_text.cpp",
+                           "config/iron_man_2.toml"}) {
+    const std::string text = ReadText(repo / file);
+    EXPECT(!text.empty());
+    for (const char* token : {"upscaler", "Upscal", "internal_render_scale", "Internal render resolution",
+                              "present_effect", "sharpness", "Sharpness", "\"HDR\""}) {
+      if (Has(text, token)) std::printf("  %s still names %s\n", file, token);
+      EXPECT(!Has(text, token));
+    }
+  }
+  for (const char* header : {"src/upscaling.h", "src/hdr_capability.h", "src/internal_render_scale.h"}) {
+    EXPECT(!fs::exists(repo / header));
+  }
+
+  // The kept options are saved and applied; only the graphics card needs a new window.
+  EXPECT(Has(settings, "\"resolution_scale\",\n      \"swap_post_effect\",\n      \"native_2x_msaa\",\n      "
+                       "\"anisotropic_override\","));
+  EXPECT(Has(settings, "if (key == \"native_2x_msaa\" && !host_render_targets)"));
   const std::vector<std::string> window_keys = WindowSettingKeys();
-  EXPECT(IsWindowSetting(window_keys, kUpscalerSetting) && IsWindowSetting(window_keys, kUpscalerSharpnessSetting));
-  EXPECT(!IsWindowSetting(window_keys, "resolution_scale") && !IsWindowSetting(window_keys, kInternalRenderScaleSetting));
-  EXPECT(!IsWindowSetting(window_keys, "native_2x_msaa"));
+  EXPECT(IsWindowSetting(window_keys, "iron_man_2_graphics_adapter"));
+  for (const char* key : {"resolution_scale", "swap_post_effect", "native_2x_msaa", "anisotropic_override"}) {
+    EXPECT(!IsWindowSetting(window_keys, key));
+  }
   EXPECT(std::set<std::string>(window_keys.begin(), window_keys.end()).size() == window_keys.size());
 
-  // A configuration written before this version has neither key: it reads as no upscaler and the default sharpness.
-  EXPECT(ResolveUpscaler("", Available(GraphicsBackend::kDirect3D12, kD3D12Effects)).effective == Upscaler::kOff);
-  EXPECT(ParseSharpness("") == kSharpnessUnset);
-
-  // A fallback never writes the preference back, and the upscaler is set before the presenter exists.
-  EXPECT(!Has(settings, "file.Set(kUpscalerSetting"));
-  EXPECT(!Has(settings, "SetFlagByName(kUpscalerSetting"));
-  EXPECT(!Has(settings, "SetFlagByName(kUpscalerSharpnessSetting"));
-  EXPECT(Has(host, "ApplyUpscaler();"));
-  EXPECT(Has(settings, "SetFlagIfDifferent(\"present_effect\", UpscalerInfoFor(choice.effective).present_effect);"));
-  EXPECT(Has(settings, "EffectiveInternalRenderScale(ActiveUpscaler().effective, saved)"));
-  EXPECT(Has(settings, "if (key == \"native_2x_msaa\" && !host_render_targets)"));
-
-  // The launcher offers only the methods the runtime accepts and keeps one control per setting.
-  EXPECT(Has(pages, "if (available & UpscalerBit(info.upscaler)) {"));
-  EXPECT(Count(pages, "kUpscalerSetting, \"off\", options") == 1);
-  EXPECT(Count(pages, "ImGui::SliderInt(\"##slider\", &sharpness, 0, 100") == 1);
-  EXPECT(Count(pages, "\"Multisampling\"") == 2);
-  EXPECT(Count(pages, "ui.Combo(\"Internal render resolution\"") == 1);
-  EXPECT(Has(pages, "ui.Info(\"Internal render resolution\", \"Not used while Upscaling is on\");"));
-  EXPECT(Has(pages, "ui.Info(\"HDR\", \"Off: the game draws in SDR and no HDR output is available\");"));
-  EXPECT(Has(pages, "\"Scales the finished picture to your window using the current frame only."));
-  EXPECT(Has(pages, "separate from Render resolution"));
-
-  // Every new launcher text has a Portuguese entry.
-  for (const char* text : {"Upscaling", "AMD FSR 1", "AMD CAS", "NVIDIA NIS", "Not available in this runtime",
-                           "Upscaling in use", "Sharpness", "Not used while Upscaling is on", "HDR",
-                           "Off: the saved method is not available on this graphics API",
-                           "Off: DLSS and FSR 3 are not supported", "Off: the saved method is not recognized",
-                           "Fixed: the pixel shader render target path sets the samples",
-                           "Off: the game draws in SDR and no HDR output is available"}) {
-    const std::string entry = std::string("\n") + text + "\t";
-    EXPECT(Has(pt, entry));
-    EXPECT(Count(pt, entry) == 1);
+  // A saved removed option is dropped, so the renderer's default applies; every other line stays as written.
+  const std::string kept =
+      "# mine\niron_man_2.resolution_scale = 2\ngpu.xenos.swap_post_effect = \"fxaa\"\n"
+      "gpu.xenos.native_2x_msaa = false\ngpu.anisotropic_override = 3\nunknown_key = 1\n";
+  std::string old = kept;
+  for (const std::string_view key : kRemovedGraphicsSettings) {
+    old += std::string(key) + " = 1\n";
+    EXPECT(CurrentSettingName(key) == std::optional<std::string>(std::string()));
   }
-  const std::string help_start = "Scales the finished picture to your window using the current frame only.";
-  EXPECT(Count(pt, "\n" + help_start) == 1);
+  EXPECT(MigrateSettingNames(old) == kept);
+  EXPECT(MigrateSettingNames(kept) == kept);
+  for (const char* key : {"iron_man_2_upscaler", "iron_man_2.upscaler_sharpness", "internal_render_scale",
+                          "gpu.xenos.present_effect", "present_fsr_sharpness_reduction"}) {
+    EXPECT(std::find(kRemovedGraphicsSettings.begin(), kRemovedGraphicsSettings.end(), key) !=
+           kRemovedGraphicsSettings.end());
+  }
 
-  // The startup log and the Bug Report carry the whole decision, once, and no path.
+  // Every row has its Portuguese text.
+  for (const char* text : {"Graphics card", "Render resolution", "Anti-aliasing", "Multisampling", "Texture filtering",
+                           "2\xC3\x97 MSAA", "4\xC3\x97 MSAA (Compatibility)",
+                           "Use 2\xC3\x97 MSAA for best performance. Try 4\xC3\x97 only if you see graphics problems "
+                           "with 2\xC3\x97.",
+                           " \xE2\x80\x94 Recommended for 1440p",
+                           "Fixed: the pixel shader render target path sets the samples"}) {
+    EXPECT(Count(pt, std::string("\n") + text + "\t") == 1);
+  }
+
+  // The startup log and the Bug Report describe what is left.
   StartupDiagnostics diagnostics;
-  diagnostics.launcher_graphics.upscaling =
-      UpscalingText(ResolveUpscaler("nis", Available(GraphicsBackend::kVulkan, kVulkanEffects)));
-  diagnostics.launcher_graphics.sharpness = "default";
   diagnostics.graphics.render_width = 2560;
   diagnostics.graphics.render_height = 1440;
   diagnostics.graphics.guest_width = 1280;
   diagnostics.graphics.guest_height = 720;
-  diagnostics.graphics.internal_width = 2560;
-  diagnostics.graphics.internal_height = 1440;
-  diagnostics.graphics.upscaler_output_width = 1920;
-  diagnostics.graphics.upscaler_output_height = 1080;
-  diagnostics.graphics.upscaler_requested = "nis";
-  diagnostics.graphics.upscaler_effective = "off";
-  diagnostics.graphics.upscaler_fallback = UpscalerFallbackText(UpscalerFallback::kUnavailable);
-  diagnostics.graphics.sharpness = "50%";
   diagnostics.graphics.msaa = "2x native";
   diagnostics.graphics.render_target_path = "rtv";
-  diagnostics.graphics.hdr = "sdr";
-  diagnostics.graphics.color_space = "srgb";
   std::string joined;
   for (const std::string& line : FormatStartupDiagnostics(diagnostics)) joined += line + "\n";
-  for (const char* field : {"Upscaling=Off (requested NVIDIA NIS", "Sharpness=default", "render=2560x1440", "guest=1280x720",
-                            "internal=2560x1440", "upscaler=off (requested nis) -> 1920x1080",
-                            "upscaler fallback=not available on this backend or runtime", "sharpness=50%",
-                            "hdr=sdr", "color space=srgb", "target=rtv", "msaa=2x native"}) {
+  for (const char* field : {"render=2560x1440", "guest=1280x720", "target=rtv", "msaa=2x native"}) {
     EXPECT(Has(joined, field));
   }
-  EXPECT(Count(joined, "upscaler=") == 1);
-  EXPECT(Has(settings, "REXLOG_INFO(\"Graphics pipeline: backend={} | guest {} | render {} | host internal {} | upscaler {} | output {} | \""));
+  for (const char* field : {"Upscaling", "upscaler", "Sharpness", "sharpness", "nternal", "hdr=", "color space="}) {
+    EXPECT(!Has(joined, field));
+  }
   EXPECT(Count(settings, "\"Graphics pipeline: backend=") == 1);
 
   // The crash report's renderer field holds 160 bytes; the longest realistic text fits.
-  const std::string renderer = "render=" + SizeText({8960, 5040}) + " | internal=" + SizeText({8960, 5040}) +
-                               " | msaa=4x compatibility | upscaler=fsr | target=rtv | hdr=sdr";
+  const std::string renderer = "render=5120x2880 | msaa=4x compatibility | target=rtv";
   EXPECT(renderer.size() < 160);
+}
+
+// FXAA is a GPU driver pass on the guest output; the presenter's effect list never names it.
+void TestFxaaProductionPath() {
+  const fs::path xenos = fs::path(IM2_SDK_SOURCE_DIR) / "src/gpu/xenos";
+  EXPECT(Has(ReadText(xenos / "xenos_settings.h"), "Allowed(\"none\", \"fxaa\", \"fxaa_extreme\"), kRequiresRestart);"));
+  const std::string driver = ReadText(xenos / "xenos_graphics_driver_base.cpp");
+  EXPECT(Has(driver, "SetDesiredSwapPostEffect(ParseSwapPostEffect(swap_post_effect.Get()));"));
+  const std::string d3d12 = ReadText(xenos / "d3d12/command_processor.cpp");
+  EXPECT(Has(d3d12, "SwapPostEffect swap_post_effect = GetActualSwapPostEffect();"));
+  EXPECT(Has(d3d12, "SetExternalPipeline(swap_post_effect == SwapPostEffect::kFXAAExtreme"));
+  const std::string vulkan = ReadText(xenos / "vulkan/command_processor.cpp");
+  EXPECT(Has(vulkan, "SwapPostEffect swap_post_effect = GetActualSwapPostEffect();"));
+  EXPECT(Has(vulkan, "BindExternalComputePipeline(swap_post_effect == SwapPostEffect::kFXAAExtreme"));
 }
 
 void TestPatchContents() {
@@ -540,7 +314,6 @@ void TestPatchContents() {
   EXPECT(!Has(vulkan, "NVScaler") && !Has(vulkan, "NVSharpen") && !Has(vulkan, "\"nis\""));
   EXPECT(!Has(shared, "dlss") && !Has(d3d12, "dlss") && !Has(vulkan, "dlss") && !Has(nis, "dlss"));
   EXPECT(Has(shared, "+  static constexpr size_t kMaxGuestOutputPaintEffects =\n+      GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax + 2;"));
-  EXPECT(kMaxChainPasses == 6 && kMaxFsrPasses == 4);
 
   // The pass chain is logged by the shared presenter code, from both renderers and only when its shape changes.
   EXPECT(Has(shared, "+void Presenter::LogGuestOutputPaintFlow("));
@@ -580,7 +353,8 @@ void TestPatchContents() {
   EXPECT(position("0201-presenter-spatial-upscalers.patch") < position("0202-d3d12-presenter-spatial-upscalers.windows.patch"));
   EXPECT(position("0201-presenter-spatial-upscalers.patch") < position("0203-vulkan-presenter-spatial-upscalers.patch"));
   EXPECT(position("0202-d3d12-presenter-spatial-upscalers.windows.patch") < position("0204-d3d12-presenter-nvidia-image-scaling.windows.patch"));
-  EXPECT(names.back() == "0204-d3d12-presenter-nvidia-image-scaling.windows.patch");
+  EXPECT(position("0203-vulkan-presenter-spatial-upscalers.patch") < position("0204-d3d12-presenter-nvidia-image-scaling.windows.patch"));
+  EXPECT(size_t(position("0204-d3d12-presenter-nvidia-image-scaling.windows.patch")) < last);
 }
 
 // The first integers of the array a shader header defines.
@@ -781,23 +555,14 @@ void TestLicenses() {
 }  // namespace
 
 int main() {
-  std::printf("Upscaler selection and fallback\n");
-  TestUpscalerSelection();
-  std::printf("Sharpness\n");
-  TestSharpness();
-  std::printf("Sizes, aspect ratio and double scaling\n");
-  TestSizesAndDoubleScaling();
-  std::printf("Presenter pass chains\n");
-  TestPassChains();
-  std::printf("Temporal upscaler gate\n");
-  TestTemporalGate();
-  std::printf("HDR gate\n");
-  TestHdrGate();
+  std::printf("System color settings\n");
+  TestNoSystemColorChanges();
   std::printf("MSAA and render target path\n");
   TestMsaaAndRenderTargetPath();
   std::printf("Configuration, launcher and diagnostics\n");
   TestConfiguration();
   std::printf("Patches 0201 to 0204\n");
+  TestFxaaProductionPath();
   TestPatchContents();
   std::printf("Shader bytecode\n");
   TestShaderBytecode();

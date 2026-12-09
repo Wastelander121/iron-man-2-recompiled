@@ -776,6 +776,10 @@ void ReportGraphicsFailure() {
     REXLOG_ERROR("Could not create the graphics error window: {}", SDL_GetError());
     return;
   }
+  if (SDL_Surface* icon = LoadApplicationIcon()) {
+    SDL_SetWindowIcon(window, icon);
+    SDL_DestroySurface(icon);
+  }
   if (!SDL_GetWindowSurface(window)) {
     REXLOG_ERROR("Could not get the graphics error window surface: {}", SDL_GetError());
     SDL_DestroyWindow(window);

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <functional>
 #include <map>
 #include <memory>
@@ -55,7 +56,7 @@
 #include "frame_sampler.h"
 #include "graphics_adapters.h"
 #include "incident_page.h"
-#include "internal_render_scale.h"
+#include "render_resolution.h"
 #include "keybinds.h"
 #include "language.h"
 #include "launcher.h"
@@ -70,6 +71,7 @@
 #include "relaunch_command.h"
 #include "report_history.h"
 #include "setting_access.h"
+#include "setting_migration.h"
 #include "settings.h"
 #include "skip_intro.h"
 #include "test_isolation.h"
@@ -120,7 +122,7 @@ const std::vector<MonitorInfo> TestMonitors() {
 std::vector<std::string> WatchedKeys() {
   std::vector<std::string> keys = {kGraphicsAdapterSetting, "monitor", "window_width", "window_height", "fullscreen",
                                    "iron_man_2_aspect_ratio", std::string(kLetterboxSetting),
-                                   std::string(kFrameRateSetting), "resolution_scale", kInternalRenderScaleSetting,
+                                   std::string(kFrameRateSetting), "resolution_scale",
                                    "swap_post_effect", "native_2x_msaa", "anisotropic_override", kUiLanguageSetting,
                                    kLanguageSetting, std::string(kSkipIntroSetting), "iron_man_2_show_fps",
                                    "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
@@ -769,7 +771,7 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
   {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Graphics");
-    EXPECT(Changed(walk, {kGraphicsAdapterSetting, "resolution_scale", kInternalRenderScaleSetting,
+    EXPECT(Changed(walk, {kGraphicsAdapterSetting, "resolution_scale",
                           "swap_post_effect", "anisotropic_override"}));
     EXPECT(walk.hidden == 0);
     EXPECT(!walk.changed.count("window_width") && !walk.changed.count("fullscreen"));
@@ -1455,7 +1457,8 @@ bool NeedsNoTranslation(const std::string& text) {
     }
   }
   for (const char* part : {"github.com", "im2_launcher_parity", "ReXGlue SDK ", " \xC3\x97 ", "aaaaaaaaaaaa", "Test trophy",
-                           "BY SAULOB"}) {
+                           "BY SAULOB", "Original \xE2\x80\x94 1280x720", "x \xE2\x80\x94 2560x1440",
+                           "x \xE2\x80\x94 3840x2160", "x \xE2\x80\x94 5120x2880"}) {
     if (Has(text, part)) {
       return true;
     }
@@ -1597,6 +1600,35 @@ void TestSettings(isolation::TestSandbox& sandbox) {
   for (const char* key : {"iron_man_2_skip_intro", "iron_man_2_show_frame_counter", "iron_man_2_language",
                           "iron_man_2_show_fps", "kernel.user_language"}) {
     im2_test::ResetFlag(key);
+  }
+}
+
+void TestRemovedSdkOverlayBinds(isolation::TestSandbox& sandbox) {
+  std::printf("legacy F3, F4 and Backtick overlay binds are dropped; F2 and F7 stay\n");
+  const Folders folders = MakeFolders(sandbox,
+                                      "ui.bind.debug = \"F3\"\n"
+                                      "ui.bind.console = \"Backtick\"\n"
+                                      "ui.bind.settings = \"F4\"\n"
+                                      "bind_debug_overlay = \"F3\"\n"
+                                      "ui.bind.achievements = \"F7\"\n"
+                                      "iron_man_2_show_frame_counter = true\n");
+  LoadPlayerSettings(folders.settings);
+  const std::string loaded = isolation::ReadText(folders.settings);
+  for (const std::string_view key : kRemovedSdkBinds) {
+    EXPECT(!Has(loaded, std::string(key) + " ="));
+  }
+  EXPECT(Has(loaded, "ui.bind.achievements = \"F7\""));
+  EXPECT(Has(loaded, "iron_man_2.show_frame_counter = true"));
+  EXPECT(im2_test::GetFlag("iron_man_2_show_frame_counter") == "true");
+  im2_test::ResetFlag("iron_man_2_show_frame_counter");
+
+  const std::string sdk_ui = isolation::ReadText(fs::path(IM2_SDK_SOURCE_DIR) / "src/ui/ui_system.cpp");
+  for (const char* entry : {"{\"debug\", {}, nullptr}", "{\"console\", {}, nullptr}", "{\"settings\", {}, nullptr}",
+                            "{\"achievements\", {VirtualKey::kF7}, nullptr}"}) {
+    EXPECT(Has(sdk_ui, entry));
+  }
+  for (const char* chord : {"{VirtualKey::kF3}", "{VirtualKey::kF4}", "{VirtualKey::kOem3}"}) {
+    EXPECT(!Has(sdk_ui, chord));
   }
 }
 
@@ -1832,7 +1864,7 @@ void TestGraphicsCardBoundary() {
   isolation::SetEnvironment("IM2_FAKE_VULKAN_FAIL", nullptr);
   isolation::SetEnvironment("IM2_FAKE_VULKAN", "cpu:10005:0:llvmpipe");
   EXPECT(ListVulkanAdapters(driver).empty());
-  EXPECT(adapters.size() == 2 && adapters[0].location.empty() && adapters[0].max_resolution_scale == 7);
+  EXPECT(adapters.size() == 2 && adapters[0].location.empty() && adapters[0].max_resolution_scale == 4);
   isolation::SetEnvironment("IM2_FAKE_VULKAN", "discrete:10de:1:Twin@a1;discrete:10de:1:Twin@b2");
   adapters = ListVulkanAdapters(driver);
   EXPECT(adapters.size() == 2 && adapters[0].location == "uuid-a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
@@ -1864,30 +1896,41 @@ void TestReadouts() {
   FrameSampler sampler;
   int samples = 0;
   for (int i = 0; i <= 120; ++i) {
-    samples += sampler.Count(at(i / 60.0), 1280, 720);
+    samples += sampler.Count(at(i / 60.0));
   }
   GuestFrameStats stats = sampler.Stats(at(2.0));
   EXPECT(samples >= 1 && samples <= 2);
   EXPECT(std::abs(stats.fps - 60.0) < 0.6);
   EXPECT(std::abs(stats.frame_time_ms - 1000.0 / 60.0) < 0.2);
-  EXPECT(stats.guest_width == 1280 && stats.guest_height == 720);
   EXPECT(std::abs(sampler.Stats(at(2.5)).fps - 60.0) < 0.6);
   EXPECT(sampler.Stats(at(12.0)).fps < 7.0);
   EXPECT(sampler.Stats(at(1000.0)).fps < 0.1);
   for (int i = 1; i <= 90; ++i) {
-    sampler.Count(at(1000.0 + i / 30.0), 640, 360);
+    sampler.Count(at(1000.0 + i / 30.0));
   }
   stats = sampler.Stats(at(1003.0));
-  EXPECT(std::abs(stats.fps - 30.0) < 0.6 && stats.guest_width == 640);
+  EXPECT(std::abs(stats.fps - 30.0) < 0.6);
 
-  const GuestFrameStats measured{29.97, 33.4, 100, 1280, 720};
-  EXPECT(ComposeWindowTitle({false, 29.97, false, 1}, measured) == kWindowTitle);
-  EXPECT(ComposeWindowTitle({true, 29.97, false, 3}, measured) == std::string(kWindowTitle) + " | FPS: 29.97");
-  EXPECT(ComposeWindowTitle({false, 29.97, true, 3}, measured) == std::string(kWindowTitle) + " | 3840x2160");
-  EXPECT(ComposeWindowTitle({true, 29.97, true, 1}, measured) ==
-         std::string(kWindowTitle) + " | 1280x720 | FPS: 29.97");
-  EXPECT(ComposeWindowTitle({true, std::nullopt, true, 2}, GuestFrameStats{}) == kWindowTitle);
-  EXPECT(ComposeWindowTitle({false, std::nullopt, true, 8}, measured) == std::string(kWindowTitle) + " | 8960x5040");
+  const GuestFrameStats measured{29.97, 33.4, 100};
+  const std::string name = "Iron Man 2 Recompiled";
+  EXPECT(ComposeWindowTitle({false, 29.97, false, 1}) == name);
+  EXPECT(ComposeWindowTitle({true, 29.97, false, 3}) == name + " | FPS: 29.97");
+  EXPECT(ComposeWindowTitle({false, 29.97, true, 3}) == name + " | 3840x2160");
+  EXPECT(ComposeWindowTitle({true, 60.0, true, 1}) == name + " | 1280x720 | FPS: 60.00");
+  EXPECT(ComposeWindowTitle({true, 60.0, true, 2}) == name + " | 2560x1440 | FPS: 60.00");
+  EXPECT(ComposeWindowTitle({true, 60.0, true, 3}) == name + " | 3840x2160 | FPS: 60.00");
+  EXPECT(ComposeWindowTitle({true, 21.33, true, 4}) == name + " | 5120x2880 | FPS: 21.33");
+  EXPECT(ComposeWindowTitle({true, std::nullopt, true, 2}) == name + " | 2560x1440");
+  // An invalid setting never reaches the title as a dimension.
+  for (const int scale : {std::numeric_limits<int>::min(), -1, 0}) {
+    EXPECT(ComposeWindowTitle({false, std::nullopt, true, scale}) == name + " | 1280x720");
+  }
+  for (const int scale : {5, 8, 7625, std::numeric_limits<int>::max()}) {
+    EXPECT(ComposeWindowTitle({false, std::nullopt, true, scale}) == name + " | 5120x2880");
+  }
+  // VdSwap's width and height travel on the guest stack, so the hook must not read them out of registers.
+  const std::string hook = isolation::ReadText(fs::path(IM2_REPO_ROOT) / "src/window_host.cpp");
+  EXPECT(Has(hook, "REX_HOOK_RAW(__imp__VdSwap)") && !Has(hook, "ctx.r11") && !Has(hook, "ctx.r12"));
 
   EXPECT(FrameCounterText(measured) == "30 FPS  33.4 ms");
   EXPECT(!FrameCounterVisible(false, measured));
@@ -1913,23 +1956,41 @@ void TestFrameCounterKey() {
   EXPECT(im2_test::SetFlag("iron_man_2_show_frame_counter", "false") && im2_test::GetFlag("iron_man_2_show_frame_counter") == "false");
 }
 
+void TestLauncherTheme() {
+  std::printf("status colors and the red and gold theme\n");
+  const trg::Theme theme = LauncherTheme();
+  const trg::Theme stock = trg::Theme::Midnight();
+  const auto same = [](const ImVec4& a, const ImVec4& b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; };
+  EXPECT(same(theme.good, stock.good) && same(theme.good_dot, stock.good_dot));
+  EXPECT(same(theme.warn, stock.warn) && same(theme.warn_dot, stock.warn_dot));
+  EXPECT(theme.good.y > theme.good.x && theme.good.y > theme.good.z);
+  EXPECT(!same(theme.accent, stock.accent) && theme.accent.x > theme.accent.z);
+  const std::string pages = isolation::ReadText(fs::path(IM2_REPO_ROOT) / "src/launcher_pages.cpp");
+  EXPECT(Has(pages, "ui.StatusCard(trg::Status::kReady, info.can_start ? \"Ready to play\""));
+  const std::string launcher = isolation::ReadText(fs::path(IM2_REPO_ROOT) / "src/launcher.cpp");
+  EXPECT(Has(launcher, "c.theme = LauncherTheme();"));
+}
+
 void TestRenderScales() {
   std::printf("render resolution choices\n");
-  EXPECT(ResolutionScaleLabel(1, "Original") == "Original   1280 \xC3\x97 720");
-  EXPECT(ResolutionScaleLabel(7, "Original") == "7x   8960 \xC3\x97 5040");
-  EXPECT(kMaxResolutionScale == 7);
-  EXPECT(SupportedResolutionScale(0) == 1 && SupportedResolutionScale(8) == 7);
+  constexpr const char* kRecommended = " \xE2\x80\x94 Recommended for 1440p";
+  EXPECT(ResolutionScaleLabel(1, "Original", kRecommended) == "Original \xE2\x80\x94 1280x720");
+  EXPECT(ResolutionScaleLabel(2, "Original", kRecommended) ==
+         std::string("2x \xE2\x80\x94 2560x1440") + kRecommended);
+  EXPECT(ResolutionScaleLabel(3, "Original", kRecommended) == "3x \xE2\x80\x94 3840x2160");
+  EXPECT(ResolutionScaleLabel(4, "Original", kRecommended) == "4x \xE2\x80\x94 5120x2880");
+  EXPECT(kMaxResolutionScale == 4);
+  EXPECT(SupportedResolutionScale(0) == 1 && SupportedResolutionScale(8) == 4);
   EXPECT(SupportedResolutionScale(5, 3) == 3 && SupportedResolutionScale(3, 0) == 1);
-  EXPECT(SupportedResolutionScale(8, 12) == 7);
+  EXPECT(SupportedResolutionScale(8, 12) == 4);
   constexpr uint64_t kMiB = uint64_t(1) << 20;
-  const std::pair<uint64_t, int> buffers[] = {{0, 1},           {2048 * kMiB, 2},  {4096 * kMiB, 2},
-                                              {4608 * kMiB, 3}, {24576 * kMiB, 6}, {25088 * kMiB, 7},
-                                              {~uint64_t(0), 7}};
+  const std::pair<uint64_t, int> buffers[] = {{0, 1},           {2048 * kMiB, 2}, {4096 * kMiB, 2},
+                                              {4608 * kMiB, 3}, {8192 * kMiB, 4}, {~uint64_t(0), 4}};
   for (const auto& [bytes, scale] : buffers) {
     EXPECT(MaxResolutionScaleFor(bytes) == scale);
   }
   EXPECT(MaxD3D12ResolutionScale(false, 40) == 1);
-  const std::pair<uint32_t, int> bits[] = {{0, 1}, {31, 2}, {32, 2}, {33, 4}, {34, 5}, {35, 7}, {40, 7}, {64, 7}};
+  const std::pair<uint32_t, int> bits[] = {{0, 1}, {31, 2}, {32, 2}, {33, 4}, {40, 4}, {64, 4}};
   for (const auto& [address_bits, scale] : bits) {
     EXPECT(MaxD3D12ResolutionScale(true, address_bits) == scale);
   }
@@ -1965,12 +2026,12 @@ void TestResolutionLimit(isolation::TestSandbox& sandbox) {
     return cards;
   };
   ApplyResolutionLimit(early.settings, list);
-  EXPECT(im2_test::GetFlag("resolution_scale") == "7");
-  EXPECT(Has(isolation::ReadText(early.settings), "iron_man_2.resolution_scale = 7"));
+  EXPECT(im2_test::GetFlag("resolution_scale") == "4");
+  EXPECT(Has(isolation::ReadText(early.settings), "iron_man_2.resolution_scale = 4"));
   EXPECT(Has(isolation::ReadText(early.settings), "# mine"));
   GameSettings settings;
   settings.Capture(early.settings, early.shipped);
-  EXPECT(settings.Get("resolution_scale") == "7");
+  EXPECT(settings.Get("resolution_scale") == "4");
 
   const auto start = [&](const std::string& lines) {
     for (const char* key : {"resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y",
@@ -1980,14 +2041,17 @@ void TestResolutionLimit(isolation::TestSandbox& sandbox) {
     const Folders folders = MakeFolders(sandbox, lines);
     LoadPlayerSettings(folders.settings);
     ApplyResolutionLimit(folders.settings, list);
-    std::printf("DBG1<<%s>>\n", isolation::ReadText(folders.settings).c_str());
     return isolation::ReadText(folders.settings);
   };
   std::string file = start("draw_resolution_scale_x = 8\ndraw_resolution_scale_y = 8\n");
-  EXPECT(im2_test::GetFlag("draw_resolution_scale_x") == "7");
-  EXPECT(Has(file, "gpu.resolution_scale_x = 7") && Has(file, "gpu.resolution_scale_y = 7"));
-  file = start("resolution_scale = 7\n");
-  EXPECT(file == "iron_man_2.resolution_scale = 7\n" + kWindowUnits && im2_test::GetFlag("resolution_scale") == "7");
+  EXPECT(im2_test::GetFlag("draw_resolution_scale_x") == "4");
+  EXPECT(Has(file, "gpu.resolution_scale_x = 4") && Has(file, "gpu.resolution_scale_y = 4"));
+  for (const char* saved : {"5", "6", "7"}) {
+    file = start(std::string("resolution_scale = ") + saved + "\n");
+    EXPECT(file == "iron_man_2.resolution_scale = 4\n" + kWindowUnits && im2_test::GetFlag("resolution_scale") == "4");
+  }
+  file = start("resolution_scale = 4\n");
+  EXPECT(file == "iron_man_2.resolution_scale = 4\n" + kWindowUnits && im2_test::GetFlag("resolution_scale") == "4");
   listed = 0;
   file = start("resolution_scale = 1\n");
   EXPECT(listed == 0 && file == "iron_man_2.resolution_scale = 1\n" + kWindowUnits);
@@ -1997,17 +2061,109 @@ void TestResolutionLimit(isolation::TestSandbox& sandbox) {
   file = start(weak + "resolution_scale = 8\n");
   EXPECT(im2_test::GetFlag("resolution_scale") == "2");
   EXPECT(Has(file, "iron_man_2.resolution_scale = 2"));
-  file = start(weak + "resolution_scale = 5\n");
+  file = start(weak + "resolution_scale = 3\n");
   EXPECT(im2_test::GetFlag("resolution_scale") == "2");
-  EXPECT(Has(file, "resolution_scale = 5"));
+  EXPECT(Has(file, "resolution_scale = 3"));
   cards[0].max_resolution_scale = 3;
   file = start("iron_man_2_graphics_adapter = \"1002:1:1:0:Removed Card\"\nresolution_scale = 8\n");
   EXPECT(im2_test::GetFlag("resolution_scale") == "3");
-  EXPECT(Has(file, "iron_man_2.resolution_scale = 7"));
+  EXPECT(Has(file, "iron_man_2.resolution_scale = 4"));
   for (const char* key : {"resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y",
                           kGraphicsAdapterSetting}) {
     im2_test::ResetFlag(key);
   }
+}
+
+// The dropdown's value is what the player file keeps, what the next process draws and what the title shows.
+void TestResolutionChain(isolation::TestSandbox& sandbox) {
+  std::printf("render resolution from the dropdown to the renderer and the title\n");
+  const auto reset = [] {
+    for (const char* key : {"resolution_scale", "draw_resolution_scale_x", "draw_resolution_scale_y"}) {
+      im2_test::ResetFlag(key);
+    }
+  };
+  const std::pair<int, const char*> scales[] = {
+      {1, "1280x720"}, {2, "2560x1440"}, {3, "3840x2160"}, {4, "5120x2880"}};
+  for (const auto& [scale, size] : scales) {
+    reset();
+    const std::string value = std::to_string(scale);
+    EXPECT(Has(ResolutionScaleLabel(scale, "Original", ""), size));
+    const Folders folders = MakeFolders(sandbox, "");
+    GameSettings chosen;
+    chosen.Capture(folders.settings, folders.shipped);
+    chosen.Set("resolution_scale", value);
+    EXPECT(chosen.Save());
+    // Original is the default, which the player file leaves out.
+    EXPECT(Has(isolation::ReadText(folders.settings), "iron_man_2.resolution_scale = " + value) == (scale != 1));
+
+    reset();
+    LoadPlayerSettings(folders.settings);
+    ApplyResolutionScale();
+    EXPECT(im2_test::GetFlag("draw_resolution_scale_x") == value);
+    EXPECT(im2_test::GetFlag("draw_resolution_scale_y") == value);
+    GameSettings restored;
+    restored.Capture(folders.settings, folders.shipped);
+    EXPECT(restored.Get("resolution_scale") == value);
+    EXPECT(ComposeWindowTitle({false, std::nullopt, true, std::stoi(im2_test::GetFlag("resolution_scale"))}) ==
+           std::string("Iron Man 2 Recompiled | ") + size);
+  }
+  reset();
+  const std::string pages = isolation::ReadText(fs::path(IM2_REPO_ROOT) / "src/launcher_pages.cpp");
+  EXPECT(Has(pages, "options.push_back({std::to_string(scale), ResolutionScaleLabel(scale,"));
+}
+
+void TestAntiAliasingChain(isolation::TestSandbox& sandbox) {
+  std::printf("anti-aliasing from the dropdown to the renderer setting\n");
+  for (const std::string value : {"fxaa", "fxaa_extreme", "none"}) {
+    im2_test::ResetFlag("swap_post_effect");
+    const Folders folders = MakeFolders(sandbox, "");
+    GameSettings chosen;
+    chosen.Capture(folders.settings, folders.shipped);
+    chosen.Set("swap_post_effect", value);
+    EXPECT(chosen.Save());
+
+    im2_test::ResetFlag("swap_post_effect");
+    LoadPlayerSettings(folders.settings);
+    EXPECT(im2_test::GetFlag("swap_post_effect") == value);
+    GameSettings restored;
+    restored.Capture(folders.settings, folders.shipped);
+    EXPECT(restored.Get("swap_post_effect", "none") == value);
+  }
+  im2_test::ResetFlag("swap_post_effect");
+}
+
+void TestMultisamplingOnPixelShaderPaths(isolation::TestSandbox& sandbox) {
+  std::printf("multisampling on host and pixel shader render target paths\n");
+  Fixture fixture(MakeFolders(sandbox, ""));
+  fixture.cards[1].pixel_shader_edram = true;
+#if !defined(_WIN32)
+  im2_test::SetFlag("render_target_path_vulkan", "fsi");
+#endif
+  EXPECT(Changed(ActivatePage(fixture, "Graphics"), {"native_2x_msaa"}));
+  fixture.settings.Set(kGraphicsAdapterSetting, GraphicsAdapterKey(fixture.cards[1], fixture.cards));
+  const PageWalk fixed = ActivatePage(fixture, "Graphics");
+  EXPECT(!fixed.changed.count("native_2x_msaa") && fixed.changed.count("anisotropic_override"));
+  EXPECT(fixture.settings.Get("native_2x_msaa") == "true");
+  im2_test::ResetFlag("render_target_path_vulkan");
+}
+
+void TestTextureFilteringDefault(isolation::TestSandbox& sandbox) {
+  std::printf("texture filtering default and saved choices\n");
+  const auto start = [&](const std::string& lines) {
+    im2_test::ResetFlag("anisotropic_override");
+    const Folders folders = MakeFolders(sandbox, lines);
+    LoadPlayerSettings(folders.settings);
+    GameSettings settings;
+    settings.Capture(folders.settings, folders.shipped);
+    const std::string loaded = isolation::ReadText(folders.settings);
+    EXPECT(settings.Save() && isolation::ReadText(folders.settings) == loaded);
+    return settings.Get("anisotropic_override");
+  };
+  EXPECT(start("") == "3");
+  for (const char* saved : {"-1", "0", "2", "5"}) {
+    EXPECT(start(std::string("anisotropic_override = ") + saved + "\n") == saved);
+  }
+  im2_test::ResetFlag("anisotropic_override");
 }
 
 void TestGraphicsPageLimit(isolation::TestSandbox& sandbox) {
@@ -2016,7 +2172,7 @@ void TestGraphicsPageLimit(isolation::TestSandbox& sandbox) {
   fixture.cards[1].max_resolution_scale = 2;
   fixture.settings.Set("resolution_scale", "7");
   fixture.Show("Graphics");
-  EXPECT(fixture.settings.Get("resolution_scale") == "7");
+  EXPECT(fixture.settings.Get("resolution_scale") == "4");
   fixture.settings.Set(kGraphicsAdapterSetting, GraphicsAdapterKey(fixture.cards[1], fixture.cards));
   fixture.Frames(3);
   EXPECT(fixture.settings.Get("resolution_scale") == "2");
@@ -2157,7 +2313,10 @@ int main() {
   isolation::ClearSessionLogEnvironment();
   isolation::TestSandbox sandbox;
   TestResolutionLimit(sandbox);
+  TestResolutionChain(sandbox);
+  TestAntiAliasingChain(sandbox);
   TestPageList();
+  TestLauncherTheme();
   TestRenderScales();
   TestLanguages();
   TestAchievementToast();
@@ -2167,9 +2326,12 @@ int main() {
   TestGraphicsCardStartup(sandbox);
   TestGraphicsCardBoundary();
   TestSettings(sandbox);
+  TestRemovedSdkOverlayBinds(sandbox);
   TestGameWindowFit(sandbox);
   TestPlayGateAndHotkeys(sandbox);
   TestGraphicsPageLimit(sandbox);
+  TestMultisamplingOnPixelShaderPaths(sandbox);
+  TestTextureFilteringDefault(sandbox);
   TestTabOrder(sandbox);
   TestFocusOrder(sandbox);
   TestPlayButton(sandbox);

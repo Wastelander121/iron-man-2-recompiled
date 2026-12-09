@@ -350,17 +350,21 @@ void TestPatchSeries() {
     EXPECT(linux_name == (row.platforms.size() == 1 && row.platforms.count("linux")));
     EXPECT(windows_name == (row.platforms.size() == 1 && row.platforms.count("windows")));
   }
-  size_t on_disk = 0;
+  size_t on_disk = 0, windows_only = 0, linux_only = 0;
   for (const auto& entry : fs::directory_iterator(patches)) {
     if (entry.path().extension() == ".patch") {
       ++on_disk;
       EXPECT(listed.count(entry.path().filename().string()) == 1);
+      const std::string name = entry.path().filename().string();
+      windows_only += name.ends_with(".windows.patch");
+      linux_only += name.ends_with(".linux.patch");
     }
   }
   EXPECT(on_disk == rows.size());
-  // The v0.13 stack: 118 patches, 100 that apply to Windows and 87 that apply to Linux.
-  EXPECT(windows == 100);
-  EXPECT(linux == 87);
+  // Totals come from the file names, so a new patch needs no edit here and a wrong platform column still fails.
+  EXPECT(windows_only > 0 && linux_only > 0 && on_disk > windows_only + linux_only);
+  EXPECT(windows == on_disk - linux_only);
+  EXPECT(linux == on_disk - windows_only);
 
   const std::string occlusion = ReadText(patches / "0192-vulkan-occlusion-query-end-pairing.linux.patch");
   const std::string constants = ReadText(patches / "0193-vulkan-unchanged-constant-writes.linux.patch");

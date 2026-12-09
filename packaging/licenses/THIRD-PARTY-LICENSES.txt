@@ -1869,3 +1869,16 @@ necessary.  Here is a sample; alter the names:
   Ty Coon, President of Vice
 
 That's all there is to it!
+
+
+========================================================================
+Application icon: Game Console Ecommerce
+========================================================================
+
+Source: SVG Repo, https://www.svgrepo.com/svg/425126/game-console-ecommerce
+Collection: Ecommerce Duotone Filled Icons
+License: CC0
+Modified to use the Iron Man 2 Recompiled launcher's PLAY button red and gold.
+The ICO and PNG icon files are renderings of the modified SVG.
+
+CC0 requires no attribution; the source is listed for reference.

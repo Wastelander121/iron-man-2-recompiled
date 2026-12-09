@@ -20,7 +20,7 @@
 
 - **Native static recompilation**: the game's own PowerPC code, recompiled to native x86-64. It is not an emulator.
 - **TRG launcher** that installs the game from your own disc image or extracted folder, with drag and drop.
-- **Graphics options**: Render resolution up to 7x, Internal render resolution, spatial upscaling (AMD FSR 1, AMD CAS and, on Direct3D 12, NVIDIA NIS) with Sharpness, multisampling and graphics card selection.
+- **Graphics options**: graphics card selection, Render resolution up to 4x, post-process anti-aliasing, multisampling and texture filtering.
 - **Display options**: display mode, window size, monitor, VSync, Letterbox or Stretch presentation, and an experimental Frame rate setting up to 240 FPS.
 - **PlayStation and Xbox controllers** through SDL, with no DS4Windows or Steam Input, and keyboard remapping.
 - **Offline achievements**: the game's 50 achievements (1000G) on a single local profile, with notifications and an in-game list on **F7**.
@@ -97,12 +97,12 @@ When monitors are connected or disconnected, or the resolution, scaling, desktop
 
 - **Graphics card** lists the available GPUs and remembers the chosen one by its identity, not its position in the list. If it is unavailable, the first one is used until it returns, and choices from earlier versions are converted. Identical cards are told apart by PCI location on Windows and by Vulkan device UUID on Linux; when the system does not report it, their order is used. If the hardware is moved and the other identical card takes the saved location, the swap is not noticed.
 - **Renderer**: Direct3D 12 on Windows and Vulkan on Linux. There is no renderer choice: with the ReXGlue SDK 0.10.0 runtime, Windows is built without Vulkan, and the Windows renderer under 0.13.1 has not been decided or validated yet.
-- **Render resolution**: 1x to 7x (the renderer's limit) of the game's internal 1280×720, separate from the window. Cards that support less show fewer options. A saved 8x from earlier versions is converted to the highest supported value.
-- **Internal render resolution**: 100% Native (the default), 75% Performance or 50% Low-end. Draws the host render targets at a fraction of the Render resolution to relieve weaker GPUs, without changing the window, the aspect ratio or Render resolution. Their visual quality has not been validated in gameplay.
-- **Upscaling**: **Off** (the default), **AMD FSR 1**, **AMD CAS** and, on Direct3D 12 only, **NVIDIA NIS**, applied by the presenter to the finished frame. **Sharpness** adjusts the chosen method; left untouched, the method's default applies. With an upscaler on, Internal render resolution is not used, so the picture is never scaled twice. Only the methods the installed runtime accepts are shown; if a saved method is unavailable, the game uses Off for that run, logs why and keeps the saved choice.
-- **Multisampling**: native 2× or 4× compatibility MSAA on the host render targets. When the card uses the ROV path (Direct3D 12) or FSI path (Vulkan), the choice is fixed and shown as information.
+- **Render resolution**: Original (1280×720), 2x, 3x or 4x of the game's internal picture, separate from the window. Cards that support less show fewer options. A picture larger than the window or screen is filtered down to fit it, so it shows no more detail than the window has pixels for; use a larger window or fullscreen to see more of it. A saved value above 4x from earlier versions is converted to the highest supported value. Fire, explosions, shots, thrusters, smoke and other particle effects are drawn at the render resolution too; this has not been validated visually yet.
+- **Anti-aliasing**: Off, FXAA or FXAA Extreme, applied to the finished frame.
+- **Multisampling**: 2× MSAA (the default) or 4× MSAA (Compatibility) for the host render targets. Try 4× only if 2× shows graphics problems. On the ROV path (Direct3D 12) or FSI path (Vulkan) the samples are fixed, and the launcher shows that instead of the choice.
+- **Texture filtering**: Game, Off, 2×, 4× (the default), 8× or 16× anisotropic filtering.
 
-Render resolution, Internal render resolution, Upscaling and Sharpness require restarting the game. DLSS and FSR 3.1 are not available: they need the game's motion vectors, depth, jitter and exposure, which have not been identified, and the NVIDIA SDK is not part of the project. There is no HDR either: the game draws in 8- and 10-bit SDR, and the port neither reads nor changes the system's HDR settings. None of the graphics options have been validated visually or measured in FPS. Technical details are in [docs/graphics.md](docs/graphics.md).
+Render resolution requires restarting the game. Settings for graphics options offered by earlier versions are removed from the settings file, which is backed up first, so the game uses the renderer's defaults. None of the graphics options have been validated visually or measured in FPS. Technical details are in [docs/graphics.md](docs/graphics.md).
 
 ### Gameplay
 
@@ -121,6 +121,7 @@ Skip intro, the window title and the frame counter have not been validated in ga
 - The game is single-player, so every connected controller and the keyboard drive player 1. Rumble goes only to the controller used last.
 - The game and the launcher ignore keyboard and controller input while their window is not focused. On Windows, the launcher falls back to XInput only when the runtime's SDL is unavailable. The mouse cursor hides when a controller is used and returns when the mouse moves.
 - The **Controls** page remaps the keyboard and warns when a key is already used by another action.
+- F3, F4 and Backtick do not open the runtime's developer overlays. Backtick can be assigned on the **Controls** page.
 - **Button prompts** (Auto, Xbox or PlayStation) changes the button names in the launcher pages and the achievements overlay; Auto follows the last controller used. The game's own button icons stay Xbox 360.
 - An optional `gamecontrollerdb.txt` adds SDL mappings for unrecognized controllers. It is looked up in `user_data`, then in the game folder; without it, SDL's built-in mappings apply, and nothing is downloaded. The `hid_mappings_file` option points to another file. An unrecognized controller is logged once with its name, GUID, VID/PID and the reason.
 
@@ -197,7 +198,7 @@ The recompiled C++ is generated from `default.xex` of your own disc. Set the pat
 - [docs/building.md](docs/building.md): build steps, codegen input, ReXGlue patch stacks and CPU requirements
 - [docs/testing.md](docs/testing.md): `tools\test.ps1` and every headless test group
 - [docs/release.md](docs/release.md): release packages for Windows and Linux
-- [docs/graphics.md](docs/graphics.md): renderer, upscaling, diagnostics and shader storage
+- [docs/graphics.md](docs/graphics.md): renderer, resolutions, diagnostics and shader storage
 - [docs/bug-reports.md](docs/bug-reports.md): the Bug Report service, Worker and dashboard
 - [docs/rexglue-v0.13-migration-ledger.md](docs/rexglue-v0.13-migration-ledger.md): the ReXGlue SDK v0.13.1 migration
 - [docs/bring-up.md](docs/bring-up.md): media evidence and the ported components

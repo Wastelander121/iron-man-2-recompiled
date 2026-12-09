@@ -17,7 +17,7 @@ class FrameSampler {
   static constexpr double kStallSeconds = 2.0;
 
   // True when this swap closes a sample.
-  bool Count(Clock::time_point now, uint32_t width, uint32_t height) {
+  bool Count(Clock::time_point now) {
     if (!start_) {
       start_ = now;
       return false;
@@ -28,7 +28,7 @@ class FrameSampler {
     if (elapsed < kSampleSeconds) {
       return false;
     }
-    stats_ = {frames_ / elapsed, elapsed * 1000.0 / frames_, total_, width, height};
+    stats_ = {frames_ / elapsed, elapsed * 1000.0 / frames_, total_};
     start_ = now;
     frames_ = 0;
     return true;

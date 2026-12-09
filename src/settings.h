@@ -16,7 +16,6 @@
 #include "graphics_adapters.h"
 #include "presentation_setting.h"
 #include "setting_access.h"
-#include "upscaling.h"
 #include "window_placement.h"
 
 namespace iron_man_2 {
@@ -40,7 +39,7 @@ inline std::filesystem::path PlayerSettingsPath(const std::filesystem::path& use
 }
 void LoadPlayerSettings(const std::filesystem::path& path);
 
-// Rewrites a settings file that still uses names from before ReXGlue v0.13 to the current names, keeping a .bak.
+// Rewrites old setting names and drops removed options in a settings file, keeping a .bak.
 void MigrateSettingNamesInFile(const std::filesystem::path& file);
 
 // Sets both gpu.resolution_scale axes from the port's Render resolution.
@@ -63,28 +62,14 @@ void ApplyGraphicsAdapter(const std::filesystem::path& player_file,
                           const std::function<std::vector<GraphicsAdapter>()>& list = CachedGraphicsAdapters);
 
 // Lowers a Render resolution the renderer or the Graphics card cannot draw. Call once the GPU plugin has registered
-// its settings. A saved value above the renderer's own limit is rewritten.
+// its settings. A saved value above the largest choice offered is rewritten.
 void ApplyResolutionLimit(const std::filesystem::path& player_file,
                           const std::function<std::vector<GraphicsAdapter>()>& list = CachedGraphicsAdapters);
-
-// Direct3D 12 draws a reduced Internal render resolution only on host render targets; picks them unless the player
-// set a path. Call with the player settings applied, before the graphics device is created.
-void ApplyInternalRenderPath();
-
-// What the runtime can run, from the values its present_effect accepts.
-UpscalerMask RuntimeUpscalers();
-
-// The saved Upscaling choice against the runtime: requested, effective and the reason they differ. Never rewrites the
-// saved value.
-UpscalerChoice ActiveUpscaler();
-
-// Sets present_effect and the method's sharpness for the Upscaling choice. Call with the player settings loaded, before
-// the presenter is created; Upscaling and its sharpness take effect at the next start.
-void ApplyUpscaler();
 
 // The render target path the renderer will use: "rtv", "rov" or "fsi", after the card's support is taken into account.
 std::string ActiveRenderTargetPath();
 std::string ActiveRenderTargetPath(const std::vector<GraphicsAdapter>& adapters);
+std::string RenderTargetPathFor(const std::vector<GraphicsAdapter>& adapters, int adapter_index);
 
 // Shrinks a windowed game's Window size that would not fit the display, without changing the saved choice.
 void FitGameWindow(const MonitorInfo& display);

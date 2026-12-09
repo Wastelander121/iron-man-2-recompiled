@@ -616,6 +616,35 @@ void TestSdkInputContract() {
   EXPECT(!focus.accepted());
 }
 
+void TestSdkDeveloperOverlayKeys() {
+  EXPECT(KeyboardBindingFor(ImGuiKey_GraveAccent, false, false, false) == "Backtick");
+  EXPECT(KeyboardBindingIsValid("Backtick"));
+  MapSettings settings;
+  ResetKeyboardDefaults(settings);
+  EXPECT(FindConflictingKeyboardAction(settings, "keybind_x", "Backtick") == nullptr);
+  settings.Set("keybind_x", "Backtick");
+  EXPECT(SavedKeyboardBinding(settings, Action("keybind_x")) == "Backtick");
+  for (const ImGuiKey key : {ImGuiKey_F2, ImGuiKey_F7, ImGuiKey_F11}) {
+    EXPECT(KeyboardBindingIsReserved(key));
+  }
+
+  const std::string ui = ReadText(fs::path(IM2_SDK_SOURCE_DIR) / "src/ui/ui_system.cpp");
+  for (const char* entry : {"{\"debug\", {}, nullptr}", "{\"console\", {}, nullptr}", "{\"settings\", {}, nullptr}",
+                            "{\"achievements\", {VirtualKey::kF7}, nullptr}"}) {
+    EXPECT(Has(ui, entry));
+  }
+  const std::string registry = ReadText(fs::path(IM2_SDK_SOURCE_DIR) / "src/ui/overlay/overlay_registry.cpp");
+  EXPECT(Has(registry, "if (config.default_key.key != VirtualKey::kNone) {"));
+
+  const fs::path patches(IM2_PATCH_DIR);
+  const std::string inventory = ReadText(patches / "patches.txt");
+  EXPECT(Has(inventory, "0222-ui-developer-overlays-without-hotkeys.patch"));
+  const std::string patch = ReadText(patches / "0222-ui-developer-overlays-without-hotkeys.patch");
+  EXPECT(Has(patch, "-    {\"debug\", {VirtualKey::kF3}, nullptr},") && Has(patch, "+    {\"debug\", {}, nullptr},"));
+  EXPECT(Has(patch, "-    {\"console\", {VirtualKey::kOem3}, nullptr},") && Has(patch, "+    {\"console\", {}, nullptr},"));
+  EXPECT(Has(patch, "-    {\"settings\", {VirtualKey::kF4}, nullptr},") && Has(patch, "+    {\"settings\", {}, nullptr},"));
+}
+
 void TestRuntimeSdlInstance() {
   const RuntimeSdl* runtime = GetRuntimeSdl();
   EXPECT(runtime != nullptr);
@@ -694,6 +723,7 @@ int main() {
                           {"launcher gamepad releases its keys", TestLauncherGamepadRelease},
                           {"optional gamecontrollerdb.txt and unrecognised devices", TestControllerDatabase},
                           {"SDK hid input system contract and the port's wiring", TestSdkInputContract},
+                          {"developer overlays have no hotkey, Backtick stays bindable", TestSdkDeveloperOverlayKeys},
                           {"launcher reads pads through the runtime's SDL instance", TestRuntimeSdlInstance},
                           {"host wiring and SDK patch", TestSourceIntegration}};
   for (const Group& group : groups) {

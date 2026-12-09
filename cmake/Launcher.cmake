@@ -136,6 +136,9 @@ target_compile_definitions(iron_man_2_launcher PRIVATE
     "IM2_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
     "IM2_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
     "IM2_TRG_VERSION=\"${_trg_version}\"")
+# DEBUG_SAULO: temporary automatic GPU diagnostics in non-Release builds.
+target_compile_definitions(iron_man_2_launcher PUBLIC
+    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_GPU_DIAGNOSTICS=1>)
 
 if(IM2_BUG_REPORT_URL)
     string(TOLOWER "${IM2_BUG_REPORT_URL}" _incident_url)

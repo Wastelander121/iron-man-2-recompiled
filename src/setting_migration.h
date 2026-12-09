@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <optional>
 #include <set>
@@ -11,10 +13,42 @@
 
 namespace iron_man_2 {
 
+// Graphics options the launcher no longer offers. A saved value would stay active with no control to change it, so the
+// line is dropped and the renderer's own default applies.
+inline constexpr std::array<std::string_view, 16> kRemovedGraphicsSettings = {
+    "iron_man_2_upscaler",
+    "iron_man_2.upscaler",
+    "iron_man_2_upscaler_sharpness",
+    "iron_man_2.upscaler_sharpness",
+    "internal_render_scale",
+    "gpu.xenos.internal_render_scale",
+    "present_effect",
+    "gpu.xenos.present_effect",
+    "present_cas_additional_sharpness",
+    "gpu.xenos.present_cas_additional_sharpness",
+    "present_fsr_sharpness_reduction",
+    "gpu.xenos.present_fsr_sharpness_reduction",
+    "present_nis_sharpness",
+    "gpu.xenos.present_nis_sharpness",
+    "present_fsr_max_upsampling_passes",
+    "gpu.xenos.present_fsr_max_upsampling_passes",
+};
+
+// ReXGlue's developer overlay hotkeys (F3 debug, Backtick console, F4 settings), under every name a file may hold. The
+// runtime registers those overlays without a hotkey, so a saved chord has nothing to rebind and the line is dropped.
+inline constexpr std::array<std::string_view, 9> kRemovedSdkBinds = {
+    "ui.bind.debug",      "ui.bind.console", "ui.bind.settings", "bind.debug", "bind.console", "bind.settings",
+    "bind_debug_overlay", "bind_console",    "bind_settings",
+};
+
 // The current name for a key a player or shipped file may still hold: the port's stored names, the names ReXGlue v0.13
 // renamed and the ones it retired. Empty means the setting no longer exists; nullopt means the key is current or unknown,
 // and unknown keys stay in the file untouched.
 inline std::optional<std::string> CurrentSettingName(std::string_view key) {
+  if (std::ranges::find(kRemovedGraphicsSettings, key) != kRemovedGraphicsSettings.end() ||
+      std::ranges::find(kRemovedSdkBinds, key) != kRemovedSdkBinds.end()) {
+    return std::string();
+  }
   if (const std::string_view retired = RetiredSettingTarget(key); !retired.empty()) {
     return std::string(retired);
   }

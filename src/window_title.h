@@ -5,13 +5,15 @@
 #include <string>
 
 #include "aspect_ratio.h"
-#include "internal_render_scale.h"
+#include "render_resolution.h"
 #include "window_host.h"
 
 namespace iron_man_2 {
 
-inline std::string RenderResolutionText(int scale, uint32_t guest_width, uint32_t guest_height) {
-  return std::to_string(guest_width * scale) + "x" + std::to_string(guest_height * scale);
+// The launcher's Render resolution: 2560x1440 at 2x.
+inline std::string RenderResolutionText(int resolution_scale) {
+  const int scale = SupportedResolutionScale(resolution_scale);
+  return std::to_string(kPresentedWidth * scale) + "x" + std::to_string(kPresentedHeight * scale);
 }
 
 // The game title, then the render resolution and the frame rate when they are shown, separated by " | ".
@@ -35,11 +37,10 @@ struct WindowTitleParts {
   int resolution_scale = 1;
 };
 
-inline std::string ComposeWindowTitle(const WindowTitleParts& parts, const GuestFrameStats& stats) {
+inline std::string ComposeWindowTitle(const WindowTitleParts& parts) {
   std::optional<std::string> resolution;
-  if (parts.show_resolution && stats.guest_width != 0 && stats.guest_height != 0) {
-    resolution = RenderResolutionText(SupportedResolutionScale(parts.resolution_scale), stats.guest_width,
-                                      stats.guest_height);
+  if (parts.show_resolution) {
+    resolution = RenderResolutionText(parts.resolution_scale);
   }
   return WindowTitleText(resolution, parts.show_frame_rate ? parts.measured_fps : std::nullopt);
 }

@@ -65,15 +65,17 @@ void TestNamesAreRenamed() {
   for (const char* current : {"app.cache_root = ", "app.user_root = ", "iron_man_2.language = ",
                               "iron_man_2.ui_language = ", "gpu.driver = ", "gpu.d3d12.adapter = ",
                               "apu.driver = ", "apu.max_queued_frames = ", "iron_man_2.resolution_scale = ",
-                              "gpu.xenos.internal_render_scale = ", "iron_man_2.frame_rate = ",
-                              "iron_man_2.upscaler = ", "iron_man_2.upscaler_sharpness = ",
-                              "gpu.xenos.present_fsr_sharpness_reduction = ", "gpu.xenos.native_2x_msaa = ",
+                              "iron_man_2.frame_rate = ",
+                              "gpu.xenos.native_2x_msaa = ",
                               "gpu.d3d12.render_target_path = ", "gpu.vsync = ", "hid.keybind_jump = ",
                               "hid.sdl.mappings_file = ", "iron_man_2.window_size_units = "}) {
     CHECK(Has(migrated, current));
   }
   CHECK(!Has(migrated, "\ncache_root = \"D:"));
   CHECK(!Has(migrated, "gpu_plugin"));
+  for (const char* removed : {"internal_render_scale", "upscaler", "present_fsr"}) {
+    CHECK(!Has(migrated, removed));
+  }
   CHECK(Has(migrated, "# Iron Man 2 Recompiled player settings\n"));
   CHECK(Has(migrated, "some_game_specific_key = 7\n"));
   CHECK(Has(migrated, "[extra]\ncache_root = \"stays under the table\"\n"));
@@ -114,12 +116,11 @@ void TestRegistryAcceptsStoredAndCurrentNames() {
   CHECK(im2_test::SetFlag("iron_man_2.resolution_scale", "1"));
   CHECK(im2_test::GetFlag("resolution_scale") == "1");
   CHECK(im2_test::SetFlag("iron_man_2_frame_rate", "60") && im2_test::GetFlag("iron_man_2.frame_rate") == "60");
-  CHECK(im2_test::SetFlag("iron_man_2_upscaler", "cas") && im2_test::GetFlag("iron_man_2.upscaler") == "cas");
   CHECK(im2_test::SetFlag("iron_man_2_window_size_units", "physical") &&
         im2_test::GetFlag("iron_man_2.window_size_units") == "physical");
   CHECK(iron_man_2::CanonicalSettingName("iron_man_2_window_size_units") == "iron_man_2.window_size_units");
   CHECK(iron_man_2::CanonicalSettingName("iron_man_2_relaunch_attempt") == "iron_man_2.relaunch_attempt");
-  CHECK(!im2_test::SetFlag("iron_man_2_upscaler_sharpness", "not-a-number"));
+  CHECK(!im2_test::HasFlag("iron_man_2_upscaler") && !im2_test::HasFlag("iron_man_2.upscaler"));
   CHECK(!im2_test::SetFlag("a_setting_nobody_registered", "1"));
   CHECK(iron_man_2::CanonicalSettingName("vsync") == "gpu.vsync");
   CHECK(iron_man_2::CanonicalSettingName("gpu.vsync") == "gpu.vsync");
@@ -144,6 +145,35 @@ void TestFileMigrationKeepsBackup() {
   CHECK(isolation::ReadText(file) == migrated);
   CHECK(!iron_man_2::MigratePlayerSettings(dir / "missing.toml", [](const std::string& text) { return text; }));
   CHECK(iron_man_2::CheckPlayerSettings(file).state == iron_man_2::SettingsFileState::kValid);
+}
+
+void TestRemovedSdkBindsAreDropped() {
+  const char kLegacyBinds[] =
+      "ui.bind.debug = \"F3\"\n"
+      "ui.bind.console = \"Backtick\"\n"
+      "ui.bind.settings = \"F4\"\n"
+      "bind.debug = \"F3\"\n"
+      "bind_debug_overlay = \"F3\"\n"
+      "bind_console = \"Backtick\"\n"
+      "bind_settings = \"F4\"\n"
+      "ui.bind.achievements = \"F7\"\n"
+      "keybind_a = \"Backtick\"\n"
+      "iron_man_2_show_frame_counter = true\n";
+  for (const std::string_view key : iron_man_2::kRemovedSdkBinds) {
+    CHECK(iron_man_2::CurrentSettingName(key) == std::optional<std::string>(std::string()));
+  }
+  CHECK(!iron_man_2::CurrentSettingName("ui.bind.achievements"));
+  const std::filesystem::path dir = g_sandbox.NewDir("settings_sdk_binds");
+  const std::filesystem::path file = dir / "iron_man_2.toml";
+  CHECK(g_sandbox.Write(file, kLegacyBinds));
+  CHECK(iron_man_2::MigratePlayerSettings(file, [](const std::string& text) { return iron_man_2::MigrateSettingNames(text); }));
+  const std::string migrated = isolation::ReadText(file);
+  CHECK(migrated ==
+        "ui.bind.achievements = \"F7\"\n"
+        "hid.keybind_a = \"Backtick\"\n"
+        "iron_man_2.show_frame_counter = true\n");
+  CHECK(isolation::ReadText(dir / "iron_man_2.toml.bak") == kLegacyBinds);
+  CHECK(iron_man_2::MigrateSettingNames(migrated) == migrated);
 }
 
 void TestDamagedFileIsRepairedNotLost() {
@@ -251,6 +281,7 @@ int main() {
   TestUnknownKeysAndFormatting();
   TestRegistryAcceptsStoredAndCurrentNames();
   TestFileMigrationKeepsBackup();
+  TestRemovedSdkBindsAreDropped();
   TestDamagedFileIsRepairedNotLost();
   TestSettingsInfrastructure();
   CHECK(g_sandbox.CleanupAll());

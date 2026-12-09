@@ -40,6 +40,9 @@ inline constexpr std::array<LauncherPageSpec, 8> kLauncherPages = {{
     {LauncherPage::kAbout, "About", "About this port, and where your files and settings live."},
 }};
 
+// Red and gold for what the player acts on; the status cards keep TRG's own colors.
+trg::Theme LauncherTheme();
+
 // ReXGlue sends Shift as a key without ImGuiMod_Shift, which Shift+Tab reads.
 void ForwardShiftModifier(ImGuiIO& io);
 

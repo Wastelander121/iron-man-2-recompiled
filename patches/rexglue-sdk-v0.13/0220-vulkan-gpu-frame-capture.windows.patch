@@ -1,0 +1,17 @@
+Vulkan resolves of the temporary frame capture, for the Windows Vulkan resolve path.
+
+Each resolve that writes memory counts toward the gameplay frame selection and is listed in captured frames. Vulkan
+captures no images yet. Pair of the Linux 0221.
+
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index ab45bb0..1ea05da 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1200,6 +1200,7 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+           command_processor_.SubmitBarriers(true);
+           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
+ 
++          NoteResolve(resolve_info, "compute");
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
+           written_address_out = resolve_info.copy_dest_extent_start;

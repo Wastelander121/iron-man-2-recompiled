@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "internal_render_scale.h"
+#include "render_resolution.h"
 
 namespace iron_man_2 {
 
