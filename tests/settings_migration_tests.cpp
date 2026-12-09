@@ -63,7 +63,7 @@ void TestNamesAreRenamed() {
   const std::string migrated = iron_man_2::MigrateSettingNames(kOldConfig);
   CHECK(migrated != kOldConfig);
   for (const char* current : {"app.cache_root = ", "app.user_root = ", "iron_man_2.language = ",
-                              "iron_man_2.ui_language = ", "gpu.driver = ", "gpu.d3d12.adapter = ",
+                              "gpu.driver = ", "gpu.d3d12.adapter = ",
                               "apu.driver = ", "apu.max_queued_frames = ", "iron_man_2.resolution_scale = ",
                               "iron_man_2.frame_rate = ",
                               "gpu.xenos.native_2x_msaa = ",
@@ -73,6 +73,7 @@ void TestNamesAreRenamed() {
   }
   CHECK(!Has(migrated, "\ncache_root = \"D:"));
   CHECK(!Has(migrated, "gpu_plugin"));
+  CHECK(!Has(migrated, "ui_language"));
   for (const char* removed : {"internal_render_scale", "upscaler", "present_fsr"}) {
     CHECK(!Has(migrated, removed));
   }
@@ -121,6 +122,8 @@ void TestRegistryAcceptsStoredAndCurrentNames() {
   CHECK(iron_man_2::CanonicalSettingName("iron_man_2_window_size_units") == "iron_man_2.window_size_units");
   CHECK(iron_man_2::CanonicalSettingName("iron_man_2_relaunch_attempt") == "iron_man_2.relaunch_attempt");
   CHECK(!im2_test::HasFlag("iron_man_2_upscaler") && !im2_test::HasFlag("iron_man_2.upscaler"));
+  CHECK(!im2_test::HasFlag("iron_man_2_ui_language") && !im2_test::HasFlag("iron_man_2.ui_language"));
+  CHECK(!im2_test::HasFlag("iron_man_2_button_prompts") && !im2_test::HasFlag("iron_man_2.button_prompts"));
   CHECK(!im2_test::SetFlag("a_setting_nobody_registered", "1"));
   CHECK(iron_man_2::CanonicalSettingName("vsync") == "gpu.vsync");
   CHECK(iron_man_2::CanonicalSettingName("gpu.vsync") == "gpu.vsync");

@@ -2,7 +2,7 @@
 param(
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics', 'ReXGlueSdkMigration' |
+        'All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'Localization', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics', 'ReXGlueSdkMigration' |
             Where-Object { $_ -like "$word*" }
     })]
     [string]$Group = 'All',
@@ -21,7 +21,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot -Parent
 $Results = [System.Collections.Generic.List[object]]::new()
-$ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics', 'ReXGlueSdkMigration')
+$ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'Localization', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics', 'ReXGlueSdkMigration')
 
 if ($Lote17_5) { $Group = 'ReXGlueSdkMigration' }
 if ($ListGroups) {
@@ -581,6 +581,7 @@ $CompiledGroups = @(
     @{ Groups = @('DisplayTiming'); Check = 'Frame pacing, presentation and display settings tests'; Target = 'iron_man_2_display_timing_group'; Label = '^display-timing$'; Runtime = $true }
     @{ Groups = @('InputController'); Check = 'Controls, keyboard remapping, controller database and cursor tests'; Target = 'iron_man_2_input_controller_group'; Label = '^input-controller$'; Runtime = $true }
     @{ Groups = @('LauncherParity'); Check = 'Launcher pages, settings, graphics card, Skip intro and in-game readouts'; Target = 'iron_man_2_launcher_parity_group'; Label = '^launcher-parity$'; Runtime = $true }
+    @{ Groups = @('Localization'); Check = 'One Language setting and its migration, Portuguese (Brazil) game text and achievement tables, translated string table package and the removed Aspect Ratio and Button prompts'; Target = 'iron_man_2_localization_group'; Label = '^localization$'; Runtime = $true }
     @{ Groups = @('LauncherRobustness'); Check = 'Launcher pacing, first frame, graphics detection and recovery, displays, placement, F11 and lifecycle'; Target = 'iron_man_2_launcher_robustness_group'; Label = '^launcher-robustness$'; Runtime = $true }
     @{ Groups = @('SavesProfilesAchievements'); Check = 'Saves, sign-in, profile settings, achievements, user_data migration and offline services'; Target = 'iron_man_2_saves_profiles_achievements_group'; Label = '^saves-profiles-achievements$'; Runtime = $true }
     @{ Groups = @('UpdaterHardening'); Check = 'Updater releases, checksums, downloads, ZIP safety, install transaction, recovery and helper'; Target = 'iron_man_2_updater_hardening_group'; Label = '^updater-hardening$'; Runtime = $true }
@@ -812,6 +813,21 @@ if ($Group -eq 'Sdk') {
     Invoke-Check 'SDK tree verification and reuse' { Test-SdkSetup }
     Invoke-Check 'SDK download gate' { Test-SdkDownloadGate }
     Invoke-Check 'SDK download failures' { Test-SdkDownload }
+}
+
+# The translation against the player's own installed English table; the game text itself is never in the repository.
+if ($Group -in 'All', 'Localization') {
+    $installedTables = @(@(Join-Path $Root 'game') + @(Get-ChildItem -LiteralPath (Join-Path $Root 'out/build') -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName 'game' }) | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'DVD_StringTables.pkg') -PathType Leaf })
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if ($installedTables -and $python) {
+        Invoke-Check 'Portuguese (Brazil) coverage and integrity against the installed game (tools/localization/ptbr.py)' {
+            $code = Invoke-Bounded $python.Source @('-I', '-X', 'utf8', (Join-Path $PSScriptRoot 'localization/ptbr.py'), 'coverage') $Root 120
+            if ($code) { throw "ptbr.py coverage exited with $code" }
+        }
+    } else {
+        Add-NotRun 'Portuguese (Brazil) coverage and integrity against the installed game (tools/localization/ptbr.py)' 'no installed game or no Python'
+    }
 }
 
 if ($Group -in 'All', 'Codegen') {

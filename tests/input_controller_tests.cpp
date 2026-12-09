@@ -211,17 +211,6 @@ void TestButtonPrompts() {
   static_assert(kSdlGamepadTypeNintendoSwitchJoyConRight == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT);
   static_assert(kSdlGamepadTypeGameCube == SDL_GAMEPAD_TYPE_GAMECUBE);
 
-  EXPECT(ParseButtonPromptPreference("auto") == ButtonPromptPreference::kAuto);
-  EXPECT(ParseButtonPromptPreference("Xbox") == ButtonPromptPreference::kXbox);
-  EXPECT(ParseButtonPromptPreference("PLAYSTATION") == ButtonPromptPreference::kPlayStation);
-  EXPECT(ParseButtonPromptPreference("ps") == ButtonPromptPreference::kPlayStation);
-  EXPECT(ParseButtonPromptPreference("") == ButtonPromptPreference::kAuto);
-  EXPECT(ParseButtonPromptPreference("nintendo") == ButtonPromptPreference::kAuto);
-  for (auto pref : {ButtonPromptPreference::kAuto, ButtonPromptPreference::kXbox, ButtonPromptPreference::kPlayStation}) {
-    EXPECT(ParseButtonPromptPreference(ButtonPromptPreferenceValue(pref)) == pref);
-  }
-  EXPECT(kButtonPromptsSetting == "iron_man_2_button_prompts");
-
   EXPECT(ControllerFamilyFromSdlType(SDL_GAMEPAD_TYPE_PS5) == ControllerFamily::kPlayStation);
   EXPECT(ControllerFamilyFromSdlType(SDL_GAMEPAD_TYPE_PS3) == ControllerFamily::kPlayStation);
   EXPECT(ControllerFamilyFromSdlType(SDL_GAMEPAD_TYPE_XBOXONE) == ControllerFamily::kXbox);
@@ -234,28 +223,15 @@ void TestButtonPrompts() {
   EXPECT(ControllerFamilyFromSdlType(SDL_GAMEPAD_TYPE_UNKNOWN, "Generic USB Pad") == ControllerFamily::kUnknown);
   EXPECT(ControllerFamilyFromSdlType(SDL_GAMEPAD_TYPE_STANDARD, "Generic USB Pad") == ControllerFamily::kGeneric);
 
-  ButtonPromptResolver resolver;
-  EXPECT(resolver.Resolve() == ButtonPromptStyle::kXbox);
-  resolver.NoteActiveController(ControllerFamily::kPlayStation);
-  EXPECT(resolver.Resolve() == ButtonPromptStyle::kPlayStation);
-  resolver.NoteActiveController(ControllerFamily::kUnknown);
-  EXPECT(resolver.Resolve() == ButtonPromptStyle::kPlayStation);
-  resolver.SetPreference(ButtonPromptPreference::kXbox);
-  EXPECT(resolver.Resolve() == ButtonPromptStyle::kXbox);
-
-  SetButtonPromptPreference(ButtonPromptPreference::kAuto);
+  // With no Button prompts option the names always follow the controller used last; idle input keeps them.
   NoteActiveControllerFamily(ControllerFamily::kXbox);
   EXPECT(CurrentButtonPromptStyle() == ButtonPromptStyle::kXbox);
   NoteActiveControllerFamily(ControllerFamily::kPlayStation);
   EXPECT(CurrentButtonPromptStyle() == ButtonPromptStyle::kPlayStation);
   NoteActiveControllerFamily(ControllerFamily::kUnknown);
   EXPECT(CurrentButtonPromptStyle() == ButtonPromptStyle::kPlayStation);
-  SetButtonPromptPreference(ButtonPromptPreference::kXbox);
+  NoteActiveControllerFamily(ControllerFamily::kGeneric);
   EXPECT(CurrentButtonPromptStyle() == ButtonPromptStyle::kXbox);
-  SetButtonPromptPreference(ButtonPromptPreference::kPlayStation);
-  NoteActiveControllerFamily(ControllerFamily::kXbox);
-  EXPECT(CurrentButtonPromptStyle() == ButtonPromptStyle::kPlayStation);
-  SetButtonPromptPreference(ButtonPromptPreference::kAuto);
   NoteActiveControllerFamily(ControllerFamily::kXbox);
 
   const ButtonPromptStyle ps = ButtonPromptStyle::kPlayStation;
@@ -677,10 +653,15 @@ void TestSourceIntegration() {
   EXPECT(Has(launcher, "gamepad_.Update(io, LocalInputAccepted());"));
   const std::string pages = ReadText(root / "src/launcher_pages.cpp");
   EXPECT(Has(pages, "FindConflictingKeyboardAction(ui.settings(), action.key, binding)"));
-  EXPECT(Has(pages, "kButtonPromptsSetting.data(), \"auto\""));
   const std::string settings = ReadText(root / "src/settings.cpp");
-  EXPECT(Has(settings, "std::string(kButtonPromptsSetting),"));
-  EXPECT(Has(settings, "ApplyButtonPrompts();"));
+  const std::string glyphs = ReadText(root / "src/controller_glyphs.h");
+  const std::string app_settings = ReadText(root / "src/app_settings.h");
+  for (const std::string* source : {&pages, &settings, &glyphs, &app_settings}) {
+    for (const char* removed :
+         {"Button prompts", "kButtonPromptsSetting", "ButtonPromptPreference", "iron_man_2_button_prompts"}) {
+      EXPECT(!Has(*source, removed));
+    }
+  }
   const std::string gamepad = ReadText(root / "src/imgui_gamepad.cpp");
   EXPECT(Has(gamepad, "if (!focused || !ProgramInForeground()) {"));
   EXPECT(Has(gamepad, "LoadConfiguredControllerDatabaseIntoSdlOnce();"));
@@ -717,7 +698,7 @@ int main() {
   };
   const Group groups[] = {{"keyboard remapping, invalid and duplicate bindings, reset", TestKeyboardRemapping},
                           {"keyboard bindings persisted through the runtime settings", TestKeyboardPersistence},
-                          {"Xbox and PlayStation button prompts", TestButtonPrompts},
+                          {"button names follow the controller in use", TestButtonPrompts},
                           {"smart cursor, overlays, focus and drift hysteresis", TestCursorAndActivity},
                           {"window focus, pad union and launcher stick", TestFocusAndNavigation},
                           {"launcher gamepad releases its keys", TestLauncherGamepadRelease},

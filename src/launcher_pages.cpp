@@ -19,6 +19,7 @@
 #include "frame_rate.h"
 #include "keybinds.h"
 #include "language.h"
+#include "localization/achievement_text.h"
 #include "localization/ui_text.h"
 #include "log_filter.h"
 #include "multisampling.h"
@@ -58,16 +59,6 @@ std::vector<trg::Option> RenderResolutionOptions(int max_scale) {
   return options;
 }
 
-std::vector<trg::Option> AspectRatioOptions() {
-  std::vector<trg::Option> options;
-  for (const AspectRatioInfo& info : kAspectRatios) {
-    if (info.supported) {
-      options.push_back({info.key, info.label});
-    }
-  }
-  return options;
-}
-
 std::vector<trg::Option> FrameRateOptions() {
   std::vector<trg::Option> options;
   for (const auto& [value, label] : FrameRateChoices()) {
@@ -103,37 +94,6 @@ AspectRatio SelectedAspectRatio(const trg::SettingsStore& settings) {
 
 bool WindowSizeFits(int width, int height, const MonitorInfo* monitor) {
   return !monitor || (width * monitor->scale < monitor->width && height * monitor->scale < monitor->height);
-}
-
-// Moves Window size to the new aspect ratio's default, unless the current size already belongs to it.
-void SelectWindowSizeForAspect(trg::SettingsStore& settings, const std::vector<MonitorInfo>& monitors) {
-  const AspectRatio aspect = SelectedAspectRatio(settings);
-  const int width = settings.GetInt("window_width", 0);
-  const int height = settings.GetInt("window_height", 0);
-  for (const WindowSize& size : kWindowSizes) {
-    if (size.aspect == aspect && size.width == width && size.height == height) {
-      return;
-    }
-  }
-  const AspectRatioInfo& info = InfoFor(aspect);
-  const MonitorInfo* monitor = SelectedMonitor(settings, monitors);
-  const WindowSize* chosen = nullptr;
-  for (const WindowSize& size : kWindowSizes) {
-    if (size.aspect != aspect || !WindowSizeFits(size.width, size.height, monitor)) {
-      continue;
-    }
-    if (size.width == info.default_width && size.height == info.default_height) {
-      chosen = &size;
-      break;
-    }
-    if (!chosen || size.width > chosen->width) {
-      chosen = &size;
-    }
-  }
-  if (chosen) {
-    settings.SetInt("window_width", chosen->width);
-    settings.SetInt("window_height", chosen->height);
-  }
 }
 
 // window_width/height are logical pixels; display scaling enlarges them.
@@ -190,16 +150,6 @@ void MonitorCombo(trg::SettingsStore& settings, const std::vector<MonitorInfo>& 
       }
     }
     ImGui::EndCombo();
-  }
-}
-
-void AspectRatioRow(trg::Ui& ui, const std::vector<MonitorInfo>& monitors) {
-  const std::vector<trg::Option> aspect_ratios = AspectRatioOptions();
-  if (aspect_ratios.size() == 1) {
-    ui.Info("Aspect Ratio", "16:9. True Ultrawide is not available yet.");
-  } else if (ui.Combo("Aspect Ratio", "Sets the game's target rendering format and the Window size choices.",
-                      "iron_man_2_aspect_ratio", "16:9", aspect_ratios)) {
-    SelectWindowSizeForAspect(ui.settings(), monitors);
   }
 }
 
@@ -384,7 +334,8 @@ void DrawAchievementsPage(trg::Ui& ui, bool installed, const std::vector<Achieve
   }
   DrawAchievementSummary(ui, Summarize(*entries));
   std::vector<trg::AchievementCard> cards;
-  for (const AchievementEntry& entry : *entries) {
+  for (const AchievementEntry& source : *entries) {
+    const AchievementEntry entry{localization::LocalizedAchievement(source.info), source.unlocked};
     trg::AchievementCard card;
     card.icon = icon(entry.info);
     card.title = entry.info.label;
@@ -440,7 +391,6 @@ void DrawDisplayPage(trg::Ui& ui, const std::vector<MonitorInfo>& monitors) {
   ui.Toggle("Display mode",
             "How the game starts. Borderless Fullscreen fills the monitor. F11 switches while playing.", "fullscreen",
             false, "Windowed", "Borderless Fullscreen");
-  AspectRatioRow(ui, monitors);
   ui.Row("Presentation", "How the picture fits a window or display of another shape. Letterbox keeps the game's "
                          "proportions with bars; Stretch fills the screen.");
   {
@@ -497,8 +447,6 @@ void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters,
 }
 
 void DrawGameplayPage(trg::Ui& ui) {
-  ui.Combo("Launcher language", nullptr, kUiLanguageSetting, kLanguageDefault,
-           {{"en", "English"}, {kPortugueseBrazilKey, "Portugu\xC3\xAAs Brasil"}});
   ui.Combo("Language", kLanguageHelp, kLanguageSetting, kLanguageDefault, LanguageOptions());
   ui.Toggle("Skip intro",
             "Skips the logo videos shown while the game starts. Story and gameplay videos still play.",
@@ -518,11 +466,6 @@ void DrawGameplayPage(trg::Ui& ui) {
 void DrawControlsPage(trg::Ui& ui) {
   ui.Info("Controller",
           "Automatic: Xbox controllers work without setup. In game, PlayStation and other SDL controllers work too.");
-  if (ui.Choice("Button prompts", "Button names shown on these pages. Auto follows the controller in use.",
-                kButtonPromptsSetting.data(), "auto",
-                {{"auto", "Auto"}, {"xbox", "Xbox"}, {"playstation", "PlayStation"}})) {
-    SetButtonPromptPreference(ParseButtonPromptPreference(ui.settings().Get(kButtonPromptsSetting.data())));
-  }
   ui.Toggle("Keyboard", "Use the keyboard for gameplay controls together with the controller.", "mnk_mode", true,
             "Off", "On");
   if (ui.ConfirmRow("Keyboard defaults", "Puts the keyboard controls back to their standard layout.",

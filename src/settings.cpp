@@ -18,7 +18,6 @@
 #include "trg/settings.h"
 
 #include "aspect_ratio.h"
-#include "controller_glyphs.h"
 #include "crash_report.h"
 #include "diagnostics.h"
 #include "dpi.h"
@@ -61,7 +60,6 @@ std::vector<std::string> GameSettingKeys() {
       kGraphicsAdapterSetting,
       "iron_man_2_aspect_ratio",
       kLanguageSetting,
-      kUiLanguageSetting,
       "resolution_scale",
       "swap_post_effect",
       "native_2x_msaa",
@@ -72,7 +70,6 @@ std::vector<std::string> GameSettingKeys() {
       "iron_man_2_achievement_notifications",
       "detailed_logging",
       "mnk_mode",
-      std::string(kButtonPromptsSetting),
   };
   for (std::string_view key : kVsyncOffSettings.subspan(1)) {
     keys.emplace_back(key);
@@ -320,7 +317,8 @@ void MigrateWindowSizeSetting(const std::filesystem::path& path) {
 }  // namespace
 
 void MigrateSettingNamesInFile(const std::filesystem::path& file) {
-  if (MigratePlayerSettings(file, [](const std::string& text) { return MigrateSettingNames(text); })) {
+  if (MigratePlayerSettings(file,
+                            [](const std::string& text) { return MigrateSettingNames(MigrateLanguageSettings(text)); })) {
     REXLOG_INFO("{} used old setting names or removed options; they were updated and the original is "
                 "kept as a .bak",
                 Utf8(file));
@@ -339,11 +337,6 @@ void LoadPlayerSettings(const std::filesystem::path& path) {
   MatchVsyncOffSettings(
       kVsyncOffSettings, SettingText(kTearingSetting), [](std::string_view key) { return SettingIsSet(key); },
       [](std::string_view key, std::string_view value) { SetSettingText(key, value); });
-  ApplyButtonPrompts();
-}
-
-void ApplyButtonPrompts() {
-  SetButtonPromptPreference(ParseButtonPromptPreference(Settings().button_prompts.Get()));
 }
 
 WindowPlacement SavedLauncherPlacement() {
@@ -499,13 +492,12 @@ void GameSettings::Apply() const {
   }
   ApplyResolutionScale();
   ApplyLanguage();
-  ApplyButtonPrompts();
 }
 
 void ApplyLanguage() {
   const LanguageSetting& language = LanguageFor(SettingText(kLanguageSetting));
   SetSettingText("kernel.user_language", std::to_string(language.xbox_language));
-  localization::SetActiveLanguage(SettingText(kUiLanguageSetting));
+  localization::SetActiveLanguage(language.key);
   REXLOG_INFO("Language: {} (user_language {})", language.label, language.xbox_language);
 }
 

@@ -422,6 +422,21 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E false)
     endif()
 
+    # Portuguese (Brazil): the one Language setting and its migration, the embedded game text and achievement tables,
+    # and the translated string table package, on synthetic packages in isolated folders.
+    if(IM2_TRG_TEST_INCLUDE)
+        add_executable(iron_man_2_localization_tests tests/localization_tests.cpp)
+        target_include_directories(iron_man_2_localization_tests PRIVATE src tests)
+        target_compile_definitions(iron_man_2_localization_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
+        target_link_libraries(iron_man_2_localization_tests PRIVATE iron_man_2_launcher Threads::Threads)
+        add_test(NAME iron_man_2_localization_tests COMMAND iron_man_2_localization_tests)
+        set_tests_properties(iron_man_2_localization_tests PROPERTIES LABELS "localization" TIMEOUT 60)
+    else()
+        add_custom_target(iron_man_2_localization_tests
+            COMMAND "${CMAKE_COMMAND}" -E echo "TRG Launcher headers not found; set IM2_TRG_LAUNCHER_DIR"
+            COMMAND "${CMAKE_COMMAND}" -E false)
+    endif()
+
     # The Bug Report client: package, privacy filter, crash dumps, My reports, task ownership, and the exchange with the
     # report service. The service tests talk to the Worker's own protocol code on the loopback interface (tools/test.ps1).
     if(IM2_TRG_TEST_INCLUDE)
@@ -641,7 +656,7 @@ if(BUILD_TESTING)
         target_link_libraries(iron_man_2_runtime_identity_tests PRIVATE iron_man_2_common_core im2::sdk)
         add_test(NAME iron_man_2_runtime_identity_tests COMMAND iron_man_2_runtime_identity_tests)
         set_tests_properties(iron_man_2_runtime_identity_tests PROPERTIES
-            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;linux-vulkan-parity;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback;build-test-release-hardening;advanced-graphics" TIMEOUT 60)
+            LABELS "offline-save;runtime-memory;gpu-stability;audio-xma;crash-diagnostics;cpu-runtime;gpu-performance;linux-vulkan-parity;display-timing;input-controller;launcher-parity;launcher-robustness;saves-profiles-achievements;updater-hardening;bug-report-feedback;build-test-release-hardening;advanced-graphics;localization" TIMEOUT 60)
     endif()
 
     # One aggregate per tools/test.ps1 group, so the script never lists test executables itself.
@@ -676,6 +691,7 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_launcher_parity_group iron_man_2_launcher_parity_tests
         iron_man_2_skip_intro_fixture_tests)
     im2_add_test_group(iron_man_2_launcher_robustness_group iron_man_2_launcher_robustness_tests)
+    im2_add_test_group(iron_man_2_localization_group iron_man_2_localization_tests)
     im2_add_test_group(iron_man_2_updater_hardening_group ${_updater_hardening_tests})
     im2_add_test_group(iron_man_2_bug_report_feedback_group ${_bug_report_feedback_tests})
     im2_add_test_group(iron_man_2_build_test_release_hardening_group iron_man_2_build_release_hardening_tests

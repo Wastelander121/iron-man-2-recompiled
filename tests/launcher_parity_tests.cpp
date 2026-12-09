@@ -123,10 +123,10 @@ std::vector<std::string> WatchedKeys() {
   std::vector<std::string> keys = {kGraphicsAdapterSetting, "monitor", "window_width", "window_height", "fullscreen",
                                    "iron_man_2_aspect_ratio", std::string(kLetterboxSetting),
                                    std::string(kFrameRateSetting), "resolution_scale",
-                                   "swap_post_effect", "native_2x_msaa", "anisotropic_override", kUiLanguageSetting,
-                                   kLanguageSetting, std::string(kSkipIntroSetting), "iron_man_2_show_fps",
+                                   "swap_post_effect", "native_2x_msaa", "anisotropic_override", kLanguageSetting,
+                                   std::string(kSkipIntroSetting), "iron_man_2_show_fps",
                                    "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
-                                   "iron_man_2_achievement_notifications", std::string(kButtonPromptsSetting), "mnk_mode", "detailed_logging",
+                                   "iron_man_2_achievement_notifications", "mnk_mode", "detailed_logging",
                                    "iron_man_2_launcher"};
   for (std::string_view key : kVsyncOffSettings) {
     keys.emplace_back(key);
@@ -239,7 +239,7 @@ class Fixture {
   Fixture& operator=(const Fixture&) = delete;
 
   void Frame() {
-    localization::SetActiveLanguage(settings.Get(kUiLanguageSetting, kLanguageDefault));
+    localization::SetActiveLanguage(settings.Get(kLanguageSetting, kLanguageDefault));
     ImGui::NewFrame();
     ForwardShiftModifier(ImGui::GetIO());
     const trg::Result result = launcher->Frame();
@@ -779,7 +779,7 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
   {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Gameplay");
-    EXPECT(Changed(walk, {kUiLanguageSetting, kLanguageSetting, kSkipIntroSetting, "iron_man_2_show_fps",
+    EXPECT(Changed(walk, {kLanguageSetting, kSkipIntroSetting, "iron_man_2_show_fps",
                           "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
                           "iron_man_2_achievement_notifications"}));
     EXPECT(walk.hidden == 0);
@@ -787,7 +787,7 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
   {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Controls");
-    EXPECT(Changed(walk, {kButtonPromptsSetting, "mnk_mode", kKeyboardActions[0].key}));
+    EXPECT(Changed(walk, {"mnk_mode", kKeyboardActions[0].key}));
     EXPECT(walk.captures >= int(std::size(kKeyboardActions)));
     EXPECT(walk.popups >= 1);
     EXPECT(walk.hidden == 0);
@@ -1489,8 +1489,8 @@ void TestLocalization(isolation::TestSandbox& sandbox) {
     EXPECT(!joined);
   }
   g_translated.clear();
-  const Folders folders = MakeFolders(sandbox, "iron_man_2_ui_language = \"pt-BR\"\n");
-  im2_test::SetFlag(kUiLanguageSetting, kPortugueseBrazilKey);
+  const Folders folders = MakeFolders(sandbox, "iron_man_2_language = \"pt-BR\"\n");
+  im2_test::SetFlag(kLanguageSetting, kPortugueseBrazilKey);
   {
     Fixture fixture(folders);
     for (const LauncherPageSpec& spec : kLauncherPages) {
@@ -1527,6 +1527,11 @@ void TestLocalization(isolation::TestSandbox& sandbox) {
   }
   localization::SetActiveLanguage(kLanguageDefault);
   EXPECT(g_translated.size() > 80);
+  for (const char* removed : {"Aspect Ratio", "16:9. True Ultrawide is not available yet.", "Launcher language",
+                              "Button prompts", "Button names shown on these pages. Auto follows the controller in use."}) {
+    EXPECT(!g_translated.count(removed));
+  }
+  EXPECT(g_translated.count("Language") && g_translated.count("Presentation") && g_translated.count("Display mode"));
   for (const std::string& text : g_translated) {
     const bool known = translated_rows.count(text) || translations.count(text) || NeedsNoTranslation(text);
     if (!known) {
@@ -1542,7 +1547,32 @@ void TestLocalization(isolation::TestSandbox& sandbox) {
     }
     EXPECT(translated_rows.count(text));
   }
-  im2_test::ResetFlag(kUiLanguageSetting);
+  im2_test::ResetFlag(kLanguageSetting);
+}
+
+// Choosing a language switches the launcher at once, on the same page, without saving or losing other choices.
+void TestLanguageSwitch(isolation::TestSandbox& sandbox) {
+  std::printf("the Language choice switches the launcher at once\n");
+  const Folders folders = MakeFolders(sandbox, "");
+  Fixture fixture(folders);
+  fixture.Show("Gameplay");
+  EXPECT(fixture.settings.Get(kLanguageSetting, kLanguageDefault) == kLanguageDefault);
+  EXPECT(!localization::PortugueseBrazilSelected());
+  fixture.settings.Set("iron_man_2_show_fps", "false");
+  const int saves = fixture.saves;
+  fixture.settings.Set(kLanguageSetting, kPortugueseBrazilKey);
+  fixture.Frames(2);
+  EXPECT(localization::PortugueseBrazilSelected());
+  EXPECT(std::string_view(Tr("Skip intro")) != "Skip intro");
+  EXPECT(fixture.settings.Get("iron_man_2_show_fps") == "false");
+  EXPECT(fixture.saves == saves);
+  for (const char* other : {"fr", "de", "it", "es", "en"}) {
+    fixture.settings.Set(kLanguageSetting, other);
+    fixture.Frames(2);
+    EXPECT(!localization::PortugueseBrazilSelected());
+  }
+  EXPECT(fixture.settings.Get("iron_man_2_show_fps") == "false");
+  localization::SetActiveLanguage(kLanguageDefault);
 }
 
 void TestSettings(isolation::TestSandbox& sandbox) {
@@ -2179,13 +2209,23 @@ void TestGraphicsPageLimit(isolation::TestSandbox& sandbox) {
 }
 
 void TestLanguages() {
-  std::printf("game languages on the disc\n");
-  const std::pair<const char*, uint32_t> disc[] = {{"en", 1}, {"fr", 4}, {"de", 3}, {"it", 6}, {"es", 5}};
-  EXPECT(kLanguages.size() == std::size(disc));
-  for (const auto& [key, id] : disc) {
-    EXPECT(LanguageFor(key).xbox_language == id);
+  std::printf("one Language: order, default and the English game under Portuguese (Brazil)\n");
+  const std::pair<const char*, uint32_t> order[] = {{"en", 1}, {"pt-BR", 1}, {"fr", 4}, {"de", 3}, {"it", 6}, {"es", 5}};
+  EXPECT(kLanguages.size() == std::size(order));
+  for (size_t i = 0; i < std::size(order); ++i) {
+    EXPECT(std::string_view(kLanguages[i].key) == order[i].first);
+    EXPECT(LanguageFor(order[i].first).xbox_language == order[i].second);
   }
-  EXPECT(LanguageFor("pt-BR").xbox_language == 1 && LanguageFor("").xbox_language == 1);
+  EXPECT(std::string_view(kLanguages[1].label) == "Portugu\xC3\xAAs (Brasil)");
+  EXPECT(std::string_view(kLanguageDefault) == "en" && std::string_view(LanguageFor("").key) == "en");
+  EXPECT(std::string_view(LanguageFor("klingon").key) == "en");
+  // The launcher follows the one setting while it changes: Portuguese (Brazil), then any other language is English.
+  for (const auto& [key, id] : order) {
+    localization::SetActiveLanguage(key);
+    EXPECT(localization::PortugueseBrazilSelected() == (std::string_view(key) == kPortugueseBrazilKey));
+    EXPECT((std::string_view(Tr("Skip intro")) == "Skip intro") == (std::string_view(key) != kPortugueseBrazilKey));
+  }
+  localization::SetActiveLanguage(kLanguageDefault);
 }
 
 void TestAchievementToast() {
@@ -2345,6 +2385,7 @@ int main() {
   TestAboutLinks(sandbox);
   TestSizes(sandbox);
   TestLocalization(sandbox);
+  TestLanguageSwitch(sandbox);
   TestPlayRelaunchAndWindowMigration(sandbox);
   EXPECT(sandbox.CleanupAll());
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -13,6 +13,7 @@
 
 #include "controller_glyphs.h"
 #include "launcher.h"
+#include "localization/achievement_text.h"
 #include "localization/ui_text.h"
 #include "overlay_close_button.h"
 #include "overlay_rules.h"
@@ -102,9 +103,9 @@ void DrawRow(const RowStyle& style, UiTexture* icon, const AchievementEntry& ent
   ImGui::SameLine();
   ImGui::TextColored(style.badge_gamerscore, "%dG", static_cast<int>(a.gamerscore));
   ImGui::SameLine();
-  ImGui::TextColored(title_color, "%s", Tr(a.label).c_str());
+  ImGui::TextColored(title_color, "%s", a.label.c_str());
   ImGui::PushStyleColor(ImGuiCol_Text, unlocked ? style.unlocked_desc : style.locked_desc);
-  ImGui::TextWrapped("%s", Tr(description).c_str());
+  ImGui::TextWrapped("%s", description.c_str());
   ImGui::PopStyleColor();
   ImGui::EndGroup();
 
@@ -174,7 +175,8 @@ void AchievementsOverlay::DrawContent(ImGuiIO& io) {
     }
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
     for (const AchievementEntry& entry : achievements) {
-      DrawRow(style, icon_cache_.GetIcon(entry.info), entry, draw_list);
+      DrawRow(style, icon_cache_.GetIcon(entry.info), {localization::LocalizedAchievement(entry.info), entry.unlocked},
+              draw_list);
     }
     ImGui::EndChild();
 

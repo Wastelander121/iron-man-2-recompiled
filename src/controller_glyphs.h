@@ -9,14 +9,6 @@
 
 namespace iron_man_2 {
 
-inline constexpr std::string_view kButtonPromptsSetting = "iron_man_2_button_prompts";
-
-enum class ButtonPromptPreference : uint8_t {
-  kAuto = 0,
-  kXbox = 1,
-  kPlayStation = 2,
-};
-
 enum class ButtonPromptStyle : uint8_t {
   kXbox = 0,
   kPlayStation = 1,
@@ -50,29 +42,6 @@ inline std::string LowerAscii(std::string_view text) {
     out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   }
   return out;
-}
-
-inline ButtonPromptPreference ParseButtonPromptPreference(std::string_view value) {
-  const std::string lower = LowerAscii(value);
-  if (lower == "xbox") {
-    return ButtonPromptPreference::kXbox;
-  }
-  if (lower == "playstation" || lower == "ps") {
-    return ButtonPromptPreference::kPlayStation;
-  }
-  return ButtonPromptPreference::kAuto;
-}
-
-inline const char* ButtonPromptPreferenceValue(ButtonPromptPreference pref) {
-  switch (pref) {
-    case ButtonPromptPreference::kXbox:
-      return "xbox";
-    case ButtonPromptPreference::kPlayStation:
-      return "playstation";
-    case ButtonPromptPreference::kAuto:
-    default:
-      return "auto";
-  }
 }
 
 inline ControllerFamily ControllerFamilyFromSdlType(int sdl_gamepad_type, std::string_view fallback_name = {}) {
@@ -112,35 +81,6 @@ inline ControllerFamily ControllerFamilyFromSdlType(int sdl_gamepad_type, std::s
 inline ButtonPromptStyle StyleForControllerFamily(ControllerFamily family) {
   return family == ControllerFamily::kPlayStation ? ButtonPromptStyle::kPlayStation : ButtonPromptStyle::kXbox;
 }
-
-class ButtonPromptResolver {
- public:
-  void SetPreference(ButtonPromptPreference pref) { preference_ = pref; }
-  ButtonPromptPreference preference() const { return preference_; }
-
-  // Only meaningful controller activity should call this; idle drift or hotplug must not override manual settings.
-  void NoteActiveController(ControllerFamily family) {
-    if (family != ControllerFamily::kUnknown) {
-      active_style_ = StyleForControllerFamily(family);
-    }
-  }
-
-  ButtonPromptStyle Resolve() const {
-    switch (preference_) {
-      case ButtonPromptPreference::kXbox:
-        return ButtonPromptStyle::kXbox;
-      case ButtonPromptPreference::kPlayStation:
-        return ButtonPromptStyle::kPlayStation;
-      case ButtonPromptPreference::kAuto:
-      default:
-        return active_style_;
-    }
-  }
-
- private:
-  ButtonPromptPreference preference_ = ButtonPromptPreference::kAuto;
-  ButtonPromptStyle active_style_ = ButtonPromptStyle::kXbox;
-};
 
 enum class PromptButton {
   kA,
@@ -220,13 +160,8 @@ inline const char* PromptButtonLabel(PromptButton button, ButtonPromptStyle styl
   return "";
 }
 
-// Process-local state shared by the launcher and runtime overlays.
+// Process-local state shared by the launcher and runtime overlays: prompts follow the controller used last.
 namespace button_prompts_detail {
-
-inline std::atomic<uint8_t>& GlobalPreference() {
-  static std::atomic<uint8_t> pref{static_cast<uint8_t>(ButtonPromptPreference::kAuto)};
-  return pref;
-}
 
 inline std::atomic<uint8_t>& GlobalActiveStyle() {
   static std::atomic<uint8_t> style{static_cast<uint8_t>(ButtonPromptStyle::kXbox)};
@@ -235,15 +170,7 @@ inline std::atomic<uint8_t>& GlobalActiveStyle() {
 
 }  // namespace button_prompts_detail
 
-inline void SetButtonPromptPreference(ButtonPromptPreference pref) {
-  button_prompts_detail::GlobalPreference().store(static_cast<uint8_t>(pref), std::memory_order_relaxed);
-}
-
-inline ButtonPromptPreference GetButtonPromptPreference() {
-  return static_cast<ButtonPromptPreference>(
-      button_prompts_detail::GlobalPreference().load(std::memory_order_relaxed));
-}
-
+// Only meaningful controller activity should call this; idle drift or hotplug must not change the prompts.
 inline void NoteActiveControllerFamily(ControllerFamily family) {
   if (family != ControllerFamily::kUnknown) {
     button_prompts_detail::GlobalActiveStyle().store(static_cast<uint8_t>(StyleForControllerFamily(family)),
@@ -252,16 +179,7 @@ inline void NoteActiveControllerFamily(ControllerFamily family) {
 }
 
 inline ButtonPromptStyle CurrentButtonPromptStyle() {
-  switch (GetButtonPromptPreference()) {
-    case ButtonPromptPreference::kXbox:
-      return ButtonPromptStyle::kXbox;
-    case ButtonPromptPreference::kPlayStation:
-      return ButtonPromptStyle::kPlayStation;
-    case ButtonPromptPreference::kAuto:
-    default:
-      return static_cast<ButtonPromptStyle>(
-          button_prompts_detail::GlobalActiveStyle().load(std::memory_order_relaxed));
-  }
+  return static_cast<ButtonPromptStyle>(button_prompts_detail::GlobalActiveStyle().load(std::memory_order_relaxed));
 }
 
 }  // namespace iron_man_2

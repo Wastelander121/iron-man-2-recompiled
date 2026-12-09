@@ -25,8 +25,8 @@ class IronMan2Settings : public rex::SettingOwner {
               "Show a notice when an achievement unlocks (F7 lists the achievements while playing)");
   REX_SETTING(bool, detailed_logging, true, "Write diagnostics to the log; off keeps startup, status, warnings and errors");
   REX_SETTING(std::string, aspect_ratio, "16:9", "Aspect ratio: only 16:9 is available, any other value is read as 16:9");
-  REX_SETTING(std::string, language, "en", "Game language, applied at startup");
-  REX_SETTING(std::string, ui_language, "en", "Launcher language");
+  REX_SETTING(std::string, language, "en",
+              "Language of the launcher and the game: en, pt-BR (this port's translation), fr, de, it or es");
   REX_SETTING(std::string, graphics_adapter, "auto",
               "Graphics card: auto, or the index gpu.d3d12.adapter (Windows) or gpu.vulkan.device (Linux) takes");
   // Up to 8 so a value saved by an earlier version loads and is lowered instead of being refused.
@@ -45,8 +45,6 @@ class IronMan2Settings : public rex::SettingOwner {
   REX_SETTING(std::string, window_size_units, "",
               "Units of ui.window_width and ui.window_height: physical, or empty for the old logical pixels that the "
               "next start converts");
-  REX_SETTING(std::string, button_prompts, "auto", "Controller button names in the launcher and overlays",
-              rex::Allowed("auto", "xbox", "playstation"));
 };
 
 // The one instance. The app registers it with the registry in OnConfigure and unregisters it on release.

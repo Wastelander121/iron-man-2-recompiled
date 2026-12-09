@@ -75,6 +75,18 @@ add_custom_command(OUTPUT "${_icon_code}"
     DEPENDS "${_icon_list}" ${_icons} "${PROJECT_SOURCE_DIR}/src/embed_files.cmake"
     VERBATIM)
 
+set(_localization_files
+    "${PROJECT_SOURCE_DIR}/localization/pt-BR/sheets/strings.json"
+    "${PROJECT_SOURCE_DIR}/localization/pt-BR/achievements.tsv")
+set(_localization_list "${CMAKE_CURRENT_BINARY_DIR}/generated/localization_files.txt")
+set(_localization_code "${CMAKE_CURRENT_BINARY_DIR}/generated/localization_data.cpp")
+file(CONFIGURE OUTPUT "${_localization_list}" CONTENT "${_localization_files}")
+add_custom_command(OUTPUT "${_localization_code}"
+    COMMAND "${CMAKE_COMMAND}" "-DINPUT_LIST=${_localization_list}" "-DOUTPUT=${_localization_code}"
+        -DSYMBOL=kLocalizationFiles -P "${PROJECT_SOURCE_DIR}/src/embed_files.cmake"
+    DEPENDS "${_localization_list}" ${_localization_files} "${PROJECT_SOURCE_DIR}/src/embed_files.cmake"
+    VERBATIM)
+
 add_library(iron_man_2_launcher STATIC
     src/achievements_overlay.cpp
     src/achievement_toast_settings.cpp
@@ -94,6 +106,8 @@ add_library(iron_man_2_launcher STATIC
     src/launcher_pacing.cpp
     src/launcher_pages.cpp
     src/legacy_settings.cpp
+    src/localization/achievement_text.cpp
+    src/localization/game_text.cpp
     src/localization/pt_br_ui_text.cpp
     src/localization/ui_text.cpp
     src/modal_dialog.cpp
@@ -122,7 +136,8 @@ add_library(iron_man_2_launcher STATIC
     src/updater/version.cpp
     src/user_data.cpp
     src/window_host.cpp
-    "${_icon_code}")
+    "${_icon_code}"
+    "${_localization_code}")
 target_include_directories(iron_man_2_launcher PUBLIC src)
 target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_common_logging iron_man_2_common_core iron_man_2_frame_rate
     iron_man_2_ultrawide_diagnostics iron_man_2_skip_intro iron_man_2_installer iron_man_2_lzx im2::sdk trg::launcher)

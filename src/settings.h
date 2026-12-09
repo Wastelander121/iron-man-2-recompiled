@@ -48,8 +48,6 @@ void ApplyResolutionScale();
 // Sets the game's system language and the launcher's display language.
 void ApplyLanguage();
 
-void ApplyButtonPrompts();
-
 inline constexpr char kGraphicsAdapterSetting[] = "iron_man_2_graphics_adapter";
 
 // Clears the saved Graphics card in the player file and nothing else. False when none was saved or it cannot be

@@ -28,7 +28,7 @@
 - **Diagnostics**: one log per session, crash reports, minidumps and freeze reports on Windows.
 - **Bug Report page** with a preview of exactly what is sent.
 - **Self-updater** for the stable channel, SHA-256 verified.
-- **Launcher languages**: English and Brazilian Portuguese.
+- **Brazilian Portuguese translation**: this port's own translation of the game's text, subtitles, achievements and launcher, applied at runtime over the English game. See [Languages](#languages).
 
 ## What you need
 
@@ -87,7 +87,7 @@ Launcher navigation has been tested headlessly; its appearance has not yet been 
 ### Display
 
 - **Display mode**, **Window size**, **Monitor** and **VSync**. A window that does not fit the desktop, for example with 150% display scaling, is reduced when the game opens, without changing the saved choice.
-- **Presentation**: **Letterbox** (the default, keeps 16:9 with bars on 4:3, 16:10, 21:9 and 32:9 screens) or **Stretch** (fills the screen). The game renders in 16:9 only: True Ultrawide is not available yet, and Stretch distorts the picture.
+- **Presentation**: **Letterbox** (the default, keeps 16:9 with bars on 4:3, 16:10, 21:9 and 32:9 screens) or **Stretch** (fills the screen). The game renders in 16:9 only, and Stretch distorts the picture.
 - **VSync On** waits for the monitor. On Linux it limits Vulkan to FIFO mode, including with settings saved by earlier versions. The console vblank stays at 60 Hz regardless of the monitor and VSync.
 - **Frame rate (experimental)**: 30 (Original, the default), 60, 90, 120, 144, 165 or 240. The game derives each update step from the measured frame time, so simulation speed does not depend on the frame rate between 25 and 240 FPS. Below 25 FPS the game caps the step at 40 ms and slows down, as on the console. 60 presents one frame per vblank; 90 to 240 present immediately and are limited by the launcher. With VSync On, the monitor limits what is shown. Rates above 30 have not been validated in gameplay: animations, physics, effects and cutscenes may behave differently.
 
@@ -106,8 +106,7 @@ Render resolution requires restarting the game. Settings for graphics options of
 
 ### Gameplay
 
-- **Launcher language**: English or Português Brasil.
-- **Language**: the game language among those on the disc (English, French, German, Spanish and Italian).
+- **Language**: English (the default), Português (Brasil), French, German, Italian or Spanish, for both the launcher and the game. The launcher switches as soon as it is chosen; the game uses it from the next start. See [Languages](#languages).
 - **Skip intro** (off by default): skips only the startup logos (SEGA, CRIWARE, Havok and Marvel). Cutscenes, menus and gameplay videos still play.
 - **Frame rate in title** (on by default) and **Render resolution in title** (off by default) show the game's measured FPS and the render resolution in the window title.
 - **Frame counter** shows the FPS in a screen corner and is toggled with **F2**.
@@ -122,14 +121,14 @@ Skip intro, the window title and the frame counter have not been validated in ga
 - The game and the launcher ignore keyboard and controller input while their window is not focused. On Windows, the launcher falls back to XInput only when the runtime's SDL is unavailable. The mouse cursor hides when a controller is used and returns when the mouse moves.
 - The **Controls** page remaps the keyboard and warns when a key is already used by another action.
 - F3, F4 and Backtick do not open the runtime's developer overlays. Backtick can be assigned on the **Controls** page.
-- **Button prompts** (Auto, Xbox or PlayStation) changes the button names in the launcher pages and the achievements overlay; Auto follows the last controller used. The game's own button icons stay Xbox 360.
+- Button names in the launcher pages and the achievements overlay follow the last controller used. The game's own button icons stay Xbox 360.
 - An optional `gamecontrollerdb.txt` adds SDL mappings for unrecognized controllers. It is looked up in `user_data`, then in the game folder; without it, SDL's built-in mappings apply, and nothing is downloaded. The `hid_mappings_file` option points to another file. An unrecognized controller is logged once with its name, GUID, VID/PID and the reason.
 
 PlayStation controllers in the launcher, several controllers at once and rumble with more than one controller have only been tested with virtual devices and simulated drivers; they have not yet been validated with physical controllers or in gameplay.
 
 ### Achievements
 
-The game uses a single local profile, already signed in, for player 1. There is no Xbox Live, online leaderboards or Marketplace. Achievements come from the game's own data (50 achievements, 1000G) and are stored in `user_data/achievements`. The **Achievements** page shows each icon, name, description, points, state and the progress (count and percentage) in the language chosen in **Language**; a secret achievement's description stays hidden until it unlocks. **F7** opens the achievement list in game (**B**, **Esc** or **F7** closes it; the game receives no input while it is open).
+The game uses a single local profile, already signed in, for player 1. There is no Xbox Live, online leaderboards or Marketplace. Achievements come from the game's own data (50 achievements, 1000G) and are stored in `user_data/achievements`. The **Achievements** page shows each icon, name, description, points, state and the progress (count and percentage), with names and descriptions in Brazilian Portuguese when **Language** is Português (Brasil); a secret achievement's description stays hidden until it unlocks. **F7** opens the achievement list in game (**B**, **Esc** or **F7** closes it; the game receives no input while it is open).
 
 The migration, saves, profile and achievements have been tested headlessly; the notification, the F7 list and unlocking in gameplay have not yet been validated on screen.
 
@@ -151,6 +150,18 @@ The launcher draws at up to 60 frames per second, drops to 20 after 10 seconds w
 Graphics cards are detected in the background (on Windows from program start). Meanwhile the Graphics page shows **Detecting graphics cards...** and Play waits, and the last list found is kept if a new detection fails. Connecting or disconnecting monitors also detects the cards again; a card connected without a monitor only appears after reopening the launcher.
 
 If graphics fail to start, the message says what failed (GPU plugin, graphics card or renderer) and where the log is. When a card was chosen, it asks whether to clear only that choice (the default is **No**), and the next start uses the first compatible card on Windows or the system's default Vulkan card on Linux. Saves, achievements, installed files and other settings are kept. This behavior has been tested headlessly and has not yet been validated on screen.
+
+## Languages
+
+**Português (Brasil)** is this port's own Brazilian Portuguese translation; the disc has no Portuguese. With it selected:
+
+- the launcher is in Portuguese;
+- the game runs in English and its text table (menus, objectives, subtitles and other on-screen text: 1,415 distinct texts) is replaced by the translation when the game starts. The voices stay in the original English; there is no dubbing;
+- the names and descriptions of the 50 achievements are translated in the launcher, the notifications and the **F7** list. Their IDs, points, icons and progress do not change.
+
+The translation is applied in memory and in a cache file under `user_data`: the installed game, `default.xex`, saves and profiles are never modified, and choosing another language undoes it on the next start. Text drawn inside textures or videos is not translated, and some longer texts may not fit their original space; this has not been validated on screen yet. If the installed text table differs from the supported version, the affected texts stay in English.
+
+The other languages are the game's own (English, French, German, Italian and Spanish), with the launcher in English. Choices saved by earlier versions, which had separate launcher and game language settings, are converted to the single **Language** setting.
 
 ## Saves
 

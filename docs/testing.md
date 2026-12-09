@@ -6,7 +6,7 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\test.ps1 -Group CrashDiagnostics
 ```
 
-The groups `Installer`, `InstallBuildDiagnostics`, `Icons`, `OfflineSave`, `RuntimeMemory`, `GpuStability`, `AudioXma`, `CrashDiagnostics`, `CpuRuntime`, `GpuPerformance`, `DisplayTiming`, `InputController`, `LauncherParity`, `LauncherRobustness`, `SavesProfilesAchievements`, `UpdaterHardening`, `BugReportFeedback`, `LinuxVulkanParity`, `BuildTestReleaseHardening` and `AdvancedGraphics` use `out\build\win-amd64-tests` by default, separate from the game build; `-BuildDir` overrides it. The script loads Visual Studio with Clang, configures the folder when needed and builds the group's tests incrementally before running them. Groups that use the runtime also check the installed runtime and copy its DLLs next to the tests.
+The groups `Installer`, `InstallBuildDiagnostics`, `Icons`, `OfflineSave`, `RuntimeMemory`, `GpuStability`, `AudioXma`, `CrashDiagnostics`, `CpuRuntime`, `GpuPerformance`, `DisplayTiming`, `InputController`, `LauncherParity`, `Localization`, `LauncherRobustness`, `SavesProfilesAchievements`, `UpdaterHardening`, `BugReportFeedback`, `LinuxVulkanParity`, `BuildTestReleaseHardening` and `AdvancedGraphics` use `out\build\win-amd64-tests` by default, separate from the game build; `-BuildDir` overrides it. The script loads Visual Studio with Clang, configures the folder when needed and builds the group's tests incrementally before running them. Groups that use the runtime also check the installed runtime and copy its DLLs next to the tests.
 
 ## Groups
 
@@ -90,6 +90,18 @@ Without a window or network access, tests the real launcher:
 - Skip intro on the real recompiled functions of the game's video player.
 
 Requires the TRG checkout and the generated sources.
+
+### Localization
+
+Without a window or the game, only in temporary folders, tests:
+
+- the single **Language** setting: order, labels, English default, and the conversion of the earlier launcher and game language settings (idempotent, with a backup);
+- the removed Aspect Ratio row and Button prompts option and their settings;
+- the embedded Portuguese (Brazil) text: every entry translated, matching placeholders, tags and line breaks, accented letters the game font can draw;
+- reading, rebuilding and recompressing a synthetic `DVD_StringTables.pkg`, with the other languages untouched, unknown or changed texts kept in English, capacity overflow and corrupt headers refused, and the cache file written atomically;
+- the 50 achievement translations, with IDs, points, icons and flags unchanged.
+
+When the game is installed and Python is available, it also runs `tools/localization/ptbr.py coverage` read-only against the installed English table and the game's achievement data; otherwise that check is reported as not run.
 
 ### LauncherRobustness
 

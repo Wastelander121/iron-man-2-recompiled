@@ -32,7 +32,6 @@ const char kPtBrUiTextTsv[] = R"PTBR(     Accept	     Aceitar
 %s invited you to an online match.	%s convidou você para uma partida online.
 (none)	(nenhuma)
 . Another program may already be using it, or network security may be blocking it.	. Outro programa pode estar usando-a, ou a segurança da rede pode estar bloqueando-a.
-16:9 Original	16:9 Original
 21:9 Ultrawide	21:9 Ultrawide
 2× MSAA	MSAA 2×
 32:9 Super Ultrawide	32:9 Super Ultrawide
@@ -56,7 +55,6 @@ Already friends.	Vocês já são amigos.
 Anisotropic filtering keeps textures sharp at oblique angles. Game leaves it to the game.	A filtragem anisotrópica mantém as texturas nítidas em ângulos oblíquos. Jogo deixa a escolha para o jogo.
 Another router is in front of yours (often your provider's), so it cannot be opened automatically.	Há outro roteador antes do seu (muitas vezes o do provedor), então a abertura automática não é possível.
 Anti-aliasing	Antisserrilhamento
-Aspect Ratio	Proporção
 At startup	Ao iniciar
 Automatic installation is not available in this build.	A instalação automática não está disponível nesta compilação.
 Automatic installation is not available.	A instalação automática não está disponível.
@@ -354,7 +352,6 @@ Saves and settings	Jogos salvos e configurações
 Seen My Bones?	Viu Meus Ossos?
 Selects which GPU renders the game and restarts the game window.	Escolhe qual GPU renderiza o jogo e reinicia a janela do jogo.
 Send request	Enviar pedido
-Sets the game's target rendering format and the Window size choices.	Define o formato de renderização do jogo e as opções de Tamanho da janela.
 Settings file	Arquivo de configurações
 Settings reset to defaults.	Configurações restauradas ao padrão.
 Settings saved.	Configurações salvas.
@@ -378,7 +375,6 @@ Start the game with --game_data_root to choose where the game files go.	Inicie o
 Staying Alive	Sobrevivente
 Support is completely optional and helps support ongoing improvements and future projects.	O apoio é totalmente opcional e ajuda no desenvolvimento de melhorias e novos projetos.
 Testing...	Testando...
-Text language for menus, the HUD and movie subtitles. The game has no spoken dialogue, so this does not change any voice. Applied when the game starts.	Idioma do texto dos menus, do HUD e das legendas. Não muda as vozes. Português Brasil é uma tradução não oficial deste port. Aplicado ao iniciar o jogo.
 Texture filtering	Filtragem de texturas
 That friend already has an invite.	Esse amigo já tem um convite.
 That key cannot be used.	Essa tecla não pode ser usada.
@@ -722,12 +718,8 @@ Xbox 360 disc, Title ID 53450836, Media ID 2DF670B9, version 0.0.0.1	Disco de Xb
 Game files verified	Arquivos do jogo verificados
 The chosen display was disconnected. The game will open on the primary display.	A tela escolhida foi desconectada. O jogo vai abrir na tela principal.
 The native game runtime is unavailable.	O runtime nativo do jogo está indisponível.
-Launcher language	Idioma do launcher
-Sets the Xbox 360 system language when the game starts.	Define o idioma do sistema Xbox 360 ao iniciar o jogo.
 Reading game files...	Lendo os arquivos do jogo...
 The bug report service is not configured.	O serviço de relatórios de bugs ainda não foi configurado.
-Button prompts	Nomes dos botões
-Button names shown on these pages. Auto follows the controller in use.	Nomes dos botões mostrados nestas páginas. Automático segue o controle em uso.
 That key is also used by	Essa tecla também é usada por
 Cross	Xis
 Automatic: Xbox controllers work without setup. In game, PlayStation and other SDL controllers work too.	Automático: controles do Xbox funcionam sem configuração. No jogo, controles de PlayStation e outros compatíveis com SDL também funcionam.
@@ -735,7 +727,6 @@ Circle	Círculo
 Square	Quadrado
 Triangle	Triângulo
 Render resolution lowered to what this graphics card supports.	Resolução de render reduzida ao que esta placa de vídeo suporta.
-16:9. True Ultrawide is not available yet.	16:9. O True Ultrawide ainda não está disponível.
 30 (Original)	30 (Original)
 30 is the game's own pacing. Higher targets are not yet validated in gameplay: the game scales its updates by the measured frame time, but some effects may still run faster or behave differently.	30 é o ritmo original do jogo. Metas mais altas ainda não foram validadas no gameplay: o jogo ajusta as atualizações pelo tempo de quadro medido, mas alguns efeitos podem continuar mais rápidos ou se comportar de outro modo.
 Frame rate (experimental)	Taxa de quadros (experimental)
@@ -848,6 +839,8 @@ It may or may not have reached the service. Sending it again uses the same repor
 Resume sending	Retomar envio
 Discard	Descartar
 Fixed: the pixel shader render target path sets the samples	Fixo: o caminho de render targets em pixel shader define as amostras
+Launcher and game language. Português (Brasil) is this port's own translation.	Idioma do launcher e do jogo. Português (Brasil) é a tradução própria deste port.
+Português (Brasil)	Português (Brasil)
 )PTBR";
 
 }  // namespace iron_man_2::localization

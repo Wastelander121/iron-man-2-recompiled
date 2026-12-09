@@ -167,7 +167,7 @@ class LauncherDialog final : public rex::ui::DialogBase {
     header_image_ = LoadLauncherImage("header-art.png");
     sponsor_image_ = LoadLauncherImage("sponsor-heart.png", true);
     trg::SetTranslator(&TranslateLauncherText);
-    localization::SetActiveLanguage(settings_.Get(kUiLanguageSetting, kLanguageDefault));
+    localization::SetActiveLanguage(settings_.Get(kLanguageSetting, kLanguageDefault));
     incident_page_ = std::make_unique<IncidentPage>(IncidentPlaces());
     incident_page_->CheckReports(ConfiguredIncidentService());
     launcher_ = std::make_unique<trg::Launcher>(MakeConfig());
@@ -282,7 +282,7 @@ class LauncherDialog final : public rex::ui::DialogBase {
         REXLOG_WARN("Launcher startup: window revealed by the safety timeout");
       }
     }
-    localization::SetActiveLanguage(settings_.Get(kUiLanguageSetting, kLanguageDefault));
+    localization::SetActiveLanguage(settings_.Get(kLanguageSetting, kLanguageDefault));
     UpdateFrameRate(io);
     PollInstall();
     PollUpdate();

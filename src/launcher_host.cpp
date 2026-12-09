@@ -49,7 +49,10 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "graphics_failure.h"
 #include "hang_watchdog.h"
 #include "input_summary.h"
+#include "language.h"
 #include "launcher.h"
+#include "localization/achievement_text.h"
+#include "localization/game_text.h"
 #include "log_filter.h"
 #include "dev_gpu_diagnostics.h"
 #include "log_path.h"
@@ -312,7 +315,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     settings_.CaptureLateRegistered();
     settings_.MarkWindowCreated();
     ApplyWindowIcon();
-    ApplyButtonPrompts();
 
     void* handle = WindowNativeHandle(ui);
     ResetSetting("iron_man_2.skip_launcher");
@@ -346,8 +348,9 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     return rex::Ok();
   }
 
-  rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime&) override {
+  rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     TeardownTitleUi();
+    ApplyPortugueseText(title);
     LogSkipIntroState();
     ApplyAchievementToastSettings(Settings().achievement_notifications.Get());
     LogUltrawideDiagnosticsState();
@@ -356,6 +359,29 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
         std::make_unique<KeyToggle>(GetUI(), rex::VirtualKey::kF7, [this] { ToggleAchievements(); });
     REX_LOGGER().Flush();
     return rex::Ok();
+  }
+
+  // Portuguese (Brazil) runs the English game: its string table and achievement catalog are served translated. Any
+  // failure keeps the English text and is logged; the game files, saves and profiles are never written.
+  void ApplyPortugueseText(rex::kernel::TitleRuntime& title) {
+    if (Settings().language.Get() != kPortugueseBrazilKey) {
+      return;
+    }
+    const fs::path cache = UserRoot() / "cache" / "localization" / kPortugueseBrazilKey;
+    const localization::GameTextLink text = localization::LinkPortugueseGameText(title.GetFileSystem(), cache);
+    if (text.active) {
+      REXLOG_INFO("Portuguese (Brazil) game text: {}", text.summary);
+    } else {
+      REXLOG_WARN("Portuguese (Brazil) game text: English kept, {}", text.summary);
+    }
+    const localization::AchievementCatalogTranslation achievements = localization::TranslateAchievementCatalog(
+        title.GetAchievementManager(), localization::PortugueseBrazilAchievementText());
+    if (achievements.failed) {
+      REXLOG_WARN("Portuguese (Brazil) achievements: the runtime refused the translated catalog; English kept");
+    } else {
+      REXLOG_INFO("Portuguese (Brazil) achievements: {} of {} translated", achievements.translated,
+                  achievements.total);
+    }
   }
 
   void OnTitleExit(rex::kernel::TitleExitReason reason) override {

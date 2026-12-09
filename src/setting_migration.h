@@ -5,8 +5,10 @@
 #include <functional>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "retired_settings.h"
 #include "setting_access.h"
@@ -41,12 +43,88 @@ inline constexpr std::array<std::string_view, 9> kRemovedSdkBinds = {
     "bind_debug_overlay", "bind_console",    "bind_settings",
 };
 
+// Launcher options replaced by the one Language setting (Launcher language) or removed (Button prompts, which follow the
+// controller in use).
+inline constexpr std::array<std::string_view, 4> kRemovedLauncherSettings = {
+    "iron_man_2_ui_language",
+    "iron_man_2.ui_language",
+    "iron_man_2_button_prompts",
+    "iron_man_2.button_prompts",
+};
+
+// The quoted or bare value of a top-level `key = value` line whose key is one of `keys`; nullopt for any other line.
+inline std::optional<std::string_view> TopLevelSettingValue(std::string_view line,
+                                                            std::span<const std::string_view> keys) {
+  const size_t begin = line.find_first_not_of(" \t");
+  const size_t eq = line.find('=');
+  if (begin == std::string_view::npos || eq == std::string_view::npos || eq <= begin) {
+    return std::nullopt;
+  }
+  const size_t key_end = line.find_last_not_of(" \t", eq - 1);
+  if (key_end == std::string_view::npos || key_end < begin ||
+      std::ranges::find(keys, line.substr(begin, key_end + 1 - begin)) == keys.end()) {
+    return std::nullopt;
+  }
+  std::string_view value = line.substr(eq + 1);
+  value.remove_prefix(std::min(value.size(), value.find_first_not_of(" \t")));
+  if (!value.empty() && value.front() == '"') {
+    const size_t close = value.find('"', 1);
+    return close == std::string_view::npos ? std::nullopt : std::optional(value.substr(1, close - 1));
+  }
+  return value.substr(0, value.find_first_of(" \t\r\n#"));
+}
+
+// Launcher language and the game's Language were two settings. A Portuguese (Brazil) launcher over the English game
+// becomes Language Portuguese (Brazil); a game language other than English is kept, with the launcher in English. The
+// old line itself is dropped by MigrateSettingNames, so a second run changes nothing.
+inline std::string MigrateLanguageSettings(const std::string& text) {
+  static constexpr std::string_view kLegacyKeys[] = {"iron_man_2_ui_language", "iron_man_2.ui_language"};
+  static constexpr std::string_view kLanguageKeys[] = {"iron_man_2_language", "iron_man_2.language"};
+  std::vector<std::string_view> lines;
+  for (size_t start = 0; start < text.size();) {
+    const size_t end = text.find('\n', start);
+    const size_t next = end == std::string::npos ? text.size() : end + 1;
+    lines.emplace_back(text.data() + start, next - start);
+    start = next;
+  }
+  std::optional<std::string_view> launcher;
+  std::optional<std::string_view> game;
+  std::optional<size_t> legacy_line;
+  std::optional<size_t> language_line;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const size_t first = lines[i].find_first_not_of(" \t");
+    if (first != std::string_view::npos && lines[i][first] == '[') {
+      break;
+    }
+    if (const auto value = TopLevelSettingValue(lines[i], kLegacyKeys)) {
+      launcher = value;
+      legacy_line = legacy_line.value_or(i);
+    } else if (const auto language = TopLevelSettingValue(lines[i], kLanguageKeys)) {
+      game = language;
+      language_line = i;
+    }
+  }
+  if (launcher != "pt-BR" || (game && *game != "en")) {
+    return text;
+  }
+  const std::string_view source = lines[language_line.value_or(*legacy_line)];
+  const std::string_view ending = source.ends_with("\r\n") ? "\r\n" : source.ends_with('\n') ? "\n" : "";
+  const std::string replacement = "iron_man_2.language = \"pt-BR\"" + std::string(ending);
+  std::string migrated;
+  migrated.reserve(text.size() + replacement.size());
+  for (size_t i = 0; i < lines.size(); ++i) {
+    migrated.append(i == language_line.value_or(*legacy_line) ? std::string_view(replacement) : lines[i]);
+  }
+  return migrated;
+}
+
 // The current name for a key a player or shipped file may still hold: the port's stored names, the names ReXGlue v0.13
 // renamed and the ones it retired. Empty means the setting no longer exists; nullopt means the key is current or unknown,
 // and unknown keys stay in the file untouched.
 inline std::optional<std::string> CurrentSettingName(std::string_view key) {
   if (std::ranges::find(kRemovedGraphicsSettings, key) != kRemovedGraphicsSettings.end() ||
-      std::ranges::find(kRemovedSdkBinds, key) != kRemovedSdkBinds.end()) {
+      std::ranges::find(kRemovedSdkBinds, key) != kRemovedSdkBinds.end() ||
+      std::ranges::find(kRemovedLauncherSettings, key) != kRemovedLauncherSettings.end()) {
     return std::string();
   }
   if (const std::string_view retired = RetiredSettingTarget(key); !retired.empty()) {

@@ -13,14 +13,16 @@ struct LanguageSetting {
 };
 
 inline constexpr char kLanguageSetting[] = "iron_man_2_language";
-inline constexpr char kUiLanguageSetting[] = "iron_man_2_ui_language";
 inline constexpr char kLanguageDefault[] = "en";
-inline constexpr char kLanguageHelp[] = "Sets the Xbox 360 system language when the game starts.";
+inline constexpr char kLanguageHelp[] =
+    "Launcher and game language. Portugu\xC3\xAAs (Brasil) is this port's own translation.";
 
 inline constexpr char kPortugueseBrazilKey[] = "pt-BR";
 
-inline constexpr std::array<LanguageSetting, 5> kLanguages = {{
+// Portuguese (Brazil) is not a language of the disc: the game runs in English and reads the port's translated text.
+inline constexpr std::array<LanguageSetting, 6> kLanguages = {{
     {"en", "English", 1},
+    {kPortugueseBrazilKey, "Portugu\xC3\xAAs (Brasil)", 1},
     {"fr", "French", 4},
     {"de", "German", 3},
     {"it", "Italian", 6},

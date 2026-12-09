@@ -387,7 +387,6 @@ void TestLauncherFocus() {
     EXPECT(gamepad.backend() == ImGuiGamepad::Backend::kNone);
     EXPECT(SDL_GetGamepadFromID(ds5->id) == nullptr);
 
-    SetButtonPromptPreference(ButtonPromptPreference::kAuto);
     NoteActiveControllerFamily(ControllerFamily::kXbox);
     gamepad.Update(io, true);
     EXPECT(gamepad.backend() == ImGuiGamepad::Backend::kSdl);
@@ -395,9 +394,7 @@ void TestLauncherFocus() {
     EXPECT(KeyEvents(*ctx, ImGuiKey_GamepadFaceDown, &down) == 1 && down);
     EXPECT(SDL_GetGamepadFromID(ds5->id) != nullptr);
     EXPECT(CurrentButtonPromptStyle() == ButtonPromptStyle::kPlayStation);
-    SetButtonPromptPreference(ButtonPromptPreference::kXbox);
-    EXPECT(CurrentButtonPromptStyle() == ButtonPromptStyle::kXbox);
-    SetButtonPromptPreference(ButtonPromptPreference::kAuto);
+    NoteActiveControllerFamily(ControllerFamily::kXbox);
 
     gamepad.Update(io, false);
     EXPECT(KeyEvents(*ctx, ImGuiKey_GamepadFaceDown, &down) == 2 && !down);

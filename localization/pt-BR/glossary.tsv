@@ -1,0 +1,106 @@
+category	source	pt_br	notes
+title	Iron Man™ 2	Iron Man™ 2	Game title, as released
+character	Iron Man	Homem de Ferro	Character name in dialogue, objectives, menus and armor names
+character	IronMan	Homem de Ferro	Spelling used by the rich presence strings
+character	War Machine	Máquina de Combate	Character and armor
+character	WarMachine	Máquina de Combate	Spelling used by the rich presence strings
+character	Crimson Dynamo	Dínamo Escarlate
+character	Tony Stark	Tony Stark
+character	Tony	Tony
+character	Stark	Stark
+character	James Rhodes	James Rhodes
+character	Colonel Rhodes	Coronel Rhodes
+character	Rhodey	Rhodey
+character	Pepper	Pepper
+character	Pep	Pep
+character	Natasha	Natasha
+character	Nick Fury	Nick Fury
+character	Nicky	Nicky
+character	General	General
+character	JARVIS	JARVIS
+character	J	J	Short for JARVIS
+character	Kearson DeWitt	Kearson DeWitt
+character	DeWitt	DeWitt
+character	Shatalov	Shatalov
+character	ULTIMO	ULTIMO
+organization	Roxxon	Roxxon
+organization	S.H.I.E.L.D.	S.H.I.E.L.D.
+organization	A.I.M.	I.M.A.
+organization	Advanced Idea Mechanics	Ideias Mecânicas Avançadas
+organization	Stark Industries	Indústrias Stark
+project	PROTEAN	PROTEAN
+project	GREENGRID	GREENGRID
+project	S.H.A.W.	S.H.A.W.	Acronym explained in English in the dialogue
+callsign	Stormbreaker	Stormbreaker
+place	Stark Archives	Arquivos Stark
+place	Dataspine	Dataspine
+place	Helicarrier	Aeroporta-aviões
+place	Headquarters	Quartel-General	QG where space is short
+vehicle	Armiger	Armiger	Roxxon mech
+vehicle	Arc Armiger	Arc Armiger
+equipment	suit	armadura
+equipment	arc reactor	reator arc
+equipment	repulsor	repulsor
+equipment	Unibeam	Unirraio
+equipment	Minigun	Minigun
+equipment	Missile Launcher	Lança-mísseis
+equipment	Rocket Launcher	Lança-foguetes
+equipment	Decoy Dispenser	Lançador de Iscas
+equipment	Shotgun	Escopeta
+equipment	Blaster	Blaster
+equipment	Laser	Laser
+equipment	Module	Módulo
+equipment	Field Data	Dados de Campo
+equipment	Close Combat Programs	Programas de Combate Corpo a Corpo
+ammo	Concussive	Concussiva
+ammo	Explosive	Explosiva
+ammo	Piercing	Perfurante
+ammo	Thermite	Termita
+ammo	Pulse	Pulso
+ammo	EMP	PEM	Pulso eletromagnético
+ammo	Lightning	Relâmpago
+ammo	Flak	Antiaérea
+ability	Invincibility	Invencibilidade
+ability	Omega System	Sistema Ômega
+ability	Target Painting System	Sistema de Marcação de Alvos
+ability	Shield Overcharge	Sobrecarga de Escudo
+ability	Power Shield	Escudo de Energia
+melee	Dragon	Dragão	Close combat program
+melee	Hurricane	Furacão	Close combat program
+melee	Shield Power	Poder do Escudo	Close combat program
+melee	Brawler	Brigão	Close combat program
+melee	Brute Force	Força Bruta	Close combat program
+gameplay	checkpoint	checkpoint
+gameplay	lock-on	travar mira
+gameplay	melee	corpo a corpo
+enemy	drone	drone
+enemy	turret	torreta
+system	Storage Device	Dispositivo de Armazenamento
+system	Game Data	Dados do Jogo
+system	Gamer Profile	Perfil de Jogador
+system	Auto Save	Salvamento Automático
+system	Sign In	Entrar
+system	Xbox Dashboard	Painel do Xbox
+system	PLACEHOLDER	PLACEHOLDER	Unused developer text, kept
+system	DO NOT TRANSLATE	DO NOT TRANSLATE	Unused developer text, kept
+system	CUT	CUT	Unused developer text, kept
+system	XX	XX	Unused developer text, kept
+armor	Mark I	Mark I	Armor designation, kept
+armor	Mark II	Mark II	Armor designation, kept
+armor	Mark III	Mark III	Armor designation, kept
+armor	Mark IV	Mark IV	Armor designation, kept
+armor	Mark VI	Mark VI	Armor designation, kept
+armor	Extremis	Extremis	Armor name, kept
+achievement	Anti-PROTEAN	Anti-PROTEAN	Achievement name built on the project name
+achievement	Bipolar	Bipolar	Same word in Portuguese
+equipment	Repulsor	Repulsor	Same word in Portuguese
+equipment	Lasers	Lasers	Same word in Portuguese
+equipment	Miniguns	Miniguns	Weapon name, kept
+equipment	Blasters	Blasters	Weapon name, kept
+interface	Total:	Total:	Same word in Portuguese
+interface	Normal	Normal	Difficulty, same word in Portuguese
+interface	Tutorial	Tutorial	Same word in Portuguese
+interface	m	m	Meters
+interface	Tb	Tb	Storage unit
+dialogue	Heh.	Heh.	Interjection
+dialogue	Tonyyyyyyyyyy--!	Tonyyyyyyyyyy--!	Shouted name
