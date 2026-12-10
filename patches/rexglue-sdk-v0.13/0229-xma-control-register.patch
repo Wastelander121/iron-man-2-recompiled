@@ -1,0 +1,179 @@
+XMA register 0601 is a named control register with explicit handling.
+
+The title writes register 0601 around batches of context edits, 0x02 before and 0x03 after, and 0 then 0x03 when it
+recovers a stuck context. The decoder treated it as an unknown register and warned on every start. It is now
+XMARegister::kControl, classified by ClassifyXMARegister next to the kick, lock and clear registers, kept in the register
+file so it reads back what the title wrote, and recorded by XMAControlRegister. The decoder takes no action on it: no
+hardware effect on decoding is established, so it does not gate or reorder kick, lock or clear. Registers without a name
+and named registers without handling still warn. The first write of each distinct value logs a temporary diagnostic.
+Shared.
+
+diff --git a/src/kernel/xma/decoder.cpp b/src/kernel/xma/decoder.cpp
+index 9fdcc1c..938d9ec 100644
+--- a/src/kernel/xma/decoder.cpp
++++ b/src/kernel/xma/decoder.cpp
+@@ -223,6 +223,7 @@ u32 XMADecoder::ReadRegister(u32 addr) {
+ 
+   switch (r) {
+     case XMARegister::kContextArrayAddress:
++    case XMARegister::kControl:
+       break;
+     case XMARegister::kCurrentContextIndex: {
+       u32& current_context_index = register_file_[XMARegister::kCurrentContextIndex];
+@@ -254,7 +255,8 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
+   REX_ASSERT(r < XMARegisterFile::kRegisterCount);
+   register_file_[r] = value;
+ 
+-  if (r >= XMARegister::Context0Kick && r <= XMARegister::Context9Kick) {
++  const XMARegisterClass register_class = ClassifyXMARegister(r);
++  if (register_class == XMARegisterClass::kContextKick) {
+     // XMAEnableContext writes the kick registers.
+     u32 base_context_id = (r - XMARegister::Context0Kick) * 32;
+     u32 kicked_value = value;
+@@ -276,7 +278,7 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
+       }
+     }
+     work_event_->Set();
+-  } else if (r >= XMARegister::Context0Lock && r <= XMARegister::Context9Lock) {
++  } else if (register_class == XMARegisterClass::kContextLock) {
+     // XMADisableContext writes the lock registers.
+     u32 base_context_id = (r - XMARegister::Context0Lock) * 32;
+     for (int i = 0; value && i < 32; ++i, value >>= 1) {
+@@ -288,7 +290,7 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
+         context.WaitIdle(false);
+       }
+     }
+-  } else if (r >= XMARegister::Context0Clear && r <= XMARegister::Context9Clear) {
++  } else if (register_class == XMARegisterClass::kContextClear) {
+     u32 base_context_id = (r - XMARegister::Context0Clear) * 32;
+     for (int i = 0; value && i < 32; ++i, value >>= 1) {
+       if (value & 1) {
+@@ -297,8 +299,20 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
+         context.Clear();
+       }
+     }
++  } else if (register_class == XMARegisterClass::kControl) {
++    bool first_value;
++    u32 writes;
++    {
++      std::lock_guard lock(control_register_mutex_);
++      first_value = control_register_.Write(value);
++      writes = control_register_.writes();
++    }
++    if (first_value) {
++      // DEBUG_SAULO: temporary XMA control register diagnostics.
++      REXAPU_INFO("[DEBUG_SAULO][XMA] control register 0601 first write of value {:08X} (write #{})",
++                  value, writes);
++    }
+   } else {
+-    // Register 0x0601 receives 0x02000000 and 0x03000000 around a lock operation.
+     const auto register_info = register_file_.GetRegisterInfo(r);
+     if (register_info) {
+       REXAPU_WARN_ONCE(unhandled_write_once_, r,
+diff --git a/src/kernel/xma/decoder.h b/src/kernel/xma/decoder.h
+index 527f3d5..58766e6 100644
+--- a/src/kernel/xma/decoder.h
++++ b/src/kernel/xma/decoder.h
+@@ -17,6 +17,7 @@
+ #include <thread>
+ 
+ #include "kernel/xma/context.h"
++#include "kernel/xma/register_dispatch.h"
+ #include "kernel/xma/register_file.h"
+ #include <rex/logging/log_category.h>
+ #include <rex/platform.h>
+@@ -114,6 +115,8 @@ class XMADecoder {
+   rex::platform::Fence resume_fence_; /**< Signaled when resume is requested */
+ 
+   XMARegisterFile register_file_;
++  std::mutex control_register_mutex_;
++  XMAControlRegister control_register_;
+   rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_read_once_;
+   rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_write_once_;
+ 
+diff --git a/src/kernel/xma/register_table.inc b/src/kernel/xma/register_table.inc
+index 3ee322a..2e1581a 100644
+--- a/src/kernel/xma/register_table.inc
++++ b/src/kernel/xma/register_table.inc
+@@ -41,6 +41,7 @@
+ #endif
+ 
+ REX_XMA_REGISTER(0x0600, kContextArrayAddress)
++REX_XMA_REGISTER(0x0601, kControl)
+ REX_XMA_REGISTER(0x0606, kCurrentContextIndex)
+ REX_XMA_REGISTER(0x0607, kNextContextIndex)
+ REX_XMA_REGISTER_CONTEXT_GROUP(0x0610, Unknown610)
+diff --git a/src/kernel/xma/register_dispatch.h b/src/kernel/xma/register_dispatch.h
+new file mode 100644
+--- /dev/null
++++ b/src/kernel/xma/register_dispatch.h
+@@ -0,0 +1,69 @@
++#pragma once
++
++#include <cstdint>
++
++#include <rex/types.h>
++
++#include "kernel/xma/register_file.h"
++
++namespace rex::kernel {
++
++enum class XMARegisterClass {
++  kContextKick,
++  kContextLock,
++  kContextClear,
++  kControl,
++  kUnhandled,
++};
++
++constexpr XMARegisterClass ClassifyXMARegister(u32 index) {
++  if (index >= XMARegister::Context0Kick && index <= XMARegister::Context9Kick) {
++    return XMARegisterClass::kContextKick;
++  }
++  if (index >= XMARegister::Context0Lock && index <= XMARegister::Context9Lock) {
++    return XMARegisterClass::kContextLock;
++  }
++  if (index >= XMARegister::Context0Clear && index <= XMARegister::Context9Clear) {
++    return XMARegisterClass::kContextClear;
++  }
++  if (index == XMARegister::kControl) {
++    return XMARegisterClass::kControl;
++  }
++  return XMARegisterClass::kUnhandled;
++}
++
++// The title writes the control register around batches of context edits, 0x02 before and 0x03 after, and 0 then 0x03
++// when it recovers a stuck context. Nothing the title can read back depends on it, so a write only keeps the value and
++// is counted. The decoder takes no action on it, so it never gates or reorders a kick, lock or clear.
++class XMAControlRegister {
++ public:
++  static constexpr u32 kDistinctValuesTracked = 4;
++
++  // Returns true when the value has not been written before and fits the tracked set.
++  bool Write(u32 value) {
++    value_ = value;
++    ++writes_;
++    for (u32 i = 0; i < distinct_count_; ++i) {
++      if (distinct_[i] == value) {
++        return false;
++      }
++    }
++    if (distinct_count_ >= kDistinctValuesTracked) {
++      return false;
++    }
++    distinct_[distinct_count_++] = value;
++    return true;
++  }
++
++  u32 value() const { return value_; }
++  u32 writes() const { return writes_; }
++  void Reset() { *this = XMAControlRegister(); }
++
++ private:
++  u32 value_ = 0;
++  u32 writes_ = 0;
++  u32 distinct_[kDistinctValuesTracked]{};
++  u32 distinct_count_ = 0;
++};
++
++}  // namespace rex::kernel

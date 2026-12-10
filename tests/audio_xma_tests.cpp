@@ -19,6 +19,7 @@
 #include <apu/mix.h>
 #include <kernel/xma/context.h>
 #include <kernel/xma/packet.h>
+#include <kernel/xma/register_dispatch.h>
 
 using namespace rex::kernel;
 
@@ -352,6 +353,60 @@ void TestCallbackPacing() {
   CHECK(clients.NextDue(0) != clients.NextDue(1), "clients keep independent schedules");
 }
 
+void TestControlRegister() {
+  std::printf("[xma] register 0601 is the control register and keeps what the title wrote (0229)\n");
+  CHECK(XMARegister::kControl == 0x0601, "kControl is register 0601");
+  CHECK(ClassifyXMARegister(0x0601) == XMARegisterClass::kControl, "0601 classifies as control");
+  CHECK(ClassifyXMARegister(XMARegister::Context0Kick) == XMARegisterClass::kContextKick, "first kick");
+  CHECK(ClassifyXMARegister(XMARegister::Context9Kick) == XMARegisterClass::kContextKick, "last kick");
+  CHECK(ClassifyXMARegister(XMARegister::Context0Lock) == XMARegisterClass::kContextLock, "first lock");
+  CHECK(ClassifyXMARegister(XMARegister::Context9Lock) == XMARegisterClass::kContextLock, "last lock");
+  CHECK(ClassifyXMARegister(XMARegister::Context0Clear) == XMARegisterClass::kContextClear, "first clear");
+  CHECK(ClassifyXMARegister(XMARegister::Context9Clear) == XMARegisterClass::kContextClear, "last clear");
+  CHECK(ClassifyXMARegister(XMARegister::Context0Kick - 1) == XMARegisterClass::kUnhandled, "below the kicks");
+  CHECK(ClassifyXMARegister(XMARegister::Context9Kick + 1) == XMARegisterClass::kUnhandled, "above the kicks");
+  CHECK(ClassifyXMARegister(XMARegister::Context9Lock + 1) == XMARegisterClass::kUnhandled, "above the locks");
+  CHECK(ClassifyXMARegister(XMARegister::Context9Clear + 1) == XMARegisterClass::kUnhandled, "above the clears");
+  CHECK(ClassifyXMARegister(XMARegister::Context0Unknown610) == XMARegisterClass::kUnhandled, "610 stays unhandled");
+  CHECK(ClassifyXMARegister(XMARegister::Context0Unknown620) == XMARegisterClass::kUnhandled, "620 stays unhandled");
+  CHECK(ClassifyXMARegister(XMARegister::Context0Unknown660) == XMARegisterClass::kUnhandled, "660 stays unhandled");
+  CHECK(ClassifyXMARegister(XMARegister::kContextArrayAddress) == XMARegisterClass::kUnhandled, "0600");
+  CHECK(ClassifyXMARegister(0x0602) == XMARegisterClass::kUnhandled, "0602 is not the control register");
+  CHECK(ClassifyXMARegister(0x07FF) == XMARegisterClass::kUnhandled, "unknown 07FF");
+
+  XMAControlRegister control;
+  CHECK(control.value() == 0 && control.writes() == 0, "starts clear");
+  CHECK(control.Write(0x02), "first 02 is new");
+  CHECK(control.value() == 0x02 && control.writes() == 1, "02 stored");
+  CHECK(control.Write(0x03), "first 03 is new");
+  CHECK(!control.Write(0x02), "a repeated 02 is not new");
+  CHECK(!control.Write(0x03), "a repeated 03 is not new");
+  CHECK(control.value() == 0x03 && control.writes() == 4, "last value and count");
+  CHECK(control.Write(0), "the recovery write of 0 is new");
+  CHECK(control.Write(0x07), "a fourth distinct value is tracked");
+  CHECK(!control.Write(0x09), "values past the tracked set are not reported");
+  CHECK(control.value() == 0x09 && control.writes() == 7, "the value is stored past the tracked set");
+  control.Reset();
+  CHECK(control.value() == 0 && control.writes() == 0, "reset clears");
+
+  const std::string sdk = IM2_SDK_SOURCE_DIR;
+  const std::string decoder = ReadText(sdk + "/src/kernel/xma/decoder.cpp");
+  CHECK(!decoder.empty(), "decoder source is readable");
+  const size_t control_branch = decoder.find("register_class == XMARegisterClass::kControl");
+  CHECK(control_branch != std::string::npos, "the decoder handles the control register");
+  const size_t other_branch = decoder.find("  } else {", control_branch);
+  CHECK(other_branch != std::string::npos, "the unhandled branch follows");
+  const std::string handler = decoder.substr(control_branch, other_branch - control_branch);
+  CHECK(!Has(handler, "context.") && !Has(handler, "contexts_[") && !Has(handler, "work_event_"),
+        "a control write takes no action on any context");
+  CHECK(Has(decoder, "case XMARegister::kControl:"), "the control register reads back what was written");
+  CHECK(Has(decoder, "XMA: Write to unknown register"), "registers without a name still warn");
+  CHECK(Has(decoder, "XMA: Write to unhandled register"), "named registers without handling still warn");
+
+  const std::string inventory = ReadText(std::string(IM2_PATCH_DIR) + "/patches.txt");
+  CHECK(Has(inventory, "0229-xma-control-register.patch"), "the patch is in the inventory");
+}
+
 void TestPatchedSources() {
   const std::filesystem::path sdk(IM2_SDK_SOURCE_DIR);
   const std::filesystem::path patches(IM2_PATCH_DIR);
@@ -383,6 +438,7 @@ int main() {
   TestMixClippingAndGain();
   TestRampAndGuard();
   TestCallbackPacing();
+  TestControlRegister();
   TestPatchedSources();
 
   std::printf("%d checks, %d failures\n", checks, failures);

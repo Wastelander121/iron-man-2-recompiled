@@ -138,3 +138,7 @@
 0224-d3d12-sample-rate-effects.windows.patch              windows        rexgpu-xenos-d3d12                       iron-man-2 pair:0225,0226
 0225-vulkan-sample-rate-effects.windows.patch             windows        rexgpu-xenos-vulkan                      iron-man-2 pair:0224
 0226-vulkan-sample-rate-effects.linux.patch               linux          rexgpu-xenos-vulkan                      iron-man-2 pair:0224
+0227-graphics-interrupts-during-title-stop.patch             windows,linux  rexkernel                                iron-man-2 shared
+0228-command-processor-shutdown-cancellation.patch           windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
+0229-xma-control-register.patch                              windows,linux  rexkernel                                iron-man-2 shared
+0230-invalid-texture-fetch-diagnostics.patch                 windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared

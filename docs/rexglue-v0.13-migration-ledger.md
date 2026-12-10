@@ -233,6 +233,10 @@ ledger test matches patches by name, not by number.
 | `0224-d3d12-sample-rate-effects.windows.patch` | windows | Iron Man 2 | Direct3D 12 sets `pixel.sample_rate` for host render target draws into 4x MSAA surfaces at a scaled draw resolution; pair of `0225` and `0226` |
 | `0225-vulkan-sample-rate-effects.windows.patch` | windows | Iron Man 2 | Vulkan sets `pixel.sample_rate` under the same rule when the device supports `sampleRateShading`, and enables sample shading with a minimum of 1; pair of `0224` |
 | `0226-vulkan-sample-rate-effects.linux.patch` | linux | Iron Man 2 | The `0225` change on the Linux Vulkan pipeline cache, after `0180`, `0196` and `0200`; pair of `0224` |
+| `0227-graphics-interrupts-during-title-stop.patch` | windows,linux | Iron Man 2 | `RaiseGraphicsInterrupt` dropped every interrupt once the title was terminating, so the guest interrupt handler that releases the title's GPU-side `WAIT_REG_MEM` waits never ran while its guest threads stopped; interrupts now flow until the guest threads stop or are forced to stop and close at system detach, with stop-time counts logged and test hooks in `test_access.h` |
+| `0228-command-processor-shutdown-cancellation.patch` | windows,linux | Iron Man 2 | A `WAIT_REG_MEM` ended by the command processor stop marks the packet cancelled and the primary and indirect buffer loops report it as a cancellation through `ClassifyPacketOutcome`; a packet that fails while the processor runs is still an error |
+| `0229-xma-control-register.patch` | windows,linux | Iron Man 2 | XMA register `0601` becomes `kControl`, classified with the kick, lock and clear registers, stored and read back, with no decoder action; unnamed and unhandled registers still warn |
+| `0230-invalid-texture-fetch-diagnostics.patch` | windows,linux | Iron Man 2 | The texture cache logs the slot, previous slot type, shaders and decoded descriptor of the first draw that reads each invalid-type fetch constant and the total at destruction; sampling behavior unchanged |
 
 ## Decisions per patch
 

@@ -3,10 +3,14 @@
 
 #include <atomic>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include <gpu/xenos/device_loss.h>
+#include <gpu/xenos/pipeline/texture/invalid_fetch.h>
 
 using namespace rex::gpu;
 
@@ -77,10 +81,139 @@ static void TestAllocationFallback() {
   CHECK(res2.attempts == 1, "no retry on device lost");
 }
 
+
+static std::string ReadText(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream text;
+  text << in.rdbuf();
+  return text.str();
+}
+
+static bool Has(const std::string& text, const char* needle) {
+  return text.find(needle) != std::string::npos;
+}
+
+static rex::xenos::TextureFetch MakeFetch(uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3, uint32_t d4,
+                                          uint32_t d5) {
+  rex::xenos::TextureFetch fetch{};
+  fetch.dword_0 = d0;
+  fetch.dword_1 = d1;
+  fetch.dword_2 = d2;
+  fetch.dword_3 = d3;
+  fetch.dword_4 = d4;
+  fetch.dword_5 = d5;
+  return fetch;
+}
+
+// The constant the guest left in a slot when gameplay started: a complete 1280x720 8888 tiled descriptor whose only
+// difference from a valid texture is the type field.
+static void TestInvalidTextureFetchDecode() {
+  std::printf("[texture-fetch] the observed invalid-type constant decodes as a coherent descriptor (0230)\n");
+  using rex::xenos::FetchConstantType;
+  const auto fetch = MakeFetch(0x8A024800, 0x1D200086, 0x0059E4FF, 0x00A80C14, 0x00000003, 0x00000200);
+  CHECK(fetch.type == FetchConstantType::kInvalidTexture, "type 0 is the invalid texture type");
+  const InvalidTextureFetchInfo info = DescribeInvalidTextureFetch(fetch);
+  CHECK(!info.all_zero, "the constant is not empty");
+  CHECK(info.payload_coherent, "the rest of the descriptor is self-consistent");
+  CHECK(info.width == 1280 && info.height == 720, "1280x720");
+  CHECK(info.pitch_pixels == 1280, "pitch 1280 pixels");
+  CHECK(info.base_address == 0x1D200000, "base 1D200000");
+  CHECK(info.tiled, "tiled");
+  CHECK(fetch.format == rex::xenos::TextureFormat::k_8_8_8_8, "format 8888");
+
+  const auto valid = MakeFetch(0x8A024800 | 2, 0x1D200086, 0x0059E4FF, 0x00A80C14, 0x00000003, 0x00000200);
+  CHECK(valid.type == FetchConstantType::kTexture, "setting only the type bits makes it a valid texture");
+  CHECK(valid.dword_1 == fetch.dword_1 && valid.dword_2 == fetch.dword_2, "the rest is unchanged");
+
+  const auto vertex = MakeFetch(0x8A024800 | 3, 0x1D200086, 0, 0, 0, 0);
+  CHECK(vertex.type == FetchConstantType::kVertex, "type 3 is a vertex fetch");
+  const auto invalid_vertex = MakeFetch(0x8A024800 | 1, 0x1D200086, 0, 0, 0, 0);
+  CHECK(invalid_vertex.type == FetchConstantType::kInvalidVertex, "type 1 is the invalid vertex type");
+
+  const auto empty = MakeFetch(0, 0, 0, 0, 0, 0);
+  const InvalidTextureFetchInfo empty_info = DescribeInvalidTextureFetch(empty);
+  CHECK(empty_info.all_zero && !empty_info.payload_coherent, "an empty constant is not a coherent descriptor");
+
+  const auto partial = MakeFetch(0x8A024800, 0, 0, 0, 0, 0);
+  CHECK(!DescribeInvalidTextureFetch(partial).payload_coherent, "a partly written constant is not coherent");
+
+  const auto small_pitch = MakeFetch(0x00400000, 0x1D200086, 0x0059E4FF, 0, 0, 0);
+  CHECK(!DescribeInvalidTextureFetch(small_pitch).payload_coherent, "a pitch narrower than the width is not coherent");
+}
+
+static void TestInvalidTextureFetchTracker() {
+  std::printf("[texture-fetch] the tracker reports each slot and constant once and counts the rest (0230)\n");
+  InvalidTextureFetchTracker tracker;
+  const auto fetch = MakeFetch(0x8A024800, 0x1D200086, 0x0059E4FF, 0x00A80C14, 0x00000003, 0x00000200);
+  bool first = false;
+  auto* entry = tracker.Record(5, fetch, 2, 0xAAAA, 0xBBBB, first);
+  CHECK(entry != nullptr && first, "the first use is reported");
+  CHECK(entry->slot == 5 && entry->previous_type == 2, "the slot and the previous type are kept");
+  CHECK(entry->vertex_shader_hash == 0xAAAA && entry->pixel_shader_hash == 0xBBBB, "the shaders are kept");
+  entry = tracker.Record(5, fetch, 0, 0xCCCC, 0xDDDD, first);
+  CHECK(entry != nullptr && !first && entry->count == 2, "the same slot and constant counts");
+  CHECK(entry->previous_type == 2 && entry->vertex_shader_hash == 0xAAAA, "the first draw stays recorded");
+  entry = tracker.Record(6, fetch, 3, 0, 0, first);
+  CHECK(entry != nullptr && first && entry->previous_type == 3, "another slot is reported");
+  auto changed = fetch;
+  changed.dword_5 ^= 1;
+  entry = tracker.Record(5, changed, 0, 0, 0, first);
+  CHECK(entry != nullptr && first, "another constant in the same slot is reported");
+  CHECK(tracker.total() == 4 && tracker.distinct() == 3, "totals");
+
+  InvalidTextureFetchTracker full;
+  for (uint32_t i = 0; i < InvalidTextureFetchTracker::kMaxDistinct; ++i) {
+    CHECK(full.Record(i, fetch, 0, 0, 0, first) != nullptr && first, "distinct entries fit");
+  }
+  CHECK(full.Record(31, fetch, 0, 0, 0, first) == nullptr && !first, "no entry past the limit");
+  CHECK(full.total() == InvalidTextureFetchTracker::kMaxDistinct + 1, "the total still counts");
+  CHECK(full.distinct() == InvalidTextureFetchTracker::kMaxDistinct, "distinct stops at the limit");
+}
+
+// Both renderers take the key from the one TextureCache function, so a constant that binds no texture in one binds
+// none in the other, and neither overrides the invalid-type rule or turns the permissive setting on.
+static void TestInvalidTextureFetchSources() {
+  std::printf("[texture-fetch] Direct3D 12 and Vulkan share the invalid-type rule (0230)\n");
+  const std::string sdk = IM2_SDK_SOURCE_DIR;
+  const std::string cache = ReadText(sdk + "/src/gpu/xenos/pipeline/texture/cache.cpp");
+  const std::string d3d12 = ReadText(sdk + "/src/gpu/xenos/d3d12/texture_cache.cpp");
+  const std::string vulkan = ReadText(sdk + "/src/gpu/xenos/vulkan/texture_cache.cpp");
+  CHECK(!cache.empty() && !d3d12.empty() && !vulkan.empty(), "sources are readable");
+  CHECK(Has(cache, "void TextureCache::GetTextureKeyFromFetchConstant("), "the shared rule exists");
+  CHECK(Has(cache, "case xenos::FetchConstantType::kInvalidTexture: {\n      if (settings_.allow_invalid_fetch_constants.Get()) {\n        break;\n      }"),
+        "only the setting accepts an invalid type");
+  CHECK(Has(cache, "has \\\"invalid\\\" type!"), "the warning is kept");
+  CHECK(!Has(d3d12, "::GetTextureKeyFromFetchConstant(") && !Has(vulkan, "::GetTextureKeyFromFetchConstant(") &&
+        Has(d3d12, "GetTextureKeyFromFetchConstant(fetch, key, nullptr)") &&
+        Has(vulkan, "GetTextureKeyFromFetchConstant(fetch, key, nullptr)"),
+        "both renderers call the shared rule and define none");
+  CHECK(!Has(cache, "allow_invalid_fetch_constants.Set"), "the setting is never forced on");
+  CHECK(Has(cache, "invalid_fetch_tracker_.Record("), "the diagnostics record the draw that reads the constant");
+
+  const std::string d3d12_commands = ReadText(sdk + "/src/gpu/xenos/d3d12/command_processor.cpp");
+  const std::string vulkan_commands = ReadText(sdk + "/src/gpu/xenos/vulkan/command_processor.cpp");
+  const char* context_call = "texture_cache_->SetDrawShaderContext(";
+  const char* request_call = "texture_cache_->RequestTextures(used_texture_mask);";
+  for (const std::string* commands : {&d3d12_commands, &vulkan_commands}) {
+    const size_t context = commands->find(context_call);
+    const size_t request = commands->find(request_call);
+    CHECK(context != std::string::npos && request != std::string::npos && context < request,
+          "the shaders are set before the textures are requested");
+  }
+
+  const std::string inventory = ReadText(std::string(IM2_PATCH_DIR) + "/patches.txt");
+  CHECK(Has(inventory, "0230-invalid-texture-fetch-diagnostics.patch"), "the patch is in the inventory");
+  CHECK(Has(inventory, "0228-command-processor-shutdown-cancellation.patch"), "the cancellation patch is in the inventory");
+  CHECK(Has(inventory, "0227-graphics-interrupts-during-title-stop.patch"), "the interrupt patch is in the inventory");
+}
+
 int main() {
   TestFirstFaultOwnership();
   TestMemoryFallbackOrder();
   TestAllocationFallback();
+  TestInvalidTextureFetchDecode();
+  TestInvalidTextureFetchTracker();
+  TestInvalidTextureFetchSources();
   if (failures == 0) {
     std::printf("PASS\n");
     return 0;

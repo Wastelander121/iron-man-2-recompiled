@@ -555,10 +555,14 @@ void TestGpuWaitSources() {
   const size_t next = command.find("bool CommandProcessor::ExecutePacketType3_REG_RMW(");
   EXPECT(wait != std::string::npos && next != std::string::npos && wait < next);
   const std::string body = command.substr(wait, next - wait);
-  EXPECT(Has(body, "if (!worker_running_) {\n        return false;"));
+  EXPECT(Has(body, "if (!worker_running_) {"));
+  EXPECT(Has(body, "packet_cancelled_ = true;\n        return false;"));
   EXPECT(Has(body, "constexpr u32 kLongestSleepMicroseconds = 1000;"));
   EXPECT(Has(body, "rex::platform::Wait(guest_progress_event_.get(), false, std::chrono::milliseconds(1));"));
   EXPECT(Has(command, "if (guest_progress_event_) {\n    guest_progress_event_->Set();"));
+  EXPECT(Has(command, "ClassifyPacketOutcome(false, packet_cancelled_, worker_running_) =="));
+  EXPECT(Has(command, "PacketOutcome::kCancelledByShutdown"));
+  EXPECT(Has(command, "indirect buffer failed to execute a packet"));
 
   const std::string d3d12 = ReadText(sdk + "/src/gpu/xenos/d3d12/command_processor.cpp");
   EXPECT(Has(d3d12, "bool D3D12CommandProcessor::AwaitFenceEvent(const char* site) {"));
@@ -567,7 +571,8 @@ void TestGpuWaitSources() {
 
   const std::string inventory = ReadText(IM2_PATCH_DIR "/patches.txt");
   for (const char* name : {"0025-wait-reg-mem-vblank-wake.patch", "0146-command-processor-wait-reg-mem-shutdown.patch",
-                           "0171-d3d12-fence-wait-slices.windows.patch"}) {
+                           "0171-d3d12-fence-wait-slices.windows.patch", "0227-graphics-interrupts-during-title-stop.patch",
+                           "0228-command-processor-shutdown-cancellation.patch"}) {
     EXPECT(Has(inventory, name));
   }
 }

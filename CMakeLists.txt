@@ -201,6 +201,8 @@ if(BUILD_TESTING)
 
     add_executable(iron_man_2_gpu_stability_tests tests/gpu_stability_tests.cpp)
     target_include_directories(iron_man_2_gpu_stability_tests PRIVATE "${IM2_SDK_SOURCE_DIR}/src")
+    target_compile_definitions(iron_man_2_gpu_stability_tests PRIVATE
+        "IM2_PATCH_DIR=\"${IM2_PATCH_DIR}\"" "IM2_SDK_SOURCE_DIR=\"${IM2_SDK_SOURCE_DIR}\"")
     target_link_libraries(iron_man_2_gpu_stability_tests PRIVATE im2::sdk Threads::Threads)
     add_test(NAME iron_man_2_gpu_stability_tests COMMAND iron_man_2_gpu_stability_tests)
     set_tests_properties(iron_man_2_gpu_stability_tests PROPERTIES LABELS "gpu-stability" TIMEOUT 120)
@@ -340,6 +342,19 @@ if(BUILD_TESTING)
     rexglue_apply_target_settings(iron_man_2_cpu_runtime_tests)
     add_test(NAME iron_man_2_cpu_runtime_tests COMMAND iron_man_2_cpu_runtime_tests)
     set_tests_properties(iron_man_2_cpu_runtime_tests PROPERTIES LABELS "cpu-runtime" TIMEOUT 180)
+
+    # Title shutdown ordering on a real tool-mode runtime: a guest thread blocked on GPU progress stops once the
+    # graphics interrupt handler runs during termination.
+    add_executable(iron_man_2_title_shutdown_tests tests/title_shutdown_tests.cpp
+        "${IM2_SDK_SOURCE_DIR}/src/codegen/tool_runtime.cpp")
+    target_include_directories(iron_man_2_title_shutdown_tests PRIVATE tests
+        "${IM2_SDK_SOURCE_DIR}/src" "${IM2_SDK_SOURCE_DIR}/src/codegen" "${IM2_SDK_DIR}/include"
+        "${IM2_SDK_SOURCE_DIR}/include")
+    target_compile_definitions(iron_man_2_title_shutdown_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
+        "IM2_PATCH_DIR=\"${IM2_PATCH_DIR}\"" "IM2_SDK_SOURCE_DIR=\"${IM2_SDK_SOURCE_DIR}\"")
+    target_link_libraries(iron_man_2_title_shutdown_tests PRIVATE im2::sdk Threads::Threads)
+    add_test(NAME iron_man_2_title_shutdown_tests COMMAND iron_man_2_title_shutdown_tests)
+    set_tests_properties(iron_man_2_title_shutdown_tests PROPERTIES LABELS "cpu-runtime" TIMEOUT 120)
 
     # keybinds.h needs the TRG settings interface only, found where tools/build.ps1 looks for the launcher.
     set(_trg_test_candidates)
@@ -678,7 +693,8 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_gpu_stability_group iron_man_2_gpu_stability_tests iron_man_2_shader_storage_tests)
     im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
-    im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests)
+    im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests
+        iron_man_2_title_shutdown_tests)
     im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests
         iron_man_2_gpu_presentation_tests)
     im2_add_test_group(iron_man_2_linux_vulkan_parity_group iron_man_2_linux_vulkan_parity_tests
