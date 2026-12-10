@@ -140,7 +140,7 @@ add_library(iron_man_2_launcher STATIC
     "${_localization_code}")
 target_include_directories(iron_man_2_launcher PUBLIC src)
 target_link_libraries(iron_man_2_launcher PUBLIC iron_man_2_common_logging iron_man_2_common_core iron_man_2_frame_rate
-    iron_man_2_ultrawide_diagnostics iron_man_2_skip_intro iron_man_2_installer iron_man_2_lzx im2::sdk trg::launcher)
+    iron_man_2_ultrawide_diagnostics iron_man_2_skip_intro iron_man_2_gameplay_qol iron_man_2_installer iron_man_2_lzx im2::sdk trg::launcher)
 target_link_libraries(iron_man_2_launcher PRIVATE Threads::Threads)
 if(WIN32)
     set_source_files_properties(src/updater/third_party/miniz/miniz.c PROPERTIES
@@ -154,6 +154,8 @@ target_compile_definitions(iron_man_2_launcher PRIVATE
 # DEBUG_SAULO: temporary automatic GPU diagnostics in non-Release builds.
 target_compile_definitions(iron_man_2_launcher PUBLIC
     $<$<NOT:$<CONFIG:Release>>:IM2_DEV_GPU_DIAGNOSTICS=1>)
+target_compile_definitions(iron_man_2_launcher PUBLIC
+    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_QOL_DIAGNOSTICS=1>)
 
 if(IM2_BUG_REPORT_URL)
     string(TOLOWER "${IM2_BUG_REPORT_URL}" _incident_url)

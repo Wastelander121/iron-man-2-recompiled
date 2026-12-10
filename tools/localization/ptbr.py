@@ -548,6 +548,67 @@ def cmd_achievements(args):
     return 0 if achievement_report(image, args.show) else 1
 
 
+def qol_report(show=20):
+    """The port's own Exit Game label: one row per language and no English fallback."""
+    path = ROOT / 'localization' / 'qol' / 'strings.tsv'
+    expected = ['en', 'pt-BR', 'fr', 'de', 'it', 'es']
+    errors = []
+    rows = {}
+    try:
+        lines = path.read_text(encoding='utf-8-sig').splitlines()
+    except OSError as exc:
+        print('QoL strings: cannot read %s: %s' % (path, exc))
+        return False
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        columns = line.split('\t')
+        if number == 1:
+            if columns != ['key', 'exit_game']:
+                errors.append('header: expected key, exit_game')
+            continue
+        if len(columns) != 2:
+            errors.append('row %d: expected two tab-separated columns' % number)
+            continue
+        key, exit_game = columns
+        if key in rows:
+            errors.append('row %d: duplicate language %s' % (number, key))
+        rows[key] = (exit_game,)
+    for key in expected:
+        if key not in rows:
+            errors.append('missing language %s' % key)
+    pt_path = ROOT / 'localization' / 'pt-BR' / 'qol.tsv'
+    try:
+        pt_lines = [line.split('\t') for line in pt_path.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+    except OSError as exc:
+        errors.append('cannot read %s: %s' % (pt_path, exc))
+        pt_lines = []
+    if pt_lines:
+        if pt_lines[0] != ['key', 'exit_game'] or len(pt_lines) != 2:
+            errors.append('pt-BR/qol.tsv: expected the header and one pt-BR row')
+        elif pt_lines[1][0] != 'pt-BR':
+            errors.append('pt-BR/qol.tsv: expected the pt-BR key')
+        elif tuple(pt_lines[1][1:]) != rows.get('pt-BR'):
+            errors.append('pt-BR/qol.tsv differs from localization/qol/strings.tsv')
+    english = rows.get('en')
+    for key, texts in rows.items():
+        if any(not text.strip() for text in texts):
+            errors.append('%s: an empty string' % key)
+        if english and key != 'en' and texts == english:
+            errors.append('%s: the label is still English' % key)
+        for text in texts:
+            if not all(drawable(c) for c in text):
+                errors.append('%s: letters outside the supported set' % key)
+    print('QoL strings: %d languages, 1 string each, %d errors' % (len(rows), len(errors)))
+    for error in errors[:show]:
+        print('  error:', error)
+    return not errors
+
+
+def cmd_qol(args):
+    return 0 if qol_report(args.show) else 1
+
+
 def cmd_export(args):
     texts = distinct(english())
     entries = load_sheet()
@@ -581,10 +642,12 @@ def main():
     p.add_argument('--show', type=int, default=20)
     p = sub.add_parser('export')
     p.add_argument('file')
+    p = sub.add_parser('qol')
+    p.add_argument('--show', type=int, default=20)
     args = parser.parse_args()
     commands = {'extract': cmd_extract, 'batches': cmd_batches, 'check': cmd_merge, 'merge': cmd_merge,
                 'validate': cmd_validate, 'coverage': cmd_coverage, 'achievements': cmd_achievements,
-                'export': cmd_export}
+                'export': cmd_export, 'qol': cmd_qol}
     return commands[args.command](args)
 
 

@@ -448,6 +448,7 @@ void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters,
 
 void DrawGameplayPage(trg::Ui& ui) {
   ui.Combo("Language", kLanguageHelp, kLanguageSetting, kLanguageDefault, LanguageOptions());
+  ui.Toggle("Subtitles", "Shows subtitles during dialogue and cutscenes.", "iron_man_2_subtitles", true, "Off", "On");
   ui.Toggle("Skip intro",
             "Skips the logo videos shown while the game starts. Story and gameplay videos still play.",
             kSkipIntroSetting.data(), false, "Off", "On");

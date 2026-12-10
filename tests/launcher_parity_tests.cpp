@@ -126,7 +126,7 @@ std::vector<std::string> WatchedKeys() {
                                    "swap_post_effect", "native_2x_msaa", "anisotropic_override", kLanguageSetting,
                                    std::string(kSkipIntroSetting), "iron_man_2_show_fps",
                                    "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
-                                   "iron_man_2_achievement_notifications", "mnk_mode", "detailed_logging",
+                                   "iron_man_2_achievement_notifications", "iron_man_2_subtitles", "mnk_mode", "detailed_logging",
                                    "iron_man_2_launcher"};
   for (std::string_view key : kVsyncOffSettings) {
     keys.emplace_back(key);
@@ -779,7 +779,7 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
   {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Gameplay");
-    EXPECT(Changed(walk, {kLanguageSetting, kSkipIntroSetting, "iron_man_2_show_fps",
+    EXPECT(Changed(walk, {kLanguageSetting, "iron_man_2_subtitles", kSkipIntroSetting, "iron_man_2_show_fps",
                           "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
                           "iron_man_2_achievement_notifications"}));
     EXPECT(walk.hidden == 0);
@@ -1418,6 +1418,14 @@ void TestSizes(isolation::TestSandbox& sandbox) {
         }
         EXPECT(crawl.hidden == 0);
       }
+
+      // The Gameplay page, now one row longer, stays reachable at every scaling.
+      {
+        Fixture scaled(folders, screen);
+        const PageWalk walk = ActivatePage(scaled, "Gameplay");
+        EXPECT(walk.hidden == 0);
+        EXPECT(walk.changed.count("iron_man_2_subtitles") == 1);
+      }
     }
   }
 }
@@ -1514,6 +1522,9 @@ void TestLocalization(isolation::TestSandbox& sandbox) {
     fixture.launcher->RequestPlay();
     fixture.Frames(3);
     EXPECT(std::string_view(Tr("Skip intro")) != "Skip intro");
+    EXPECT(std::string_view(Tr("Subtitles")) != "Subtitles");
+    EXPECT(std::string_view(Tr("Shows subtitles during dialogue and cutscenes.")) !=
+           "Shows subtitles during dialogue and cutscenes.");
   }
   std::set<std::string> translations;
   for (const localization::UiTextRow& row : table.rows) {

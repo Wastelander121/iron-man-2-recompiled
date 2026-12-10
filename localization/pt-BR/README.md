@@ -38,6 +38,8 @@ python tools/localization/ptbr.py achievements
 - Achievements: 50 of 50 names and descriptions.
 - The game font draws the accented letters used (á à â ã é ê í ó ô õ ú ü ç and their capitals). It has no `ª`, which is not used.
 
+The port's own Gameplay quality-of-life strings are not part of the disc's table and are counted separately. `qol.tsv` holds the Brazilian Portuguese row; `localization/qol/strings.tsv` holds all six languages, and `python tools/localization/ptbr.py qol` validates them. They are served by the menu overlay, not by `DVD_StringTables.pkg`, so the 1,415 and 1,565 figures above are unchanged.
+
 ## Limitations
 
 - Text drawn inside textures or videos is not translated.

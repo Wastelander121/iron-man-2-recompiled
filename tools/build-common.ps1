@@ -208,6 +208,13 @@ function Read-CMakeCache([string]$BuildDir) {
 }
 
 function Find-ForeignTool([string]$BuildDir) {
+    $toolVariables = @(
+        'CMAKE_C_COMPILER', 'CMAKE_CXX_COMPILER', 'CMAKE_ASM_COMPILER', 'CMAKE_CUDA_COMPILER',
+        'CMAKE_C_COMPILER_AR', 'CMAKE_CXX_COMPILER_AR', 'CMAKE_C_COMPILER_RANLIB', 'CMAKE_CXX_COMPILER_RANLIB',
+        'CMAKE_LINKER', 'CMAKE_AR', 'CMAKE_RANLIB', 'CMAKE_MT', 'CMAKE_RC_COMPILER', 'CMAKE_NM',
+        'CMAKE_OBJCOPY', 'CMAKE_OBJDUMP', 'CMAKE_STRIP', 'CMAKE_MAKE_PROGRAM', 'CMAKE_LIPO',
+        'CMAKE_INSTALL_NAME_TOOL'
+    )
     $files = @(Join-Path $BuildDir 'CMakeCache.txt')
     $versions = Join-Path $BuildDir 'CMakeFiles'
     if (Test-Path -LiteralPath $versions -PathType Container) {
@@ -218,7 +225,24 @@ function Find-ForeignTool([string]$BuildDir) {
     foreach ($file in $files) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
         foreach ($line in [IO.File]::ReadAllLines($file)) {
-            if ($line -match '^(set\(|[^/#:=]+:[A-Z]+=).*[\\/](msys64|msys2|mingw64|mingw32|mingw)[\\/]') { return $line }
+            $name = $null
+            $value = $null
+            if ($line -match '^([^/#:=]+):[A-Z]+=(.*)$') {
+                $name = $Matches[1]
+                $value = $Matches[2]
+            }
+            elseif ($line -match '^set\(\s*([A-Za-z0-9_]+)\s+"([^"]*)"') {
+                $name = $Matches[1]
+                $value = $Matches[2]
+            }
+            elseif ($line -match '^set\(\s*([A-Za-z0-9_]+)\s+([^\)\s]+)') {
+                $name = $Matches[1]
+                $value = $Matches[2]
+            }
+            if ($name -and $toolVariables -contains $name -and
+                $value -match '[\\/](msys64|msys2|mingw64|mingw32|mingw)[\\/]') {
+                return $line
+            }
         }
     }
     return $null

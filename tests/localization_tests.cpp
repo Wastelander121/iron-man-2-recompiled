@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "embedded_file.h"
+#include "gameplay_qol.h"
 #include "language.h"
 #include "localization/achievement_text.h"
 #include "localization/active_language.h"
@@ -24,6 +26,11 @@
 #include "test_isolation.h"
 #include "updater/sha256.h"
 #include "updater/third_party/miniz/miniz.h"
+
+#include <rex/ppc/recompiled_code.h>
+
+REX_EXTERN(__imp__sub_82308150) {}
+REX_EXTERN(__imp__sub_82229538) {}
 
 namespace iron_man_2 {
 extern const EmbeddedFile kLocalizationFiles[];
@@ -375,6 +382,47 @@ void TestPreparedCache() {
   CHECK(files == 1);
 }
 
+std::vector<uint8_t> ReadBytes(const fs::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return {};
+  return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+fs::path FindInstalledGame(const fs::path& root) {
+  std::error_code ec;
+  const fs::path builds = root / "out" / "build";
+  if (!fs::is_directory(builds, ec)) return {};
+  for (const auto& entry : fs::directory_iterator(builds, ec)) {
+    const fs::path game = entry.path() / "game";
+    if (fs::exists(game / "DVD_StringTables.pkg", ec) &&
+        fs::exists(game / "DVD_CoreGameCode_ReleaseFinal.pkg", ec)) {
+      return game;
+    }
+  }
+  return {};
+}
+
+void TestMenusAndTranslationTogether() {
+  std::printf("the menu overlay and the Portuguese table are independent and read only\n");
+  const fs::path game = FindInstalledGame(fs::path(IM2_REPO_ROOT));
+  if (game.empty()) {
+    std::printf("  SKIP combined package test: no installed game with both packages\n");
+    return;
+  }
+  const std::vector<uint8_t> tables = ReadBytes(game / "DVD_StringTables.pkg");
+  const std::vector<uint8_t> core = ReadBytes(game / "DVD_CoreGameCode_ReleaseFinal.pkg");
+  CHECK(!tables.empty() && !core.empty());
+  const l10n::StringTableOverlay translated = l10n::TranslateStringTables(tables, l10n::PortugueseBrazilGameText());
+  CHECK(translated.error.empty());
+  CHECK(translated.served > 1000);
+  CHECK(translated.compressed <= translated.capacity);
+  const iron_man_2::GameplayQoLPackage menus = iron_man_2::PatchCoreGameCodePackage(core, "pt-BR");
+  CHECK(menus.error.empty());
+  CHECK(menus.compressed <= menus.capacity);
+  CHECK(ReadBytes(game / "DVD_StringTables.pkg") == tables);
+  CHECK(ReadBytes(game / "DVD_CoreGameCode_ReleaseFinal.pkg") == core);
+}
+
 void TestAchievementText() {
   std::printf("achievements: text only, ids and everything else kept\n");
   const l10n::AchievementTextTable& table = l10n::PortugueseBrazilAchievementText();
@@ -489,6 +537,7 @@ int main() {
   TestStringTableRoundTrip();
   TestTranslatedPackage();
   TestPreparedCache();
+  TestMenusAndTranslationTogether();
   TestAchievementText();
   TestLauncherText();
   TestSources();

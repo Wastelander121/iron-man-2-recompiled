@@ -90,6 +90,15 @@ add_library(iron_man_2_ultrawide_diagnostics STATIC src/ultrawide_diagnostics.cp
 target_include_directories(iron_man_2_ultrawide_diagnostics PUBLIC src)
 target_link_libraries(iron_man_2_ultrawide_diagnostics PUBLIC iron_man_2_common_core im2::sdk)
 
+add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp)
+target_include_directories(iron_man_2_gameplay_qol PUBLIC src)
+target_link_libraries(iron_man_2_gameplay_qol PUBLIC iron_man_2_common_logging iron_man_2_common_core im2::sdk)
+if(MSVC)
+    target_compile_options(iron_man_2_gameplay_qol PRIVATE /utf-8)
+endif()
+target_compile_definitions(iron_man_2_gameplay_qol PRIVATE
+    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_QOL_DIAGNOSTICS=1>)
+
 add_executable(iron_man_2_prepare_xex EXCLUDE_FROM_ALL tools/prepare-xex.cpp)
 target_link_libraries(iron_man_2_prepare_xex PRIVATE iron_man_2_installer)
 if(MINGW)
@@ -452,6 +461,20 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E false)
     endif()
 
+    # Gameplay quality of life: the Subtitles setting and its guest preference, the six-language Exit Game overlay and
+    # the host exit channel, on the real core package and image when the repository has them.
+    add_executable(iron_man_2_gameplay_qol_tests tests/gameplay_qol_tests.cpp
+        src/updater/third_party/miniz/miniz.c src/settings_file.cpp)
+    target_include_directories(iron_man_2_gameplay_qol_tests PRIVATE src tests)
+    target_compile_definitions(iron_man_2_gameplay_qol_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
+    target_link_libraries(iron_man_2_gameplay_qol_tests PRIVATE iron_man_2_gameplay_qol iron_man_2_common_logging
+        iron_man_2_common_core im2::sdk Threads::Threads)
+    if(MSVC)
+        target_compile_options(iron_man_2_gameplay_qol_tests PRIVATE /utf-8)
+    endif()
+    add_test(NAME iron_man_2_gameplay_qol_tests COMMAND iron_man_2_gameplay_qol_tests)
+    set_tests_properties(iron_man_2_gameplay_qol_tests PROPERTIES LABELS "gameplay-qol" TIMEOUT 120)
+
     # The Bug Report client: package, privacy filter, crash dumps, My reports, task ownership, and the exchange with the
     # report service. The service tests talk to the Worker's own protocol code on the loopback interface (tools/test.ps1).
     if(IM2_TRG_TEST_INCLUDE)
@@ -708,6 +731,7 @@ if(BUILD_TESTING)
         iron_man_2_skip_intro_fixture_tests)
     im2_add_test_group(iron_man_2_launcher_robustness_group iron_man_2_launcher_robustness_tests)
     im2_add_test_group(iron_man_2_localization_group iron_man_2_localization_tests)
+    im2_add_test_group(iron_man_2_gameplay_qol_group iron_man_2_gameplay_qol_tests)
     im2_add_test_group(iron_man_2_updater_hardening_group ${_updater_hardening_tests})
     im2_add_test_group(iron_man_2_bug_report_feedback_group ${_bug_report_feedback_tests})
     im2_add_test_group(iron_man_2_build_test_release_hardening_group iron_man_2_build_release_hardening_tests

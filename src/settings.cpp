@@ -68,6 +68,7 @@ std::vector<std::string> GameSettingKeys() {
       "iron_man_2_show_render_resolution",
       "iron_man_2_show_frame_counter",
       "iron_man_2_achievement_notifications",
+      "iron_man_2_subtitles",
       "detailed_logging",
       "mnk_mode",
   };

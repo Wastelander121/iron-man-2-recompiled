@@ -18,6 +18,7 @@ class IronMan2Settings : public rex::SettingOwner {
   REX_SETTING(rex::i32, relaunch_attempt, 0, "Bounded relaunch attempt count (transient)", rex::Range{0, 16},
               rex::kNoSave);
   REX_SETTING(bool, skip_intro, false, "Start directly at the title screen");
+  REX_SETTING(bool, subtitles, true, "Show subtitles during dialogue and cutscenes");
   REX_SETTING(bool, show_fps, true, "Show the frame rate in the window title");
   REX_SETTING(bool, show_render_resolution, false, "Show the render resolution in the window title");
   REX_SETTING(bool, show_frame_counter, false, "Show the frame counter in the corner (F2 toggles it)");

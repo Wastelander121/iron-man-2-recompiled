@@ -15,6 +15,7 @@ constexpr auto kAliases = std::to_array<SettingAlias>({
     {"iron_man_2_launcher", "iron_man_2.launcher"},
     {"iron_man_2_skip_launcher", "iron_man_2.skip_launcher"},
     {"iron_man_2_skip_intro", "iron_man_2.skip_intro"},
+    {"iron_man_2_subtitles", "iron_man_2.subtitles"},
     {"iron_man_2_show_fps", "iron_man_2.show_fps"},
     {"iron_man_2_show_render_resolution", "iron_man_2.show_render_resolution"},
     {"iron_man_2_show_frame_counter", "iron_man_2.show_frame_counter"},

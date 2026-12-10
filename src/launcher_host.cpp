@@ -44,6 +44,7 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "frame_counter.h"
 #include "game_files.h"
 #include "game_manifest.h"
+#include "gameplay_qol.h"
 #include "graphics_adapters.h"
 #include "graphics_detection.h"
 #include "graphics_failure.h"
@@ -66,6 +67,7 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "settings.h"
 #include "sha256.h"
 #include "skip_intro.h"
+#include "subtitles.h"
 #include "system_info.h"
 #include "ultrawide_diagnostics.h"
 #include "vulkan_layer_policy.h"
@@ -351,7 +353,9 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
   rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     TeardownTitleUi();
     ApplyPortugueseText(title);
+    ApplyGameplayQoL(title);
     LogSkipIntroState();
+    LogSubtitlesState();
     ApplyAchievementToastSettings(Settings().achievement_notifications.Get());
     LogUltrawideDiagnosticsState();
     EnterStartupPhase(StartupPhase::kGuestExecution);
@@ -381,6 +385,22 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     } else {
       REXLOG_INFO("Portuguese (Brazil) achievements: {} of {} translated", achievements.translated,
                   achievements.total);
+    }
+  }
+
+  // The overlay adds Exit Game to the game's own menus. A package that differs, a cache that cannot be written or a
+  // link the runtime refuses keeps the original menus and is logged; the installed game is never written.
+  void ApplyGameplayQoL(rex::kernel::TitleRuntime& title) {
+    const fs::path cache = UserRoot() / "cache" / "gameplay_qol" / "im2-qol-b8e521";
+    const GameplayQoLLink link =
+        LinkGameplayQoLPackage(title.GetFileSystem(), cache, Settings().language.Get());
+    if (link.active) {
+      REXLOG_INFO("Gameplay QoL: {}", link.summary);
+#ifdef IM2_DEV_QOL_DIAGNOSTICS
+      REXLOG_INFO("[DEBUG_SAULO][QoL] core package mounted and linked");
+#endif
+    } else {
+      REXLOG_WARN("Gameplay QoL: Exit Game not added, {}", link.summary);
     }
   }
 

@@ -29,6 +29,7 @@
 - **Bug Report page** with a preview of exactly what is sent.
 - **Self-updater** for the stable channel, SHA-256 verified.
 - **Brazilian Portuguese translation**: this port's own translation of the game's text, subtitles, achievements and launcher, applied at runtime over the English game. See [Languages](#languages).
+- **Subtitles and Exit Game**: a Subtitles setting on by default controls the game's own subtitle system, and the title and pause menus gain an Exit Game option that exits directly.
 
 ## What you need
 
@@ -107,10 +108,13 @@ Render resolution requires restarting the game. Settings for graphics options of
 ### Gameplay
 
 - **Language**: English (the default), Português (Brasil), French, German, Italian or Spanish, for both the launcher and the game. The launcher switches as soon as it is chosen; the game uses it from the next start. See [Languages](#languages).
+- **Subtitles** (on by default): shows the game's own subtitles during dialogue and cutscenes. It is applied to the game's native `ShowSubtitles` preference after the profile loads; changing the in-game option writes the choice back to the launcher, so neither side overwrites the other. The game's own Subtitle Options menus keep working.
 - **Skip intro** (off by default): skips only the startup logos (SEGA, CRIWARE, Havok and Marvel). Cutscenes, menus and gameplay videos still play.
 - **Frame rate in title** (on by default) and **Render resolution in title** (off by default) show the game's measured FPS and the render resolution in the window title.
 - **Frame counter** shows the FPS in a screen corner and is toggled with **F2**.
 - **Achievement notifications** (on by default) shows a notice once when an achievement unlocks.
+
+The game's title menu and its in-game pause menu also gain **Exit Game** as their last option. Selecting it asks the runtime to stop the title immediately, without a confirmation dialog, through its official shutdown lifecycle and with an intentional `InGameQuit` exit classification. Each added row binds its own selection action to a dedicated event, so hovering, cancelling or selecting an original row never exits. The headquarters pause menu gains it in its previously hidden last row. Exit Game and the subtitle page have been tested headlessly; the menu rows have not yet been validated on screen.
 
 Skip intro, the window title and the frame counter have not been validated in gameplay yet.
 

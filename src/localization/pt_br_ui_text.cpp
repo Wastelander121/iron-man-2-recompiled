@@ -364,6 +364,8 @@ Shows the game's frame rate in the corner. F2 toggles it while playing.	Mostra a
 Shows the game's render resolution in the window title	Mostra a resolução de render do jogo no título da janela
 Shows the round trip to the other players in game. F3 switches it while playing.	Mostra, durante o jogo, o tempo de ida e volta até os outros jogadores. F3 liga ou desliga enquanto você joga.
 Skip intro	Pular introdução
+Subtitles	Legendas
+Shows subtitles during dialogue and cutscenes.	Exibe legendas durante di?logos e cenas.
 Slow as a Turtle	Lento como uma Tartaruga
 Smooths jagged edges after the frame is drawn. Extreme is softer but cleaner.	Suaviza as bordas serrilhadas depois que o quadro é desenhado. Extreme deixa a imagem mais suave, porém mais limpa.
 Space	Espaço
