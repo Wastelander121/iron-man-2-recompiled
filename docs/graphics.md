@@ -33,14 +33,16 @@ Both options are off by default, record each distinct case only once up to a lim
 
 ## Frame profile
 
-`gpu.xenos.frame_profile = true`, off by default, is a temporary diagnostic that writes two `Frame profile:` lines to the log about every five seconds without changing rendering. Add the line to `user_data/settings.toml` and remove it after measuring.
+`gpu.xenos.frame_profile = true`, off by default, is a temporary diagnostic that writes two `Frame profile:` lines to the log about every five seconds without changing rendering. Development builds (not Release) turn it on automatically; in a Release build, add the line to `user_data/settings.toml` and remove it after measuring.
 
 | Line | Contents (averages per frame unless noted) |
 | --- | --- |
-| First | FPS, average and longest frame time; GPU time of the submissions, resolves and FXAA; command thread CPU time, time waiting for the game and for GPU fences, and the CPU time of queue submission, resolves, swap and present |
-| Second | Draws, resolves and resolved megabytes, texture cache hits; texture misses, texture loads and render targets created in the whole window; host texture memory, render resolution and video memory use against its budget |
+| First | FPS, average and longest frame time; GPU time of the submissions, resolves, EDRAM ownership transfers, texture loads and FXAA; command thread CPU time, time waiting for the game and for GPU fences, and the CPU time of queue submission, resolves, swap and present |
+| Second | Draws, resolves and resolved megabytes, EDRAM ownership transfers and the render target updates that recorded them, texture cache hits; texture misses, texture loads with their guest megabytes and how many were scaled resolve textures, render targets created and GPU spans that found no free timestamp pair, in the whole window; host texture memory, render resolution and video memory use against its budget |
 
-GPU times come from timestamp queries that are read after their submission completes, so nothing waits for them, and show `n/a` when none were measured. Command thread CPU time is the frame time minus the two waits. Present is timed on the presentation path and can overlap the other times. Intermediate buffer sizes are listed by `render_target_diagnostics`.
+GPU times come from timestamp queries that are read after their submission completes, so nothing waits for them, and show `n/a` when none were measured. Transfer and texture load times are part of the submission time, not added to it; transfers recorded for a resolve clear are counted with the resolve.
+
+Log 039 (RTX 4070, 2560x1440, 240 FPS, MSAA 2x, FXAA) measured 9 to 11 ms of GPU time per frame in combat, of which EDRAM ownership transfers took 2.5 to 4.3 ms (40 to 59 transfers per frame) and texture loads 1.1 to 1.35 ms, with more than 4000 draws per frame in some scenes. The same session ended in a Direct3D 12 device hang (`DEVICE_HUNG` at an indexed draw); its cause is not identified. Command thread CPU time is the frame time minus the two waits. Present is timed on the presentation path and can overlap the other times. Intermediate buffer sizes are listed by `render_target_diagnostics`.
 
 ## Frame capture
 

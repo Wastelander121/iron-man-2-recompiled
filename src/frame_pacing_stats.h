@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace iron_man_2 {
 
@@ -19,6 +22,10 @@ struct FramePacingSummary {
   double min_ms = 0.0;
   double max_ms = 0.0;
   double jitter_ms = 0.0;
+  // Nearest-rank percentiles of the frame times; 0 without frames.
+  double p95_ms = 0.0;
+  double p99_ms = 0.0;
+  double p999_ms = 0.0;
   uint64_t late = 0;
 
   double update_hz() const { return real_seconds > 0.0 ? double(frames) / real_seconds : 0.0; }
@@ -30,12 +37,17 @@ struct FramePacingSummary {
   // 1.0 when the game's clock keeps up with real time, whatever the time scale.
   double clock_speed() const { return real_seconds > 0.0 ? clock_seconds / real_seconds : 0.0; }
   double average_time_scale() const { return clock_seconds > 0.0 ? game_seconds / clock_seconds : 0.0; }
+  // The frame rate the slowest 1% and 0.1% of the frames stay under.
+  double low_1_fps() const { return p99_ms > 0.0 ? 1000.0 / p99_ms : 0.0; }
+  double low_01_fps() const { return p999_ms > 0.0 ? 1000.0 / p999_ms : 0.0; }
 };
 
 class FramePacingStats {
  public:
   // A frame later than this share of the target period counts as late (a dropped slot).
   static constexpr double kLateFactor = 1.5;
+  // Frame times kept per window for the percentiles: 240 FPS for 68 s. Later frames count everywhere else.
+  static constexpr size_t kMaxSamples = 16384;
 
   // interval: real seconds since the previous swap. clock_step: the game's step before its time scale (1 / measured
   // FPS). time_scale: the script time scale of the frame. target: the configured period.
@@ -60,6 +72,12 @@ class FramePacingStats {
     m2_ms_ += delta * (ms - mean_ms_);
     min_ms_ = std::min(min_ms_, ms);
     max_ms_ = std::max(max_ms_, ms);
+    if (samples_.size() < kMaxSamples) {
+      if (samples_.capacity() < kMaxSamples) {
+        samples_.reserve(kMaxSamples);
+      }
+      samples_.push_back(float(ms));
+    }
     if (target > 0.0 && interval > target * kLateFactor) {
       ++late_;
     }
@@ -82,7 +100,16 @@ class FramePacingStats {
     if (frames_ > 1) {
       summary.jitter_ms = std::sqrt(std::max(0.0, m2_ms_ / double(frames_)));
     }
+    if (!samples_.empty()) {
+      std::sort(samples_.begin(), samples_.end());
+      summary.p95_ms = Percentile(0.95);
+      summary.p99_ms = Percentile(0.99);
+      summary.p999_ms = Percentile(0.999);
+    }
+    std::vector<float> samples = std::move(samples_);
+    samples.clear();
     *this = {};
+    samples_ = std::move(samples);
     return summary;
   }
 
@@ -97,6 +124,13 @@ class FramePacingStats {
   double min_ms_ = 0.0;
   double max_ms_ = 0.0;
   uint64_t late_ = 0;
+  std::vector<float> samples_;
+
+  // samples_ sorted ascending.
+  double Percentile(double fraction) const {
+    const size_t rank = size_t(std::ceil(fraction * double(samples_.size())));
+    return samples_[std::clamp<size_t>(rank, 1, samples_.size()) - 1];
+  }
 };
 
 }  // namespace iron_man_2

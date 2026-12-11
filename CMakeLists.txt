@@ -90,7 +90,7 @@ add_library(iron_man_2_ultrawide_diagnostics STATIC src/ultrawide_diagnostics.cp
 target_include_directories(iron_man_2_ultrawide_diagnostics PUBLIC src)
 target_link_libraries(iron_man_2_ultrawide_diagnostics PUBLIC iron_man_2_common_core im2::sdk)
 
-add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp)
+add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp src/flight_telemetry.cpp)
 target_include_directories(iron_man_2_gameplay_qol PUBLIC src)
 target_link_libraries(iron_man_2_gameplay_qol PUBLIC iron_man_2_common_logging iron_man_2_common_core im2::sdk)
 if(MSVC)
@@ -299,6 +299,28 @@ if(BUILD_TESTING)
     rexglue_apply_target_settings(iron_man_2_guest_timing_fixture_tests)
     add_test(NAME iron_man_2_guest_timing_fixture_tests COMMAND iron_man_2_guest_timing_fixture_tests)
     set_tests_properties(iron_man_2_guest_timing_fixture_tests PROPERTIES LABELS "display-timing" TIMEOUT 120)
+
+    set(_flight_fixture_sources)
+    foreach(_function sub_823CE9F8 sub_82238270 sub_821A6DD8 __savegprlr_28 __restgprlr_28 __savefpr_24
+            __restfpr_24 __savefpr_25 __restfpr_25)
+        set(_fixture "${_fixture_dir}/flight/${_function}.inc")
+        add_custom_command(OUTPUT "${_fixture}"
+            COMMAND "${CMAKE_COMMAND}" "-DGENERATED_DIR=${PROJECT_SOURCE_DIR}/generated/default"
+                "-DFUNCTION=${_function}" "-DOUTPUT=${_fixture}" -P "${PROJECT_SOURCE_DIR}/tests/extract_guest_function.cmake"
+            DEPENDS "${PROJECT_SOURCE_DIR}/generated/codegen-inputs.stamp" "${PROJECT_SOURCE_DIR}/tests/extract_guest_function.cmake"
+            VERBATIM)
+        list(APPEND _flight_fixture_sources "${_fixture}")
+    endforeach()
+    add_executable(iron_man_2_flight_fixture_tests tests/flight_fixture_tests.cpp ${_flight_fixture_sources})
+    target_include_directories(iron_man_2_flight_fixture_tests PRIVATE src tests "${_fixture_dir}/flight"
+        "${PROJECT_SOURCE_DIR}/generated/default" "${IM2_SDK_DIR}/include"
+        "${IM2_SDK_SOURCE_DIR}/include")
+    target_compile_definitions(iron_man_2_flight_fixture_tests PRIVATE
+        "IM2_IMAGE_FILE=\"${PROJECT_SOURCE_DIR}/game/analysis/default.image.bin\"")
+    target_link_libraries(iron_man_2_flight_fixture_tests PRIVATE iron_man_2_common_core im2::sdk Threads::Threads)
+    rexglue_apply_target_settings(iron_man_2_flight_fixture_tests)
+    add_test(NAME iron_man_2_flight_fixture_tests COMMAND iron_man_2_flight_fixture_tests)
+    set_tests_properties(iron_man_2_flight_fixture_tests PROPERTIES LABELS "display-timing" TIMEOUT 120)
 
     set(_skip_fixture_sources)
     foreach(_function sub_82306688 sub_82305518 sub_82314350 __savegprlr_18 __restgprlr_18 __savegprlr_29
@@ -725,7 +747,7 @@ if(BUILD_TESTING)
         iron_man_2_shader_storage_tests)
     im2_add_test_group(iron_man_2_advanced_graphics_group iron_man_2_advanced_graphics_tests)
     im2_add_test_group(iron_man_2_display_timing_group iron_man_2_display_timing_tests
-        iron_man_2_guest_timing_fixture_tests iron_man_2_render_scale_tests)
+        iron_man_2_guest_timing_fixture_tests iron_man_2_flight_fixture_tests iron_man_2_render_scale_tests)
     im2_add_test_group(iron_man_2_input_controller_group iron_man_2_input_controller_tests
         iron_man_2_input_deadlock_tests iron_man_2_input_deadlock_baseline_tests ${_input_sdl_device_tests})
     im2_add_test_group(iron_man_2_launcher_parity_group iron_man_2_launcher_parity_tests

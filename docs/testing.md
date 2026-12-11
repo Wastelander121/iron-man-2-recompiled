@@ -47,9 +47,9 @@ Without a window or graphics device, tests the GPU helpers of the installed plug
 - draw and sampler memos, deferred resolve writeback;
 - the bounded D3D12 submission queue with fences and device loss.
 
-It also checks the default values and sources of the GPU options, the patch series and ThinLTO/PGO, and prints informational microbenchmarks.
+It also checks the default values and sources of the GPU options, the patch series and ThinLTO/PGO, that the command processor has no guest-word wake, and prints informational microbenchmarks.
 
-`iron_man_2_gpu_presentation_tests` checks the presenter's downsampling passes, the frame profile report and its timestamp ring, and that the title's threads stop before the GPU detaches. It recomputes the hashes of the game's screen swizzle shader microcode, checks the pixel each host pixel reads at 1x to 4x render resolution and which draws shade every sample. It also checks the frame capture's gameplay selection, limits, band resolve tracking and DDS output, in an isolated temporary folder, and the capture folder of development builds. On Windows it also runs the presenter's bilinear shader on the Direct3D 12 software adapter, without a window, and compares the reduced synthetic image with the exact average. The Vulkan presentation path has no image test.
+`iron_man_2_gpu_presentation_tests` checks the presenter's downsampling passes, the frame profile report, its timestamp ring (wraparound, exhaustion, several submissions in flight, no pair reused before its submission completes) and the transfer and texture load spans, and that the title's threads stop before the GPU detaches. It recomputes the hashes of the game's screen swizzle shader microcode, checks the pixel each host pixel reads at 1x to 4x render resolution and which draws shade every sample. It also checks the frame capture's gameplay selection, limits, band resolve tracking and DDS output, in an isolated temporary folder, and the capture folder of development builds. On Windows it also runs the presenter's bilinear shader on the Direct3D 12 software adapter, without a window, and compares the reduced synthetic image with the exact average. The Vulkan presentation path has no image test.
 
 ### DisplayTiming
 
@@ -59,7 +59,7 @@ Without a window or graphics device, tests:
 - the D3D12 swap chain frame latency;
 - the presenter's letterbox/pillarbox fit at 4:3, 16:10, 16:9, 21:9 and 32:9;
 - the Vulkan presentation modes for VSync;
-- the frame rate choices (30, 60 by default and 90 to 240), their fallback for other values including the removed Unlimited, the host limiter, the pacing statistics, the recompiled frame timer at 300 to 1000 FPS and the recompiled D3D read-pointer wait ending on a stop request;
+- the frame rate choices (30, 60 by default and 90 to 240), their fallback for other values including the removed Unlimited, the host limiter, the pacing statistics and their percentiles, the recompiled frame timer at 300 to 1000 FPS, the recompiled D3D read-pointer wait ending on a stop request, and the recompiled D3D GPU waits polling without sleeping at every call site;
 - the real recompiled functions of the D3D flip callback (under the frame rate hook) and of the game's frame timer;
 - the game's aspect, projection (Hor+ with a fixed vertical FOV) and EDRAM tile rules on the `default.xex` image in `game/analysis` (15 to 240 FPS, stalls and pause; aspect from 4:3 to 32:9);
 - the functions observed by the ultrawide diagnostics;

@@ -1,0 +1,92 @@
+DEBUG_SAULO: Direct3D 12 half of 0234.
+
+The command processor registers its span recorder once its timestamp queries exist and removes it at shutdown, counts
+the spans that find no free pair, and closes every open span at the end of a submission. The render target cache times
+and counts a draw's ownership transfers after the transfer short circuit.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index ee1979c06a973c4326b412ab78fa381daa76fd50..ad51ab0ac84fdf102c942345fc72b7108aa31dbb 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -1606,6 +1606,7 @@ void D3D12CommandProcessor::ShutdownContext() {
+   FrameCapture::Get().Stop();
+ 
+   FrameProfile::Get().SetEnabled(false);
++  FrameProfile::Get().SetSpanRecorder(nullptr, nullptr);
+   profile_mapping_ = nullptr;
+   profile_readback_.Reset();
+   profile_query_heap_.Reset();
+@@ -5071,6 +5072,16 @@ void D3D12CommandProcessor::InitializeProfileQueries() {
+   }
+   profile_mapping_ = static_cast<const u64*>(mapping);
+   profile_nanoseconds_per_tick_ = 1e9 / double(frequency);
++  FrameProfile::Get().SetSpanRecorder(&D3D12CommandProcessor::RecordProfileSpan, this);
++}
++
++void D3D12CommandProcessor::RecordProfileSpan(void* context, ProfileSpan span, bool begin) {
++  auto& command_processor = *static_cast<D3D12CommandProcessor*>(context);
++  if (begin) {
++    command_processor.BeginProfileSpan(span);
++  } else {
++    command_processor.EndProfileSpan(span);
++  }
+ }
+ 
+ void D3D12CommandProcessor::BeginProfileSpan(ProfileSpan span) {
+@@ -5078,10 +5089,12 @@ void D3D12CommandProcessor::BeginProfileSpan(ProfileSpan span) {
+     return;
+   }
+   const u32 pair = profile_ring_.Open(span, submission_current_);
+-  if (pair != TimestampRing::kNone) {
+-    deferred_command_list_.D3DEndQuery(profile_query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+-                                       pair * 2);
++  if (pair == TimestampRing::kNone) {
++    FrameProfile::Get().Count(ProfileCount::kUnmeasuredSpans);
++    return;
+   }
++  deferred_command_list_.D3DEndQuery(profile_query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                                     pair * 2);
+ }
+ 
+ void D3D12CommandProcessor::EndProfileSpan(ProfileSpan span) {
+@@ -5096,8 +5109,11 @@ void D3D12CommandProcessor::EndProfileSubmission() {
+   if (!profile_mapping_) {
+     return;
+   }
+-  EndProfileSpan(ProfileSpan::kResolve);
+-  EndProfileSpan(ProfileSpan::kFxaa);
++  for (size_t span = 0; span < size_t(ProfileSpan::kCount); ++span) {
++    if (ProfileSpan(span) != ProfileSpan::kSubmission) {
++      EndProfileSpan(ProfileSpan(span));
++    }
++  }
+   EndProfileSpan(ProfileSpan::kSubmission);
+   profile_ring_.ForEachOf(submission_current_, [this](u32 pair) {
+     deferred_command_list_.D3DResolveQueryData(
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index ee2580d4d3f70bf363819865ede0d99900837f90..90220f7f48fdd22bfa4fb0e8731184eab3a0253a 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -366,6 +366,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+ 
+   // DEBUG_SAULO: temporary frame profile.
+   void InitializeProfileQueries();
++  static void RecordProfileSpan(void* context, ProfileSpan span, bool begin);
+   void BeginProfileSpan(ProfileSpan span);
+   void EndProfileSpan(ProfileSpan span);
+   void EndProfileSubmission();
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 9142711d59b822b52a6bf2099ab6e6e66525a7ad..ddd0b332ab8244e62355f97f63ef0ba238dc67c3 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -3450,6 +3450,10 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+       return;
+     }
+   }
++  // DEBUG_SAULO: temporary frame profile.
++  const ProfileTransfersScope transfer_profile(
++      CountProfiledTransfers(render_target_count, render_targets, render_target_transfers,
++                             render_target_resolve_clear_values != nullptr));
+   auto get_cutout = [&](u32 render_target_index, bool stencil) -> const Transfer::Rectangle* {
+     if (!(cutout_render_targets & (static_cast<u32>(1) << render_target_index)) ||
+         (stencil && depth_only_cutout)) {

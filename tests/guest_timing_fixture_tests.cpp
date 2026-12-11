@@ -649,6 +649,31 @@ void TestGpuPollStop(GuestMemory& memory) {
   stop = false;
 }
 
+// Log 039: the GPU hung (DEVICE_HUNG) while the ring and fence waits blocked between polls; that blocking was removed.
+// At each call site of the poll, an unchanged word must cost a poll, never a sleep.
+void TestGpuPollNeverBlocks(GuestMemory& memory) {
+  std::atomic<bool> stop{false};
+  for (const u32 return_address : {0x8241C604u, 0x8241CC40u, 0x8241D6B8u, 0x8241EEACu, 0x82422024u, 0x82422A34u}) {
+    PPCContext ctx = PollContext(memory, &stop);
+    memory.Store32(kPollObject + 20, 0x1234);
+    const auto begin = std::chrono::steady_clock::now();
+    bool waiting = true;
+    for (int i = 0; i < 2000; ++i) {
+      ctx.r3.u64 = kPollObject;
+      ctx.lr = return_address;
+      sub_82416DD8(ctx, memory.base);
+      waiting = waiting && ctx.r3.u32 == 1;
+    }
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+    EXPECT(waiting && elapsed_ms < 250.0);
+  }
+  stop = true;
+  PPCContext ctx = PollContext(memory, &stop);
+  ctx.lr = 0x8241D6B8;
+  EXPECT(PollThrowsStop(memory, ctx));
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const std::filesystem::path image = IM2_IMAGE_FILE;
@@ -671,6 +696,7 @@ int main() {
                           {"recompiled flip callback under the frame-rate hook", TestFlipCallback},
                           {"recompiled frame timer at 15-240 FPS, stalls and pause", TestFrameTimer},
                           {"recompiled D3D read-pointer wait ends on a stop request", TestGpuPollStop},
+                          {"recompiled D3D GPU waits poll without blocking at every call site", TestGpuPollNeverBlocks},
                           {"recompiled display aspect, projection and EDRAM rule", TestDisplayEvidence},
                           {"True Ultrawide diagnostic hooks match the image", TestUltrawideDiagnostics}};
   for (const Group& group : groups) {

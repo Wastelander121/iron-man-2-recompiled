@@ -41,6 +41,7 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "controller_db.h"
 #include "diagnostics.h"
 #include "display_configuration.h"
+#include "flight_telemetry.h"
 #include "frame_counter.h"
 #include "game_files.h"
 #include "game_manifest.h"
@@ -358,6 +359,7 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     LogSkipIntroState();
     LogSubtitlesState();
     ApplyAchievementToastSettings(Settings().achievement_notifications.Get());
+    LogFlightTelemetryState();
     LogUltrawideDiagnosticsState();
     EnterStartupPhase(StartupPhase::kGuestExecution);
     achievements_key_ =

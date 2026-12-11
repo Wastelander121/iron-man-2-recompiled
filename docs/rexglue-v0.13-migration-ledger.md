@@ -239,6 +239,10 @@ ledger test matches patches by name, not by number.
 | `0230-invalid-texture-fetch-diagnostics.patch` | windows,linux | Iron Man 2 | The texture cache logs the slot, previous slot type, shaders and decoded descriptor of the first draw that reads each invalid-type fetch constant and the total at destruction; sampling behavior unchanged |
 | `0231-invalid-texture-fetch-shader-constants.patch` | windows,linux | Iron Man 2 | At the first draw that reads each invalid-type fetch constant, the values of up to 16 of the pixel shader's float constants (the shader can skip the fetch on a uniform branch); the destructor lists each distinct slot and constant with its count; sampling behavior unchanged |
 | `0232-shutdown-overrun-guest-registers.patch` | windows,linux | Iron Man 2 | When a guest thread overruns the title-stop timeout, logs its lr, ctr, r1, r3 and r31 to locate the guest loop it spins in; timeout and stop behavior unchanged |
+| `0234-gpu-frame-profile-transfers.patch` | windows,linux | Iron Man 2 | DEBUG_SAULO, temporary: the frame profile times EDRAM ownership transfers and texture loads on the GPU through a span recorder the backend registers, counts transfers, transfer passes, texture load bytes, scaled resolve loads and unmeasured spans; `TimestampRing` closes every span in its constructor |
+| `0235-d3d12-gpu-frame-profile-transfers.windows.patch` | windows | Iron Man 2 | DEBUG_SAULO, temporary: Direct3D 12 half of 0234 (span recorder, unmeasured spans, transfer scope in the render target cache) |
+| `0236-vulkan-gpu-frame-profile-transfers.windows.patch` | windows | Iron Man 2 | DEBUG_SAULO, temporary: Vulkan half of 0234 on the Windows stack |
+| `0237-vulkan-gpu-frame-profile-transfers.linux.patch` | linux | Iron Man 2 | DEBUG_SAULO, temporary: Vulkan half of 0234 on the Linux stack (render target cache context of the Linux series) |
 
 ## Decisions per patch
 

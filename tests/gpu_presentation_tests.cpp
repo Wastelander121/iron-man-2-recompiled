@@ -111,10 +111,13 @@ void TestTimestampRing() {
   CHECK(ring.Close(ProfileSpan::kSubmission) == 0);
   CHECK(ring.Open(ProfileSpan::kSubmission, 2) == 2);
   CHECK(ring.Close(ProfileSpan::kSubmission) == 2);
+  // Every span kind has its own open slot, including the transfer and texture load spans.
+  CHECK(ring.Open(ProfileSpan::kTransfer, 2) == 3 && ring.Open(ProfileSpan::kTextureLoad, 2) == 4);
+  CHECK(ring.Close(ProfileSpan::kTextureLoad) == 4 && ring.Close(ProfileSpan::kTransfer) == 3);
 
   std::vector<uint32_t> pairs;
   ring.ForEachOf(2, [&](uint32_t pair) { pairs.push_back(pair); });
-  CHECK((pairs == std::vector<uint32_t>{2}));
+  CHECK((pairs == std::vector<uint32_t>{4, 3, 2}));
 
   pairs.clear();
   const auto retire = [&](uint32_t pair, ProfileSpan) { pairs.push_back(pair); };
@@ -122,6 +125,9 @@ void TestTimestampRing() {
   CHECK(pairs.empty());
   ring.Retire(1, retire);
   CHECK((pairs == std::vector<uint32_t>{0, 1}));
+  pairs.clear();
+  ring.Retire(2, retire);
+  CHECK((pairs == std::vector<uint32_t>{2, 3, 4}));
 
   ring.Reset();
   uint32_t opened = 0;
@@ -132,6 +138,61 @@ void TestTimestampRing() {
   CHECK(opened == TimestampRing::kPairs);
   ring.Retire(3, [](uint32_t, ProfileSpan) {});
   CHECK(ring.Open(ProfileSpan::kFxaa, 4) != TimestampRing::kNone);
+
+  // The backend's pattern over many wraps (log 039 had ~150 spans per frame): three submissions in flight, each
+  // resolving exactly its own closed pairs, and no pair reused before the submission that wrote it completed.
+  ring.Reset();
+  constexpr uint64_t kInFlight = 3;
+  constexpr ProfileSpan kSpans[] = {ProfileSpan::kResolve, ProfileSpan::kTransfer, ProfileSpan::kTextureLoad};
+  std::vector<uint64_t> pair_owner(TimestampRing::kPairs, 0);
+  bool reused_early = false, resolved_exactly = true, exhausted = false, recovered = true;
+  uint64_t completed = 0;
+  for (uint64_t submission = 1; submission <= 200; ++submission) {
+    std::vector<uint32_t> opened;
+    const auto open = [&](ProfileSpan span) {
+      const uint32_t pair = ring.Open(span, submission);
+      if (pair == TimestampRing::kNone) {
+        exhausted = true;
+        return;
+      }
+      reused_early = reused_early || pair_owner[pair] > completed;
+      pair_owner[pair] = submission;
+      opened.push_back(pair);
+    };
+    open(ProfileSpan::kSubmission);
+    for (int i = 0; i < 150; ++i) {
+      open(kSpans[i % 3]);
+      ring.Close(kSpans[i % 3]);
+    }
+    ring.Close(ProfileSpan::kSubmission);
+    std::vector<uint32_t> resolved;
+    ring.ForEachOf(submission, [&](uint32_t pair) { resolved.push_back(pair); });
+    std::sort(opened.begin(), opened.end());
+    std::sort(resolved.begin(), resolved.end());
+    resolved_exactly = resolved_exactly && resolved == opened;
+    if (submission > kInFlight) {
+      completed = submission - kInFlight;
+      ring.Retire(completed, [](uint32_t, ProfileSpan) {});
+    }
+  }
+  CHECK(!reused_early && resolved_exactly && !exhausted);
+  // With nothing retired the ring runs out, refuses further spans, and takes them again once a submission completes.
+  ring.Reset();
+  uint32_t taken = 0;
+  for (uint64_t submission = 1; submission <= 10; ++submission) {
+    for (int i = 0; i < 200; ++i) {
+      if (ring.Open(ProfileSpan::kTextureLoad, submission) != TimestampRing::kNone) {
+        ++taken;
+      }
+      ring.Close(ProfileSpan::kTextureLoad);
+    }
+  }
+  CHECK(taken == TimestampRing::kPairs);
+  CHECK(ring.Open(ProfileSpan::kTransfer, 11) == TimestampRing::kNone);
+  uint32_t retired = 0;
+  ring.Retire(1, [&](uint32_t, ProfileSpan) { ++retired; });
+  recovered = retired == 200 && ring.Open(ProfileSpan::kTransfer, 11) == 0;
+  CHECK(recovered);
 }
 
 void TestFrameProfile() {
@@ -166,12 +227,48 @@ void TestFrameProfile() {
   CHECK(report.has_value());
   if (report) {
     CHECK(report->first.find("20.0 fps, frame 50.00 ms (longest 50.00)") != std::string::npos);
-    CHECK(report->first.find("GPU 40.00 ms (resolve n/a, FXAA n/a)") != std::string::npos);
+    CHECK(report->first.find("GPU 40.00 ms (resolve n/a, transfers n/a, texture loads n/a, FXAA n/a)") !=
+          std::string::npos);
     CHECK(report->first.find("CPU command thread 45.00 ms, game wait 5.00") != std::string::npos);
     CHECK(report->second.find("per frame 100 draws") != std::string::npos);
+    CHECK(report->second.find("0.0 EDRAM transfers in 0.0 passes") != std::string::npos);
+    CHECK(report->second.find("0 unmeasured GPU spans") != std::string::npos);
     CHECK(report->second.find("render 5120x2880 | video memory n/a") != std::string::npos);
   }
+
+  // Transfers and texture loads reach the backend recorder only while the profile is on; resolve clears are timed
+  // with their resolve.
+  struct Recorded {
+    std::vector<std::pair<ProfileSpan, bool>> calls;
+  } recorded;
+  profile.SetSpanRecorder(
+      [](void* context, ProfileSpan span, bool begin) {
+        static_cast<Recorded*>(context)->calls.emplace_back(span, begin);
+      },
+      &recorded);
+  const std::array<std::vector<int>, 3> transfers = {std::vector<int>{1, 2}, std::vector<int>{3},
+                                                     std::vector<int>{4, 5, 6}};
+  int target = 0;
+  const std::array<int*, 3> targets = {&target, nullptr, &target};
+  CHECK(rex::gpu::CountProfiledTransfers(3, targets.data(), transfers.data(), false) == 5);
+  CHECK(rex::gpu::CountProfiledTransfers(3, targets.data(), transfers.data(), true) == 0);
+  {
+    const rex::gpu::ProfileTransfersScope none(0);
+    const rex::gpu::ProfileTransfersScope five(5);
+    const rex::gpu::ProfileSpanScope load(ProfileSpan::kTextureLoad);
+  }
+  CHECK((recorded.calls == std::vector<std::pair<ProfileSpan, bool>>{{ProfileSpan::kTransfer, true},
+                                                                     {ProfileSpan::kTextureLoad, true},
+                                                                     {ProfileSpan::kTextureLoad, false},
+                                                                     {ProfileSpan::kTransfer, false}}));
   profile.SetEnabled(false);
+  recorded.calls.clear();
+  CHECK(rex::gpu::CountProfiledTransfers(3, targets.data(), transfers.data(), false) == 0);
+  {
+    const rex::gpu::ProfileTransfersScope off(5);
+  }
+  CHECK(recorded.calls.empty());
+  profile.SetSpanRecorder(nullptr, nullptr);
   CHECK(!profile.EndFrame(start + milliseconds(60'000), state));
 
   const std::string settings = ReadSource("src/gpu/xenos/xenos_settings.h");

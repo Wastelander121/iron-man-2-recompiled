@@ -558,12 +558,13 @@ void RecordFrameTelemetry(const uint8_t* base) {
       "[DEBUG_SAULO][FrameRate] configured {} ({}) | real {:.2f} s, guest {:.2f} s | updates {:.1f} Hz, swaps {:.1f} Hz "
       "({:.2f} per update), presented {:.1f} FPS | game speed {:.3f} = clock {:.3f} x time scale avg {:.3f} (min "
       "{:.3f}, last {:.3f}) | raw delta avg {:.2f} ms min {:.2f} max {:.2f} jitter {:.2f}, applied step avg {:.2f} ms, "
-      "last {:.2f} ms | late {} of {}",
+      "last {:.2f} ms | p95 {:.2f} p99 {:.2f} p99.9 {:.2f} ms, 1% low {:.1f} FPS, 0.1% low {:.1f} FPS | late {} of {}",
       iron_man_2::FrameRateLabel(fps), iron_man_2::FramePacingMode(fps), window.real_seconds, window.game_seconds,
       window.update_hz(), window.swap_hz(), window.swaps_per_update(), presented_fps, window.game_speed(),
       window.clock_speed(), window.average_time_scale(), window.min_time_scale, time_scale, window.average_ms(),
       window.min_ms, window.max_ms, window.jitter_ms, window.applied_ms(), clock_step * time_scale * 1000.0,
-      window.late, window.frames);
+      window.p95_ms, window.p99_ms, window.p999_ms, window.low_1_fps(), window.low_01_fps(), window.late,
+      window.frames);
 }
 #endif
 

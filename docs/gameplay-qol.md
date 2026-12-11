@@ -89,8 +89,9 @@ windows, so that figure over-counted.
 Development builds hook the frame timer and log, every 10 seconds, under `[DEBUG_SAULO][FrameRate]`: the real and the
 guest seconds of the window, timer updates and swaps per second and per update, the presented FPS, the game speed (guest
 time over real time) split into the clock speed and the average, minimum and last time scale, the raw delta (real time
-between updates) with its average, minimum, maximum and jitter, the applied step (clock step times time scale) and late
-frames. Release builds do not. A game speed below 1 with a clock speed of 1 comes from the game's own time scale
+between updates) with its average, minimum, maximum and jitter, the applied step (clock step times time scale), the 95th,
+99th and 99.9th percentile frame times with the 1% and 0.1% low FPS they give (nearest rank over the first 16384
+updates of the window) and late frames. Release builds do not. A game speed below 1 with a clock speed of 1 comes from the game's own time scale
 (scripted slow motion), not from the limiter.
 
 The game's time-scale ramps from scripts that give a duration in frames keep that frame count, so they run shorter at

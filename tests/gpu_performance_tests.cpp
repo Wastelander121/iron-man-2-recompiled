@@ -248,6 +248,24 @@ void TestPatchInventory() {
   EXPECT(Has(ReadText(std::filesystem::path(IM2_PATCH_DIR) / "0052-gpu-plugin-thinlto.windows.patch"), "lldlto"));
 }
 
+// Log 039: DEVICE_HUNG with the guest-word wake (0233) and the blocking GPU waits it served; both were removed. The
+// temporary profile spans of 0234 to 0237 stay.
+void TestNoGuestWordWake() {
+  const std::filesystem::path patches(IM2_PATCH_DIR);
+  const std::string inventory = ReadText(patches / "patches.txt");
+  EXPECT(!Has(inventory, "guest-word-wake") && !std::filesystem::exists(patches / "0233-guest-word-wake.patch"));
+  for (const char* name : {"0234-gpu-frame-profile-transfers.patch", "0235-d3d12-gpu-frame-profile-transfers.windows.patch",
+                           "0236-vulkan-gpu-frame-profile-transfers.windows.patch",
+                           "0237-vulkan-gpu-frame-profile-transfers.linux.patch"}) {
+    EXPECT(Has(inventory, name) && std::filesystem::exists(patches / name));
+  }
+  const std::string processor = ReadText(Sdk() / "src/gpu/xenos/command_processor.cpp");
+  const std::string store = Between(processor, "void StoreReleaseHost(", "\n}");
+  EXPECT(Has(store, "memory.StoreRelease32(physical, value)") && !Has(processor, "WakeGuestWordWaiters"));
+  EXPECT(!std::filesystem::exists(Sdk() / "src/gpu/xenos/guest_wake.cpp"));
+  EXPECT(!Has(ReadText(Sdk() / "src/gpu/xenos/CMakeLists.txt"), "guest_wake.cpp"));
+}
+
 }  // namespace
 
 int main() {
@@ -264,7 +282,8 @@ int main() {
                           {"render target and sampler memos", TestCacheWiring},
                           {"per-draw vertex residency", TestVertexResidency},
                           {"configuration defaults and aliases", TestConfiguration},
-                          {"patch inventory", TestPatchInventory}};
+                          {"patch inventory", TestPatchInventory},
+                          {"no guest-word wake in the command processor", TestNoGuestWordWake}};
   for (const Group& group : groups) {
     const int failures_before = g_failures;
     const int checks_before = g_checks;

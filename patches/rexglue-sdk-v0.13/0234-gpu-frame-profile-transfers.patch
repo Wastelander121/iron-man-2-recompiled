@@ -1,0 +1,215 @@
+DEBUG_SAULO: the temporary frame profile times EDRAM transfers and texture loads on the GPU.
+
+Logs 034 to 038 show the GPU busy for the whole frame (about 10 ms at 2560x1440) while resolves and FXAA take about
+1 ms, so the rest was not attributed. Backends register a span recorder that writes their timestamp pairs, and shared
+code times the GPU work it records through ProfileSpanScope: texture loads in CommitPreparedTextureLoad, and the
+backends' render target caches time and count the ownership transfers of a draw (ProfileTransfersScope; resolve clears
+stay in their resolve's time). The report adds the transfer and texture load GPU times, transfers and passes per frame,
+texture load bytes, loads of scaled resolves and the spans that found no free timestamp pair. TimestampRing marks every
+span closed in its constructor, as the list initializer covered only the first three. Off by default with
+gpu.xenos.frame_profile. Shared; 0235 and 0236/0237 are the backends' halves.
+
+diff --git a/src/gpu/xenos/frame_profile.h b/src/gpu/xenos/frame_profile.h
+index ee3eb52e7daafaba8ae46c3461f447ccd91b2d40..586728e97a6366a5f53344458e094af519df9440 100644
+--- a/src/gpu/xenos/frame_profile.h
++++ b/src/gpu/xenos/frame_profile.h
+@@ -25,6 +25,13 @@ enum class ProfileCount : u8 {
+   kTextureMisses,
+   kTextureLoads,
+   kRenderTargetCreations,
++  /** EDRAM ownership transfers, and the render target cache calls that recorded any. */
++  kTransfers,
++  kTransferPasses,
++  kTextureLoadBytes,
++  kScaledTextureLoads,
++  /** Spans with no free timestamp pair, missing from the GPU times. */
++  kUnmeasuredSpans,
+   kCount,
+ };
+ 
+@@ -32,7 +39,7 @@ enum class ProfileCount : u8 {
+ enum class ProfileTime : u8 { kGuestWait, kFenceWait, kSubmit, kResolve, kSwap, kPresent, kCount };
+ 
+ /** GPU time from timestamp queries. */
+-enum class ProfileSpan : u8 { kSubmission, kResolve, kFxaa, kCount };
++enum class ProfileSpan : u8 { kSubmission, kResolve, kFxaa, kTransfer, kTextureLoad, kCount };
+ 
+ struct ProfileFrameState {
+   u32 render_width = 0;
+@@ -81,6 +88,26 @@ class FrameProfile {
+     }
+   }
+ 
++  /**
++   * The backend that records timestamps into its command list, so shared code can time GPU work it records. Set and
++   * used on the command processor thread only.
++   */
++  using SpanRecorder = void (*)(void* context, ProfileSpan span, bool begin);
++  void SetSpanRecorder(SpanRecorder recorder, void* context) {
++    span_recorder_ = recorder;
++    span_recorder_context_ = context;
++  }
++  void BeginSpan(ProfileSpan span) {
++    if (span_recorder_ && enabled()) {
++      span_recorder_(span_recorder_context_, span, true);
++    }
++  }
++  void EndSpan(ProfileSpan span) {
++    if (span_recorder_) {
++      span_recorder_(span_recorder_context_, span, false);
++    }
++  }
++
+   /** Closes a frame on the command processor thread. Returns the report once per window. */
+   std::optional<std::pair<std::string, std::string>> EndFrame(Clock::time_point now,
+                                                              const ProfileFrameState& state) {
+@@ -121,24 +148,30 @@ class FrameProfile {
+ 
+     std::pair<std::string, std::string> report;
+     report.first = std::format(
+-        "Frame profile: {:.1f} fps, frame {:.2f} ms (longest {:.2f}) | GPU {} (resolve {}, FXAA {}) "
++        "Frame profile: {:.1f} fps, frame {:.2f} ms (longest {:.2f}) | GPU {} (resolve {}, transfers {}, "
++        "texture loads {}, FXAA {}) "
+         "| CPU command thread {:.2f} ms, game wait {:.2f}, fence wait {:.2f}, queue submit {:.2f}, "
+         "resolve {:.2f}, swap {:.2f}, present {:.2f}",
+         1000.0 / frame_ms, frame_ms, double(Nanoseconds(longest_frame_)) / 1e6,
+         span_text(ProfileSpan::kSubmission), span_text(ProfileSpan::kResolve),
++        span_text(ProfileSpan::kTransfer), span_text(ProfileSpan::kTextureLoad),
+         span_text(ProfileSpan::kFxaa), busy_ms, time_ms(ProfileTime::kGuestWait),
+         time_ms(ProfileTime::kFenceWait), time_ms(ProfileTime::kSubmit),
+         time_ms(ProfileTime::kResolve), time_ms(ProfileTime::kSwap),
+         time_ms(ProfileTime::kPresent));
+     report.second = std::format(
+-        "Frame profile: per frame {:.0f} draws, {:.1f} resolves ({:.1f} MB), {:.0f} texture hits | "
+-        "window {} texture misses, {} texture loads, {} render targets created | textures {:.0f} MB "
++        "Frame profile: per frame {:.0f} draws, {:.1f} resolves ({:.1f} MB), {:.1f} EDRAM transfers in "
++        "{:.1f} passes, {:.0f} texture hits | window {} texture misses, {} texture loads ({:.1f} MB, {} "
++        "scaled resolve), {} render targets created, {} unmeasured GPU spans | textures {:.0f} MB "
+         "| render {}x{} | video memory {}",
+         total(ProfileCount::kDraws) / frames, total(ProfileCount::kResolves) / frames,
+         total(ProfileCount::kResolveBytes) / kMegabyte / frames,
++        total(ProfileCount::kTransfers) / frames, total(ProfileCount::kTransferPasses) / frames,
+         total(ProfileCount::kTextureHits) / frames, total(ProfileCount::kTextureMisses),
+-        total(ProfileCount::kTextureLoads), total(ProfileCount::kRenderTargetCreations),
+-        state.texture_bytes / kMegabyte, state.render_width, state.render_height,
++        total(ProfileCount::kTextureLoads), total(ProfileCount::kTextureLoadBytes) / kMegabyte,
++        total(ProfileCount::kScaledTextureLoads), total(ProfileCount::kRenderTargetCreations),
++        total(ProfileCount::kUnmeasuredSpans), state.texture_bytes / kMegabyte, state.render_width,
++        state.render_height,
+         state.video_memory_budget
+             ? std::format("{:.0f} of {:.0f} MB budget", state.video_memory_usage / kMegabyte,
+                           state.video_memory_budget / kMegabyte)
+@@ -170,6 +203,8 @@ class FrameProfile {
+   }
+ 
+   std::atomic<bool> enabled_{false};
++  SpanRecorder span_recorder_ = nullptr;
++  void* span_recorder_context_ = nullptr;
+   std::array<std::atomic<u64>, size_t(ProfileCount::kCount)> counts_{};
+   std::array<std::atomic<u64>, size_t(ProfileTime::kCount)> times_{};
+   std::array<std::atomic<u64>, size_t(ProfileSpan::kCount)> spans_{};
+@@ -200,6 +235,59 @@ class ProfileScope {
+   FrameProfile::Clock::time_point start_;
+ };
+ 
++/** Times the GPU work a scope records, through the backend's span recorder. */
++class ProfileSpanScope {
++ public:
++  explicit ProfileSpanScope(ProfileSpan span) : span_(span) { FrameProfile::Get().BeginSpan(span); }
++  ~ProfileSpanScope() { FrameProfile::Get().EndSpan(span_); }
++  ProfileSpanScope(const ProfileSpanScope&) = delete;
++  ProfileSpanScope& operator=(const ProfileSpanScope&) = delete;
++
++ private:
++  ProfileSpan span_;
++};
++
++/** Counts and times the EDRAM ownership transfers one render target cache update records. */
++class ProfileTransfersScope {
++ public:
++  explicit ProfileTransfersScope(size_t transfers) {
++    FrameProfile& profile = FrameProfile::Get();
++    if (!transfers || !profile.enabled()) {
++      return;
++    }
++    profile.Count(ProfileCount::kTransfers, transfers);
++    profile.Count(ProfileCount::kTransferPasses);
++    profile.BeginSpan(ProfileSpan::kTransfer);
++    open_ = true;
++  }
++  ~ProfileTransfersScope() {
++    if (open_) {
++      FrameProfile::Get().EndSpan(ProfileSpan::kTransfer);
++    }
++  }
++  ProfileTransfersScope(const ProfileTransfersScope&) = delete;
++  ProfileTransfersScope& operator=(const ProfileTransfersScope&) = delete;
++
++ private:
++  bool open_ = false;
++};
++
++/** The transfers of a draw's render targets; resolve clears are timed with their resolve. */
++template <typename RenderTarget, typename Transfers>
++size_t CountProfiledTransfers(u32 render_target_count, RenderTarget* const* render_targets,
++                              const Transfers* render_target_transfers, bool resolve_clear) {
++  size_t transfers = 0;
++  if (resolve_clear || !FrameProfile::Get().enabled()) {
++    return transfers;
++  }
++  for (u32 i = 0; i < render_target_count; ++i) {
++    if (render_targets[i]) {
++      transfers += render_target_transfers[i].size();
++    }
++  }
++  return transfers;
++}
++
+ /**
+  * Pairs of timestamp queries in flight, query 2n beginning and 2n + 1 ending pair n. It never waits:
+  * a span that finds no free pair is not measured.
+@@ -210,6 +298,8 @@ class TimestampRing {
+   static constexpr u32 kQueries = kPairs * 2;
+   static constexpr u32 kNone = std::numeric_limits<u32>::max();
+ 
++  TimestampRing() { open_.fill(kNone); }
++
+   /** Returns the pair to begin, or kNone. A span is open at most once. */
+   u32 Open(ProfileSpan span, u64 submission) {
+     if (open_[size_t(span)] != kNone || next_ - first_ >= kPairs) {
+@@ -252,7 +342,7 @@ class TimestampRing {
+     u64 submission;
+   };
+   std::array<Slot, kPairs> slots_{};
+-  std::array<u32, size_t(ProfileSpan::kCount)> open_{kNone, kNone, kNone};
++  std::array<u32, size_t(ProfileSpan::kCount)> open_;
+   u64 first_ = 0;
+   u64 next_ = 0;
+ };
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index 504ef4cca135104ea22a095d820f4f0752db010b..6478a9c60a4a9432d384e569fdfddf73c64f1773 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -303,8 +303,20 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+     }
+   }
+ 
+-  if (!LoadHostTextureDataFromResidentMemory(texture, pending_load.load_base,
+-                                             pending_load.load_mips)) {
++  FrameProfile& profile = FrameProfile::Get();
++  profile.Count(ProfileCount::kTextureLoadBytes,
++                (pending_load.load_base ? u64(texture.GetGuestBaseSize()) : 0) +
++                    (pending_load.load_mips ? u64(texture.GetGuestMipsSize()) : 0));
++  if (texture_key.scaled_resolve) {
++    profile.Count(ProfileCount::kScaledTextureLoads);
++  }
++  bool loaded;
++  {
++    const ProfileSpanScope span(ProfileSpan::kTextureLoad);
++    loaded = LoadHostTextureDataFromResidentMemory(texture, pending_load.load_base,
++                                                   pending_load.load_mips);
++  }
++  if (!loaded) {
+     return false;
+   }
+   if (pending_load.load_base) {

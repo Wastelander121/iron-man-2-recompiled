@@ -838,6 +838,23 @@ void TestFrameRatePolicy() {
     const FramePacingSummary doubled = stats.Take(4066);
     EXPECT(std::abs(doubled.game_speed() - 1.0) < 1e-9 && std::abs(doubled.swaps_per_update() - 1.856) < 1e-3);
     EXPECT(std::abs(doubled.applied_ms() - 1000.0 / 219.0) < 1e-6 && std::abs(doubled.swap_hz() - 406.6) < 0.5);
+    // Nearest-rank percentiles and lows: 989 frames of 10 ms, 9 of 20 ms and two of 50 ms, in any order.
+    for (int i = 0; i < 1000; ++i) {
+      stats.Add(i % 100 == 7 && i < 900 ? 0.020 : i == 950 || i == 960 ? 0.050 : 0.010, 0.01, 1.0, 0.0);
+    }
+    const FramePacingSummary tail = stats.Take();
+    EXPECT(tail.frames == 1000 && std::abs(tail.p95_ms - 10.0) < 1e-4 && std::abs(tail.p99_ms - 20.0) < 1e-4);
+    EXPECT(std::abs(tail.p999_ms - 50.0) < 1e-4 && std::abs(tail.low_1_fps() - 50.0) < 1e-3 &&
+           std::abs(tail.low_01_fps() - 20.0) < 1e-3);
+    const FramePacingSummary empty = stats.Take();
+    EXPECT(empty.p95_ms == 0.0 && empty.p999_ms == 0.0 && empty.low_1_fps() == 0.0 && empty.low_01_fps() == 0.0);
+    // A window longer than the sample bound keeps the percentiles of its first frames and counts every frame.
+    for (size_t i = 0; i < FramePacingStats::kMaxSamples + 100; ++i) {
+      stats.Add(i < FramePacingStats::kMaxSamples ? 0.004 : 0.5, 0.004, 1.0, 0.0);
+    }
+    const FramePacingSummary bounded = stats.Take();
+    EXPECT(bounded.frames == FramePacingStats::kMaxSamples + 100 && std::abs(bounded.p999_ms - 4.0) < 1e-4 &&
+           bounded.max_ms == 500.0);
   }
 
   const std::filesystem::path src = std::filesystem::path(IM2_REPO_ROOT) / "src";
@@ -867,12 +884,47 @@ void TestFrameRatePolicy() {
   const std::string launcher_cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "cmake/Launcher.cmake");
   const std::string cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "CMakeLists.txt");
   EXPECT(Has(cmake, "add_library(iron_man_2_frame_rate STATIC src/frame_rate.cpp)"));
+  // Log 039: the GPU hung (DEVICE_HUNG) with the D3D GPU waits blocking between polls, an optimization without a
+  // measured gain that was removed. The poll hook only delivers the stop request.
+  const size_t poll_hook = rate.find("REX_HOOK_RAW(sub_82416DD8) {");
+  const std::string poll_body = rate.substr(poll_hook, rate.find("\n}", poll_hook) - poll_hook);
+  EXPECT(poll_hook != std::string::npos && Count(poll_body, ";") == 2 && Has(poll_body, "__imp__sub_82416DD8(ctx, base);"));
+  EXPECT(!std::filesystem::exists(src / "gpu_wait.cpp") && !Has(host_text, "GpuWait"));
+  EXPECT(Has(host_text, "1% low {:.1f} FPS, 0.1% low {:.1f} FPS"));
   EXPECT(Has(launcher_cmake, "iron_man_2_common_core iron_man_2_frame_rate"));
   EXPECT(!Has(launcher_cmake, "src/frame_rate.cpp"));
   // launcher_host.cpp -> AttachWindowHost pulls window_host.o, whose VdSwap hook pulls frame_rate.o from the archive.
   EXPECT(Has(ReadText(src / "launcher_host.cpp"), "AttachWindowHost(ui, GetInput(),"));
   EXPECT(Has(ReadText(std::filesystem::path(IM2_REPO_ROOT) / "cmake/LauncherHost.cmake"),
              "target_link_libraries(iron_man_2 PRIVATE iron_man_2_host_source iron_man_2_launcher)"));
+}
+
+// DEBUG_SAULO: the flight telemetry hooks exist only in development builds, run the real step once and restore the
+// step's registers after reading the physics entity.
+void TestFlightTelemetryHooks() {
+  const std::filesystem::path root(IM2_REPO_ROOT);
+  const std::string hooks = ReadText(root / "src/flight_telemetry.cpp");
+  const std::string cmake = ReadText(root / "CMakeLists.txt");
+  for (const char* function : {"sub_823CE9F8", "sub_823D23C0"}) {
+    const std::string hook = std::string("REX_HOOK_RAW(") + function + ") {";
+    const size_t start = hooks.find(hook);
+    const size_t end = hooks.find("\n}\n", start);
+    EXPECT(Count(hooks, hook) == 1 && start != std::string::npos && end != std::string::npos);
+    if (start != std::string::npos && end != std::string::npos) {
+      EXPECT(Count(hooks.substr(start, end - start), std::string("__imp__") + function + "(ctx, base);") == 1);
+      EXPECT(hooks.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", start) != std::string::npos &&
+             (hooks.rfind("#endif", start) == std::string::npos ||
+              hooks.rfind("#endif", start) < hooks.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", start)));
+    }
+  }
+  EXPECT(Has(hooks, "const PPCContext saved = ctx;") && Has(hooks, "ctx = saved;"));
+  EXPECT(!Has(hooks, "store_and_swap") && !Has(hooks, "StoreFloat") && !Has(hooks, "Store32"));
+  EXPECT(Has(cmake, "add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp "
+                    "src/flight_telemetry.cpp)"));
+  EXPECT(Has(cmake, "target_compile_definitions(iron_man_2_gameplay_qol PRIVATE\n"
+                    "    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_QOL_DIAGNOSTICS=1>)"));
+  EXPECT(Has(ReadText(root / "src/launcher_host.cpp"), "    LogFlightTelemetryState();\n    LogUltrawideDiagnosticsState();"));
+  EXPECT(Has(cmake, "iron_man_2_guest_timing_fixture_tests iron_man_2_flight_fixture_tests"));
 }
 
 }  // namespace
@@ -894,7 +946,8 @@ int main() {
                           {"patch series", TestPatchSeries},
                           {"overlay-only present pacing policy and rexgpu API", TestOverlayPacingPolicy},
                           {"frame rate selector, host limiter and pacing telemetry", TestFrameRatePolicy},
-                          {"True Ultrawide diagnostics off by default and read-only", TestUltrawideDiagnostics}};
+                          {"True Ultrawide diagnostics off by default and read-only", TestUltrawideDiagnostics},
+                          {"flight telemetry hooks are development-only", TestFlightTelemetryHooks}};
   for (const Group& group : groups) {
     const int failures_before = g_failures;
     const int checks_before = g_checks;

@@ -144,3 +144,7 @@
 0230-invalid-texture-fetch-diagnostics.patch                 windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
 0231-invalid-texture-fetch-shader-constants.patch            windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
 0232-shutdown-overrun-guest-registers.patch                  windows,linux  rexkernel                                iron-man-2 shared
+0234-gpu-frame-profile-transfers.patch                       windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 pair:0235,0236,0237
+0235-d3d12-gpu-frame-profile-transfers.windows.patch         windows        rexgpu-xenos-d3d12                       iron-man-2 pair:0237
+0236-vulkan-gpu-frame-profile-transfers.windows.patch        windows        rexgpu-xenos-vulkan                      iron-man-2 pair:0235
+0237-vulkan-gpu-frame-profile-transfers.linux.patch          linux          rexgpu-xenos-vulkan                      iron-man-2 pair:0235,0236
