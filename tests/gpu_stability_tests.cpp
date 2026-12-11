@@ -1,6 +1,7 @@
 // GPU stability tests for Lote 2.
 // Tests production helpers in the SDK header src/gpu/xenos/device_loss.h (header-only, no GPU required).
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <fstream>
@@ -207,6 +208,48 @@ static void TestInvalidTextureFetchSources() {
   CHECK(Has(inventory, "0227-graphics-interrupts-during-title-stop.patch"), "the interrupt patch is in the inventory");
 }
 
+// Pixel shader A8F8C38DD5FFC96E reads slot 3 only behind setp_gt on float constants c76 and c77, so the first use of
+// an invalid-type constant logs the draw's float constants. A fake register file stands in for the GPU's.
+static void TestInvalidTextureFetchShaderConstants() {
+  std::printf("[texture-fetch] the first use lists the pixel shader's float constants and their values (0231)\n");
+  std::array<uint64_t, 4> bitmap{};
+  bitmap[76 >> 6] |= uint64_t(1) << (76 & 63);
+  bitmap[77 >> 6] |= uint64_t(1) << (77 & 63);
+  constexpr uint32_t kFirst = 0x4400;
+  const auto read = [](uint32_t reg) {
+    const uint32_t index = (reg - kFirst) / 4;
+    const uint32_t component = (reg - kFirst) % 4;
+    if (index == 76) return component == 0 ? 1.0f : 0.0f;
+    if (index == 77) return component == 0 ? -0.5f : 2.0f;
+    return 9.0f;
+  };
+  CHECK(DescribeUsedFloatConstants(bitmap, kFirst, read, 16) == "c76=(1, 0, 0, 0) c77=(-0.5, 2, 2, 2)",
+        "the used constants are listed with their values");
+  CHECK(DescribeUsedFloatConstants(bitmap, kFirst, read, 1) == "c76=(1, 0, 0, 0) and 1 more",
+        "the list stops at the limit and says how many are left");
+  CHECK(DescribeUsedFloatConstants(std::array<uint64_t, 4>{}, kFirst, read, 16) == "none", "no constants");
+  std::array<uint64_t, 4> last{};
+  last[3] = uint64_t(1) << 63;
+  CHECK(DescribeUsedFloatConstants(last, kFirst, read, 16) == "c255=(9, 9, 9, 9)", "c255 is the last pixel constant");
+
+  const std::string sdk = IM2_SDK_SOURCE_DIR;
+  const std::string cache = ReadText(sdk + "/src/gpu/xenos/pipeline/texture/cache.cpp");
+  CHECK(Has(cache, "DescribeUsedFloatConstants(") && Has(cache, "xenos::Register::SHADER_CONSTANT_256_X"),
+        "the texture cache reads the pixel constants from c256 on");
+  CHECK(Has(cache, "read by {} draw bindings"), "the destructor counts each distinct slot and constant");
+  for (const char* renderer : {"/src/gpu/xenos/d3d12/command_processor.cpp", "/src/gpu/xenos/vulkan/command_processor.cpp"}) {
+    const std::string commands = ReadText(sdk + renderer);
+    const size_t context = commands.find("texture_cache_->SetDrawShaderContext(");
+    const size_t bitmap_arg = commands.find("pixel_shader->GetConstantRegisterMap().float_bitmap", context);
+    const size_t request = commands.find("texture_cache_->RequestTextures(used_texture_mask);");
+    CHECK(context != std::string::npos && bitmap_arg != std::string::npos && request != std::string::npos &&
+              bitmap_arg < request,
+          "both renderers pass the pixel shader's float constants before the textures are requested");
+  }
+  const std::string inventory = ReadText(std::string(IM2_PATCH_DIR) + "/patches.txt");
+  CHECK(Has(inventory, "0231-invalid-texture-fetch-shader-constants.patch"), "the patch is in the inventory");
+}
+
 int main() {
   TestFirstFaultOwnership();
   TestMemoryFallbackOrder();
@@ -214,6 +257,7 @@ int main() {
   TestInvalidTextureFetchDecode();
   TestInvalidTextureFetchTracker();
   TestInvalidTextureFetchSources();
+  TestInvalidTextureFetchShaderConstants();
   if (failures == 0) {
     std::printf("PASS\n");
     return 0;

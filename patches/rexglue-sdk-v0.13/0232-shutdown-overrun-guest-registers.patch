@@ -1,0 +1,28 @@
+Log the guest registers of a thread that overruns the title-stop timeout.
+
+Log 034 showed ThreadRender (entry 82295BC0) still running 2000 ms after the stop request, with only vblank interrupts
+delivered meanwhile. Guest threads stop only at kernel calls, so the thread is spinning in guest code. When the overrun
+warning fires, the stop path now also logs the thread's lr, ctr, r1, r3 and r31; recompiled code sets lr before every
+call, so lr places the loop in the title's code. Diagnostic only: the timeout, the stop request and patches 0207, 0227
+and 0228 are unchanged.
+
+diff --git a/src/kernel/process.cpp b/src/kernel/process.cpp
+--- a/src/kernel/process.cpp
++++ b/src/kernel/process.cpp
+@@ -428,6 +428,16 @@
+     REXSYS_WARN("Guest thread {:08X} '{}' entry {:08X} still running after {} ms",
+                 thread->GetThreadID(), thread->GetName(),
+                 thread->GetCreationParams()->start_address, timeout.count());
++    // DEBUG_SAULO: recompiled code sets lr before every call, so lr locates the guest loop.
++    if (const kernel::ThreadState* state = thread->GetThreadState()) {
++      if (const PPCContext* ctx = state->GetContext()) {
++        REXSYS_INFO(
++            "[DEBUG_SAULO][Shutdown] overrunning thread {:08X}: lr={:08X} ctr={:08X} r1={:08X} "
++            "r3={:08X} r31={:08X}",
++            thread->GetThreadID(), static_cast<uint32_t>(ctx->lr), ctx->ctr.u32, ctx->r1.u32,
++            ctx->r3.u32, ctx->r31.u32);
++      }
++    }
+   });
+   // DEBUG_SAULO: temporary shutdown sequence diagnostics.
+   REXSYS_INFO(

@@ -338,6 +338,24 @@ void TestExitGameSelectionChain() {
   CHECK(g_host_exit_calls == 1);
 }
 
+std::string SourceText(const std::filesystem::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+void TestModernButtonPromptsRemoved(const std::filesystem::path& root) {
+  CHECK(!im2_test::HasFlag("iron_man_2_modern_button_prompts") && !im2_test::HasFlag("iron_man_2.modern_button_prompts"));
+  CHECK(!std::filesystem::exists(root / "src" / "button_prompts.cpp"));
+  CHECK(!std::filesystem::exists(root / "src" / "button_prompts.h"));
+  CHECK(!std::filesystem::exists(root / "assets" / "button_prompts"));
+  for (const char* file : {"src/launcher_host.cpp", "src/launcher_pages.cpp", "src/settings.cpp", "CMakeLists.txt",
+                           "cmake/Launcher.cmake"}) {
+    const std::string text = SourceText(root / file);
+    CHECK(!text.empty() && text.find("button_prompt") == std::string::npos &&
+          text.find("ButtonPromptLink") == std::string::npos);
+  }
+}
+
 void TestExitRequestGate() {
   iron_man_2::ConfigureGameplayQoLExitForTest(true, FakeHostExit);
   CHECK(iron_man_2::ReserveGameplayQoLExitRequest());
@@ -894,6 +912,7 @@ int main() {
   TestQolSheet(root);
   TestRealPackage(root);
   TestExitRequestGate();
+  TestModernButtonPromptsRemoved(root);
   std::printf("Gameplay QoL: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

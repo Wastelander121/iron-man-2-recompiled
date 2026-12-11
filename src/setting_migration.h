@@ -44,12 +44,14 @@ inline constexpr std::array<std::string_view, 9> kRemovedSdkBinds = {
 };
 
 // Launcher options replaced by the one Language setting (Launcher language) or removed (Button prompts, which follow the
-// controller in use).
-inline constexpr std::array<std::string_view, 4> kRemovedLauncherSettings = {
+// controller in use; Modern button prompts, whose icon replacement was dropped).
+inline constexpr std::array<std::string_view, 6> kRemovedLauncherSettings = {
     "iron_man_2_ui_language",
     "iron_man_2.ui_language",
     "iron_man_2_button_prompts",
     "iron_man_2.button_prompts",
+    "iron_man_2_modern_button_prompts",
+    "iron_man_2.modern_button_prompts",
 };
 
 // The quoted or bare value of a top-level `key = value` line whose key is one of `keys`; nullopt for any other line.

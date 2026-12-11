@@ -14,11 +14,13 @@
 
 #include <imgui.h>
 
+#include <rex/gpu/graphics_system.h>
 #include <rex/hid/input_system.h>
 #include <rex/input_keys.h>
 #include <rex/kernel/export.h>
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/logging/log_category.h>
+#include <rex/memory/endian.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 #include <rex/ppc/recompiled_code.h>
@@ -27,6 +29,7 @@
 
 #include "app_settings.h"
 #include "cursor_input.h"
+#include "frame_pacing_stats.h"
 #include "frame_rate.h"
 #include "frame_sampler.h"
 #include "hang_watchdog.h"
@@ -495,6 +498,81 @@ GuestFrameStats GetGuestFrameStats() {
   return g_sampler.Stats(Clock::now());
 }
 
+namespace {
+
+std::atomic<rex::gpu::IGraphicsSystem*> g_telemetry_graphics{nullptr};
+
+#ifdef IM2_DEV_QOL_DIAGNOSTICS
+// DEBUG_SAULO: temporary frame-rate telemetry. Updates are the game's frame-timer calls (the clock the whole game
+// steps by), swaps the game's presents, presented frames the new title frames the present thread showed; one line per
+// window, never per frame.
+constexpr double kFrameTelemetrySeconds = 10.0;
+
+std::mutex g_telemetry_mutex;
+iron_man_2::FramePacingStats g_pacing;
+std::optional<Clock::time_point> g_last_update;
+std::atomic<uint64_t> g_swaps{0};
+uint64_t g_swaps_start = 0;
+uint64_t g_presented_start = 0;
+
+float GuestFloat(const uint8_t* base, uint32_t address) {
+  return rex::memory::load_and_swap<float>(base + address);
+}
+
+uint64_t PresentedFrames() {
+  rex::gpu::IGraphicsSystem* graphics = g_telemetry_graphics.load(std::memory_order_acquire);
+  return graphics ? graphics->GetFrameStats().frame_count : 0;
+}
+
+void CountSwapTelemetry() {
+  g_swaps.fetch_add(1, std::memory_order_relaxed);
+}
+
+void RecordFrameTelemetry(const uint8_t* base) {
+  const auto now = Clock::now();
+  const int fps = iron_man_2::ConfiguredFrameRate();
+  const float measured = GuestFloat(base, iron_man_2::kGuestMeasuredFps);
+  const double clock_step = measured > 0.0f ? 1.0 / measured : 0.0;
+  const double time_scale = GuestFloat(base, iron_man_2::kGuestTimeScale);
+  std::lock_guard lock(g_telemetry_mutex);
+  if (!g_last_update) {
+    g_last_update = now;
+    g_presented_start = PresentedFrames();
+    g_swaps_start = g_swaps.load(std::memory_order_relaxed);
+    return;
+  }
+  const double interval = std::chrono::duration<double>(now - *g_last_update).count();
+  g_last_update = now;
+  g_pacing.Add(interval, clock_step, time_scale, fps > 0 ? 1.0 / fps : 0.0);
+  if (g_pacing.real_seconds() < kFrameTelemetrySeconds) {
+    return;
+  }
+  const uint64_t presented = PresentedFrames();
+  const uint64_t swaps = g_swaps.load(std::memory_order_relaxed);
+  const iron_man_2::FramePacingSummary window = g_pacing.Take(swaps - g_swaps_start);
+  g_swaps_start = swaps;
+  const double presented_fps =
+      presented >= g_presented_start ? double(presented - g_presented_start) / window.real_seconds : 0.0;
+  g_presented_start = presented;
+  REXLOG_INFO(
+      "[DEBUG_SAULO][FrameRate] configured {} ({}) | real {:.2f} s, guest {:.2f} s | updates {:.1f} Hz, swaps {:.1f} Hz "
+      "({:.2f} per update), presented {:.1f} FPS | game speed {:.3f} = clock {:.3f} x time scale avg {:.3f} (min "
+      "{:.3f}, last {:.3f}) | raw delta avg {:.2f} ms min {:.2f} max {:.2f} jitter {:.2f}, applied step avg {:.2f} ms, "
+      "last {:.2f} ms | late {} of {}",
+      iron_man_2::FrameRateLabel(fps), iron_man_2::FramePacingMode(fps), window.real_seconds, window.game_seconds,
+      window.update_hz(), window.swap_hz(), window.swaps_per_update(), presented_fps, window.game_speed(),
+      window.clock_speed(), window.average_time_scale(), window.min_time_scale, time_scale, window.average_ms(),
+      window.min_ms, window.max_ms, window.jitter_ms, window.applied_ms(), clock_step * time_scale * 1000.0,
+      window.late, window.frames);
+}
+#endif
+
+}  // namespace
+
+void SetFrameTelemetryGraphics(rex::gpu::IGraphicsSystem* graphics) {
+  g_telemetry_graphics.store(graphics, std::memory_order_release);
+}
+
 // Named like the SDK's export, so REX_EXTERN would call this hook again: the original comes from the export table.
 REX_HOOK_RAW(__imp__VdSwap) {
   static PPCFunc* const original = [] {
@@ -511,4 +589,16 @@ REX_HOOK_RAW(__imp__VdSwap) {
   }
   iron_man_2::NoteGuestFrame();
   CountGuestFrame();
+#ifdef IM2_DEV_QOL_DIAGNOSTICS
+  CountSwapTelemetry();
+#endif
 }
+
+#ifdef IM2_DEV_QOL_DIAGNOSTICS
+REX_EXTERN(__imp__sub_823B5318);
+
+REX_HOOK_RAW(sub_823B5318) {
+  __imp__sub_823B5318(ctx, base);
+  RecordFrameTelemetry(base);
+}
+#endif

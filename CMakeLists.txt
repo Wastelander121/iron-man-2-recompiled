@@ -278,7 +278,7 @@ if(BUILD_TESTING)
     set(_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/guest-fixtures")
     set(_fixture_sources)
     foreach(_function sub_8241E0A0 sub_823B5318 sub_827D1380 __savegprlr_24 __restgprlr_24
-            sub_822A1ED0 sub_822FA3E0 sub_827CD9F0 sub_8229FD78)
+            sub_822A1ED0 sub_822FA3E0 sub_827CD9F0 sub_8229FD78 sub_82416DD8 __savegprlr_29 __restgprlr_29)
         set(_fixture "${_fixture_dir}/${_function}.inc")
         add_custom_command(OUTPUT "${_fixture}"
             COMMAND "${CMAKE_COMMAND}" "-DGENERATED_DIR=${PROJECT_SOURCE_DIR}/generated/default"

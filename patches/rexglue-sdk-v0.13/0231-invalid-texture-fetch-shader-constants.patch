@@ -1,0 +1,142 @@
+At the first draw that reads each invalid-type fetch constant, the values of the pixel shader's float constants.
+
+Patch 0230 showed that the recurring invalid constant is read from slot 3 by pixel shader A8F8C38DD5FFC96E. That
+shader's only fetch from slot 3 sits behind a predicated jump and a predicated exec whose predicates come from setp_gt on
+float constants, so whether the draw samples the slot depends on the constants the title set for that draw. The texture
+cache now receives the pixel shader's float constant bitmap with its hash and logs, once per distinct slot and constant,
+the values of up to 16 of those constants next to the existing first-use line; the destructor also lists each distinct
+slot and constant with its count. Sampling behavior is unchanged: an invalid-type constant still binds no texture, and
+allow_invalid_fetch_constants is unchanged. Shared by both renderers.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -2452,7 +2452,8 @@
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   texture_cache_->SetDrawShaderContext(
+       vertex_shader->GetUcodeDataHash(),
+-      pixel_shader != nullptr ? pixel_shader->GetUcodeDataHash() : 0);
++      pixel_shader != nullptr ? pixel_shader->GetUcodeDataHash() : 0,
++      pixel_shader != nullptr ? pixel_shader->GetConstantRegisterMap().float_bitmap : nullptr);
+   texture_cache_->RequestTextures(used_texture_mask);
+ 
+   // Bind the pipeline after everything that may bind other pipelines.
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -67,6 +67,12 @@
+     REXGPU_INFO(
+         "[DEBUG_SAULO][TextureFetch] summary: {} draw bindings read an invalid-type fetch constant, {} distinct",
+         invalid_fetch_tracker_.total(), invalid_fetch_tracker_.distinct());
++    for (u32 i = 0; i < invalid_fetch_tracker_.distinct(); ++i) {
++      const InvalidTextureFetchTracker::Entry& entry = invalid_fetch_tracker_.entry(i);
++      REXGPU_INFO("[DEBUG_SAULO][TextureFetch] slot {} constant {:08X} {:08X} read by {} draw bindings, first with "
++                  "pixel shader {:016X}",
++                  entry.slot, entry.dwords[0], entry.dwords[1], entry.count, entry.pixel_shader_hash);
++    }
+   }
+   DestroyAllTextures(true);
+ 
+@@ -378,6 +384,12 @@
+               info.width, info.height, info.pitch_pixels, info.base_address, info.tiled,
+               fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4,
+               fetch.dword_5);
++          REXGPU_INFO("[DEBUG_SAULO][TextureFetch] pixel shader {:016X} float constants at that draw: {}",
++                      draw_pixel_shader_hash_,
++                      DescribeUsedFloatConstants(
++                          draw_pixel_float_constants_,
++                          std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X),
++                          [this](u32 reg) { return register_file_.Get<float>(reg); }, 16));
+         }
+       }
+       if (old_key.is_valid) {
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -128,9 +128,13 @@
+   virtual void RequestTextures(u32 used_texture_mask);
+ 
+   /** The shaders of the draw whose textures the next RequestTextures call prepares, for diagnostics. */
+-  void SetDrawShaderContext(u64 vertex_shader_hash, u64 pixel_shader_hash) {
++  void SetDrawShaderContext(u64 vertex_shader_hash, u64 pixel_shader_hash,
++                            const u64* pixel_float_constant_bitmap = nullptr) {
+     draw_vertex_shader_hash_ = vertex_shader_hash;
+     draw_pixel_shader_hash_ = pixel_shader_hash;
++    for (u32 i = 0; i < 4; ++i) {
++      draw_pixel_float_constants_[i] = pixel_float_constant_bitmap ? pixel_float_constant_bitmap[i] : 0;
++    }
+   }
+ 
+   // Active textures are those of the latest RequestTextures call.
+@@ -589,6 +593,7 @@
+   }();
+   u64 draw_vertex_shader_hash_ = 0;
+   u64 draw_pixel_shader_hash_ = 0;
++  std::array<u64, 4> draw_pixel_float_constants_{};
+ };
+ 
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/texture/invalid_fetch.h b/src/gpu/xenos/pipeline/texture/invalid_fetch.h
+--- a/src/gpu/xenos/pipeline/texture/invalid_fetch.h
++++ b/src/gpu/xenos/pipeline/texture/invalid_fetch.h
+@@ -2,6 +2,9 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <format>
++#include <iterator>
++#include <string>
+ 
+ #include <rex/xenos/fetch.h>
+ 
+@@ -34,6 +37,37 @@
+   return info;
+ }
+ 
++// The float constants a pixel shader reads, with their values. A fetch behind a branch on a constant (setp on a
++// float constant, then a predicated jump or exec) is skipped or taken for the whole draw, so these values tell
++// whether the draw samples a slot it declares. `read` returns the float in a register; at most `limit` are listed.
++template <typename ReadRegister>
++std::string DescribeUsedFloatConstants(const std::array<uint64_t, 4>& bitmap, uint32_t first_register,
++                                       ReadRegister&& read, uint32_t limit) {
++  std::string text;
++  uint32_t used = 0;
++  uint32_t listed = 0;
++  for (uint32_t i = 0; i < 256; ++i) {
++    if (!((bitmap[i >> 6] >> (i & 63)) & 1)) {
++      continue;
++    }
++    ++used;
++    if (listed == limit) {
++      continue;
++    }
++    ++listed;
++    const uint32_t reg = first_register + i * 4;
++    std::format_to(std::back_inserter(text), "{}c{}=({:g}, {:g}, {:g}, {:g})", text.empty() ? "" : " ", i,
++                   read(reg), read(reg + 1), read(reg + 2), read(reg + 3));
++  }
++  if (used == 0) {
++    return "none";
++  }
++  if (used > listed) {
++    std::format_to(std::back_inserter(text), " and {} more", used - listed);
++  }
++  return text;
++}
++
+ class InvalidTextureFetchTracker {
+  public:
+   static constexpr uint32_t kMaxDistinct = 16;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3625,7 +3625,8 @@
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   texture_cache_->SetDrawShaderContext(
+       vertex_shader->GetUcodeDataHash(),
+-      pixel_shader != nullptr ? pixel_shader->GetUcodeDataHash() : 0);
++      pixel_shader != nullptr ? pixel_shader->GetUcodeDataHash() : 0,
++      pixel_shader != nullptr ? pixel_shader->GetConstantRegisterMap().float_bitmap : nullptr);
+   texture_cache_->RequestTextures(used_texture_mask);
+ 
+   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;

@@ -655,6 +655,8 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
   diagnostics.launcher_display.vsync = selected_tearing ? "Off" : "On";
 
   diagnostics.launcher_gameplay.language = LanguageFor(settings.Get("iron_man_2_language", kLanguageDefault)).label;
+  diagnostics.launcher_gameplay.frame_rate =
+      FrameRateLabel(NormalizeFrameRate(settings.GetInt(kFrameRateSetting, kFrameRateDefault)));
   diagnostics.launcher_gameplay.frame_rate_in_title = OnOff(settings.GetBool("iron_man_2_show_fps", true));
   diagnostics.launcher_gameplay.render_resolution_in_title =
       OnOff(settings.GetBool("iron_man_2_show_render_resolution", false));

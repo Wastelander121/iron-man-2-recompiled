@@ -237,6 +237,8 @@ ledger test matches patches by name, not by number.
 | `0228-command-processor-shutdown-cancellation.patch` | windows,linux | Iron Man 2 | A `WAIT_REG_MEM` ended by the command processor stop marks the packet cancelled and the primary and indirect buffer loops report it as a cancellation through `ClassifyPacketOutcome`; a packet that fails while the processor runs is still an error |
 | `0229-xma-control-register.patch` | windows,linux | Iron Man 2 | XMA register `0601` becomes `kControl`, classified with the kick, lock and clear registers, stored and read back, with no decoder action; unnamed and unhandled registers still warn |
 | `0230-invalid-texture-fetch-diagnostics.patch` | windows,linux | Iron Man 2 | The texture cache logs the slot, previous slot type, shaders and decoded descriptor of the first draw that reads each invalid-type fetch constant and the total at destruction; sampling behavior unchanged |
+| `0231-invalid-texture-fetch-shader-constants.patch` | windows,linux | Iron Man 2 | At the first draw that reads each invalid-type fetch constant, the values of up to 16 of the pixel shader's float constants (the shader can skip the fetch on a uniform branch); the destructor lists each distinct slot and constant with its count; sampling behavior unchanged |
+| `0232-shutdown-overrun-guest-registers.patch` | windows,linux | Iron Man 2 | When a guest thread overruns the title-stop timeout, logs its lr, ctr, r1, r3 and r31 to locate the guest loop it spins in; timeout and stop behavior unchanged |
 
 ## Decisions per patch
 

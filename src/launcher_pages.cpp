@@ -62,7 +62,7 @@ std::vector<trg::Option> RenderResolutionOptions(int max_scale) {
 std::vector<trg::Option> FrameRateOptions() {
   std::vector<trg::Option> options;
   for (const auto& [value, label] : FrameRateChoices()) {
-    options.push_back({value, label});
+    options.push_back({value, Tr(label)});
   }
   return options;
 }
@@ -408,10 +408,6 @@ void DrawDisplayPage(trg::Ui& ui, const std::vector<MonitorInfo>& monitors) {
       }
     }
   }
-  ui.Combo("Frame rate (experimental)",
-           "30 is the game's own pacing. Higher targets are not yet validated in gameplay: the game scales its "
-           "updates by the measured frame time, but some effects may still run faster or behave differently.",
-           kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str(), FrameRateOptions());
 }
 
 void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters, bool detecting) {
@@ -449,6 +445,10 @@ void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters,
 void DrawGameplayPage(trg::Ui& ui) {
   ui.Combo("Language", kLanguageHelp, kLanguageSetting, kLanguageDefault, LanguageOptions());
   ui.Toggle("Subtitles", "Shows subtitles during dialogue and cutscenes.", "iron_man_2_subtitles", true, "Off", "On");
+  ui.Combo("Frame rate",
+           "60 is recommended. 30 is the game's original rate. Higher rates draw new frames and keep "
+           "the game's speed, but are experimental: some effects may behave differently.",
+           kFrameRateSetting.data(), std::to_string(kFrameRateDefault).c_str(), FrameRateOptions());
   ui.Toggle("Skip intro",
             "Skips the logo videos shown while the game starts. Story and gameplay videos still play.",
             kSkipIntroSetting.data(), false, "Off", "On");

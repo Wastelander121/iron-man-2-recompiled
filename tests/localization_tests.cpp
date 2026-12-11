@@ -228,6 +228,9 @@ void TestLanguageMigration() {
   const std::string prompts = "iron_man_2_button_prompts = \"playstation\"\niron_man_2.button_prompts = \"xbox\"\n"
                               "iron_man_2.skip_intro = true\n";
   CHECK(migrate(prompts) == "iron_man_2.skip_intro = true\n");
+  const std::string modern = "iron_man_2_modern_button_prompts = true\niron_man_2.modern_button_prompts = false\n"
+                             "iron_man_2.frame_rate = 60\n";
+  CHECK(migrate(modern) == "iron_man_2.frame_rate = 60\n");
 
   const fs::path dir = g_sandbox.NewDir("language_migration");
   CHECK(!dir.empty());

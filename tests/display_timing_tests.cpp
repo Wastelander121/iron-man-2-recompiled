@@ -34,6 +34,7 @@
 #include <rex/gpu/overlay_pacing.h>
 
 #include "aspect_ratio.h"
+#include "frame_pacing_stats.h"
 #include "frame_rate.h"
 #include "setting_migration.h"
 #include "log_policy.h"
@@ -722,13 +723,21 @@ LimiterRun RunLimiter(int fps, double seconds, double work, double stall_at = -1
 }
 
 void TestFrameRatePolicy() {
-  EXPECT(FrameRateOrOriginal(0) == kFrameRateOriginal && FrameRateOrOriginal(75) == kFrameRateOriginal);
-  EXPECT(FrameRateOrOriginal(-60) == kFrameRateOriginal);
+  // One setting, seven choices in the launcher's order; old, hand-edited or unknown values read as 60.
+  const std::vector<std::pair<std::string, std::string>> expected = {
+      {"30", "30 FPS (Original)"}, {"60", "60 FPS (Recommended)"}, {"90", "90 FPS"}, {"120", "120 FPS"},
+      {"144", "144 FPS"},          {"165", "165 FPS"},             {"240", "240 FPS"}};
+  EXPECT(FrameRateChoices() == expected);
+  EXPECT(kFrameRateDefault == 60);
   for (const int fps : kFrameRates) {
-    EXPECT(FrameRateOrOriginal(fps) == fps);
+    EXPECT(NormalizeFrameRate(fps) == fps);
   }
-  EXPECT(FrameRateChoices().front() == std::make_pair(std::string("30"), std::string("30 (Original)")));
-  EXPECT(FrameRateChoices().size() == std::size(kFrameRates));
+  for (const int invalid : {0, 75, -60, -1, 1, 59, 61, 300, 1000}) {
+    EXPECT(NormalizeFrameRate(invalid) == kFrameRateDefault);
+  }
+  EXPECT(std::string(FramePacingMode(30)) == "guest present interval");
+  EXPECT(std::string(FramePacingMode(60)) == "every guest vblank");
+  EXPECT(std::string(FramePacingMode(144)) == "immediate flip with host limiter");
 
   // sub_8241E250 packs frontbuffer | interval << 8 | threshold; only the interval may change.
   const uint32_t game = 0x1FF3A000u | (2u << kFlipIntervalShift) | 0x5Au;
@@ -769,7 +778,67 @@ void TestFrameRatePolicy() {
       EXPECT(std::abs(run.frames - int((2.0 - stall) * fps)) <= 3);
     }
   }
-  EXPECT(RunLimiter(0, 0.1, 0.001).frames == 100);  // 30 and 60 leave pacing to the guest vblank
+  EXPECT(RunLimiter(0, 0.1, 0.001).frames == 100);  // 30 and 60 are not held by the host limiter
+
+  // A minute at each host-paced rate with frame times jittering near the period: the grid does not drift.
+  for (const int fps : {90, 144, 165, 240}) {
+    const LimiterRun run = RunLimiter(fps, 60.0, 0.7 / fps);
+    EXPECT(std::abs(run.frames - 60 * fps) <= 2);
+  }
+  // Switching the rate re-arms the schedule at once (a new choice or a monitor change), with no catch-up burst.
+  {
+    FrameLimiter limiter;
+    LimiterClock::time_point now{};
+    const auto at = [](double s) {
+      return std::chrono::duration_cast<LimiterClock::duration>(std::chrono::duration<double>(s));
+    };
+    int frames = 0;
+    for (; now < LimiterClock::time_point{} + at(1.0); ++frames) {
+      now += at(0.0005);
+      if (const auto deadline = limiter.Next(240, now)) now = *deadline;
+    }
+    EXPECT(std::abs(frames - 240) <= 2);
+    const auto switched = now;
+    frames = 0;
+    for (; now < switched + at(1.0); ++frames) {
+      now += at(0.0005);
+      if (const auto deadline = limiter.Next(90, now)) now = *deadline;
+    }
+    EXPECT(std::abs(frames - 90) <= 2);
+  }
+
+  // Development telemetry: steady frames, a dropped slot, Unlimited and scripted slow motion against a slow clock.
+  {
+    FramePacingStats stats;
+    for (int i = 0; i < 600; ++i) stats.Add(1.0 / 60.0, 1.0 / 60.0, 1.0, 1.0 / 60.0);
+    const FramePacingSummary steady = stats.Take();
+    EXPECT(steady.frames == 600 && std::abs(steady.update_hz() - 60.0) < 1e-6);
+    EXPECT(steady.late == 0 && steady.jitter_ms < 1e-6 && std::abs(steady.game_speed() - 1.0) < 1e-9);
+    EXPECT(stats.Take().frames == 0);
+    for (int i = 0; i < 100; ++i) stats.Add(i % 10 == 9 ? 3.0 / 144.0 : 1.0 / 144.0, 1.0 / 144.0, 1.0, 1.0 / 144.0);
+    const FramePacingSummary dropped = stats.Take();
+    EXPECT(dropped.late == 10 && dropped.max_ms > 20.0 && dropped.jitter_ms > 1.0);
+    for (int i = 0; i < 100; ++i) stats.Add(0.002 + 0.001 * (i % 3), 0.002 + 0.001 * (i % 3), 1.0, 0.0);
+    const FramePacingSummary unlimited = stats.Take();
+    EXPECT(unlimited.late == 0 && std::abs(unlimited.game_speed() - 1.0) < 1e-9);
+    // 120 FPS with a script time scale of 0.5 for a third of the frames: the clock keeps real time.
+    for (int i = 0; i < 1200; ++i) stats.Add(1.0 / 120.0, 1.0 / 120.0, i < 400 ? 0.5 : 1.0, 1.0 / 120.0);
+    const FramePacingSummary slow_motion = stats.Take();
+    EXPECT(std::abs(slow_motion.clock_speed() - 1.0) < 1e-9 && std::abs(slow_motion.game_speed() - 5.0 / 6.0) < 1e-9);
+    EXPECT(std::abs(slow_motion.average_time_scale() - 5.0 / 6.0) < 1e-9 && slow_motion.min_time_scale == 0.5);
+    // A clock that advances less than real time is a slow game, whatever the time scale.
+    for (int i = 0; i < 100; ++i) stats.Add(1.0 / 60.0, 1.0 / 120.0, 1.0, 1.0 / 60.0);
+    const FramePacingSummary slow_clock = stats.Take();
+    EXPECT(std::abs(slow_clock.clock_speed() - 0.5) < 1e-9 && slow_clock.average_time_scale() == 1.0);
+    stats.Add(0.0, 1.0, 1.0, 1.0);
+    stats.Add(-1.0, 1.0, 1.0, 1.0);
+    EXPECT(stats.Take().frames == 0);
+    // Log 036: about 1.86 swaps for every timer update. Counting the clock per swap read 1.856; per update it is 1.0.
+    for (int i = 0; i < 2190; ++i) stats.Add(1.0 / 219.0, 1.0 / 219.0, 1.0, 0.0);
+    const FramePacingSummary doubled = stats.Take(4066);
+    EXPECT(std::abs(doubled.game_speed() - 1.0) < 1e-9 && std::abs(doubled.swaps_per_update() - 1.856) < 1e-3);
+    EXPECT(std::abs(doubled.applied_ms() - 1000.0 / 219.0) < 1e-6 && std::abs(doubled.swap_hz() - 406.6) < 0.5);
+  }
 
   const std::filesystem::path src = std::filesystem::path(IM2_REPO_ROOT) / "src";
   const std::string host = ReadText(src / "window_host.cpp");
@@ -777,10 +846,23 @@ void TestFrameRatePolicy() {
   EXPECT(pace != std::string::npos && pace < host.find("original(ctx, base);"));
   const std::string rate = ReadText(src / "frame_rate.cpp");
   EXPECT(Has(rate, "REX_HOOK_RAW(sub_8241E0A0)"));
-  EXPECT(Has(ReadText(src / "app_settings.h"), "REX_SETTING(rex::i32, frame_rate, 30,"));
-  EXPECT(Has(rate, "FrameRateOrOriginal(Settings().frame_rate.Get())"));
+  EXPECT(Has(ReadText(src / "app_settings.h"), "REX_SETTING(rex::i32, frame_rate, 60,"));
+  EXPECT(Has(rate, "NormalizeFrameRate(Settings().frame_rate.Get())"));
   EXPECT(Has(ReadText(src / "settings.cpp"), "keys.emplace_back(kFrameRateSetting);"));
-  EXPECT(Has(ReadText(src / "launcher_pages.cpp"), "kFrameRateSetting.data(), std::to_string(kFrameRateOriginal).c_str()"));
+  const std::string pages = ReadText(src / "launcher_pages.cpp");
+  const size_t gameplay = pages.find("void DrawGameplayPage(");
+  const size_t display = pages.find("void DrawDisplayPage(");
+  const size_t combo = pages.find("kFrameRateSetting.data(), std::to_string(kFrameRateDefault).c_str()");
+  EXPECT(gameplay != std::string::npos && combo > gameplay);
+  EXPECT(combo > pages.find("\"iron_man_2_subtitles\"", gameplay) && combo < pages.find("Skip intro", gameplay));
+  EXPECT(pages.find("kFrameRateSetting", display) > gameplay);
+  EXPECT(Count(pages, "kFrameRateSetting") == 1);
+  const std::string host_text = ReadText(src / "window_host.cpp");
+  EXPECT(Has(host_text, "constexpr double kFrameTelemetrySeconds = 10.0;"));
+  const size_t timer_hook = host_text.find("REX_HOOK_RAW(sub_823B5318)");
+  EXPECT(timer_hook != std::string::npos && host_text.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", timer_hook) != std::string::npos &&
+         host_text.rfind("#endif", timer_hook) < host_text.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", timer_hook));
+  EXPECT(Has(rate, "REX_HOOK_RAW(sub_82416DD8)") && Has(rate, "throw rex::ThreadStop{};"));
   EXPECT(!IsWindowSetting(WindowSettingKeys(), kFrameRateSetting));
   const std::string launcher_cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "cmake/Launcher.cmake");
   const std::string cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "CMakeLists.txt");
@@ -811,7 +893,7 @@ int main() {
                           {"render target ClearCache unreachable", TestClearCacheUnreachable},
                           {"patch series", TestPatchSeries},
                           {"overlay-only present pacing policy and rexgpu API", TestOverlayPacingPolicy},
-                          {"experimental frame rate policy and host limiter", TestFrameRatePolicy},
+                          {"frame rate selector, host limiter and pacing telemetry", TestFrameRatePolicy},
                           {"True Ultrawide diagnostics off by default and read-only", TestUltrawideDiagnostics}};
   for (const Group& group : groups) {
     const int failures_before = g_failures;

@@ -59,7 +59,7 @@ Without a window or graphics device, tests:
 - the D3D12 swap chain frame latency;
 - the presenter's letterbox/pillarbox fit at 4:3, 16:10, 16:9, 21:9 and 32:9;
 - the Vulkan presentation modes for VSync;
-- the experimental frame rate option with the host limiter;
+- the frame rate choices (30, 60 by default and 90 to 240), their fallback for other values including the removed Unlimited, the host limiter, the pacing statistics, the recompiled frame timer at 300 to 1000 FPS and the recompiled D3D read-pointer wait ending on a stop request;
 - the real recompiled functions of the D3D flip callback (under the frame rate hook) and of the game's frame timer;
 - the game's aspect, projection (Hor+ with a fixed vertical FOV) and EDRAM tile rules on the `default.xex` image in `game/analysis` (15 to 240 FPS, stalls and pause; aspect from 4:3 to 32:9);
 - the functions observed by the ultrawide diagnostics;

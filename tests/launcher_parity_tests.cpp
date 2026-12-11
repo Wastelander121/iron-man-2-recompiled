@@ -82,6 +82,8 @@
 
 // The guest originals behind the host hooks this executable links; nothing here runs guest code.
 REX_EXTERN(__imp__sub_8241E0A0) {}
+REX_EXTERN(__imp__sub_82416DD8) {}
+REX_EXTERN(__imp__sub_823B5318) {}
 REX_EXTERN(__imp__sub_82306688) {}
 
 namespace {
@@ -127,7 +129,7 @@ std::vector<std::string> WatchedKeys() {
                                    std::string(kSkipIntroSetting), "iron_man_2_show_fps",
                                    "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
                                    "iron_man_2_achievement_notifications", "iron_man_2_subtitles", "mnk_mode", "detailed_logging",
-                                   "iron_man_2_launcher"};
+                                   "iron_man_2_launcher", "iron_man_2_modern_button_prompts"};
   for (std::string_view key : kVsyncOffSettings) {
     keys.emplace_back(key);
   }
@@ -758,8 +760,8 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
   {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Display");
-    EXPECT(Changed(walk, {"monitor", "window_width", "fullscreen", kLetterboxSetting, kTearingSetting,
-                          kFrameRateSetting}));
+    EXPECT(Changed(walk, {"monitor", "window_width", "fullscreen", kLetterboxSetting, kTearingSetting}));
+    EXPECT(!walk.changed.count(std::string(kFrameRateSetting)));
     EXPECT(walk.hidden == 0);
     for (std::string_view key : kVsyncOffSettings) {
       EXPECT(walk.changed.count(std::string(key)));
@@ -779,9 +781,10 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
   {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Gameplay");
-    EXPECT(Changed(walk, {kLanguageSetting, "iron_man_2_subtitles", kSkipIntroSetting, "iron_man_2_show_fps",
-                          "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
-                          "iron_man_2_achievement_notifications"}));
+    EXPECT(Changed(walk, {kLanguageSetting, "iron_man_2_subtitles", kFrameRateSetting,
+                          kSkipIntroSetting, "iron_man_2_show_fps", "iron_man_2_show_render_resolution",
+                          "iron_man_2_show_frame_counter", "iron_man_2_achievement_notifications"}));
+    EXPECT(!walk.changed.count("iron_man_2_modern_button_prompts"));
     EXPECT(walk.hidden == 0);
   }
   {
@@ -1419,12 +1422,13 @@ void TestSizes(isolation::TestSandbox& sandbox) {
         EXPECT(crawl.hidden == 0);
       }
 
-      // The Gameplay page, now one row longer, stays reachable at every scaling.
+      // The Gameplay page, with Frame rate, stays reachable at every scaling.
       {
         Fixture scaled(folders, screen);
         const PageWalk walk = ActivatePage(scaled, "Gameplay");
         EXPECT(walk.hidden == 0);
         EXPECT(walk.changed.count("iron_man_2_subtitles") == 1);
+        EXPECT(walk.changed.count(std::string(kFrameRateSetting)) == 1);
       }
     }
   }
@@ -1457,6 +1461,10 @@ void TestAboutLinks(isolation::TestSandbox& sandbox) {
 // Names, versions, paths and numbers read the same in every language.
 bool NeedsNoTranslation(const std::string& text) {
   if (text.size() <= 2 || std::none_of(text.begin(), text.end(), [](unsigned char c) { return std::isalpha(c); })) {
+    return true;
+  }
+  if (text.size() > 4 && text.ends_with(" FPS") &&
+      std::all_of(text.begin(), text.end() - 4, [](unsigned char c) { return std::isdigit(c); })) {
     return true;
   }
   for (const GraphicsAdapter& card : kCards) {

@@ -1,7 +1,7 @@
 # Gameplay quality-of-life features
 
-This port adds a Subtitles setting and Exit Game entries without a parallel menu, overlay or modified game files. The
-installed game, `default.xex`, saves and profiles are never written.
+This port adds a Subtitles setting, Exit Game entries, a Frame rate setting without a
+parallel menu, overlay or modified game files. The installed game, `default.xex`, saves and profiles are never written.
 
 ## Subtitles
 
@@ -56,9 +56,45 @@ package keeps the original menus and never forwards an exit request.
 - The request uses the same lifecycle as closing the window: graphics interrupts, guest threads, saves, achievements,
   shader and pipeline caches and audio follow the runtime's official shutdown path. The callback returns before the
   runtime stops the title.
+- A guest thread still running when the stop timeout ends is reported with a warning; development builds also log its
+  guest `lr`, `ctr`, `r1`, `r3` and `r31` (`[DEBUG_SAULO][Shutdown]`, patch 0232) to locate the loop it is in. The
+  thread is never forced to stop.
+- The D3D wait on the GPU's read pointer (`sub_82416DD8`) polls in guest code without a kernel call, so a stop request
+  never reached it: log 036 shows ThreadRender inside it (`lr=82416DE0`) for the whole timeout. The port hooks it and
+  delivers the stop request the way the runtime's own hooks do, so the thread leaves the wait at its next poll. Why the
+  read pointer stops advancing during shutdown is not proven.
 
 The only new text is the Exit Game label, in `localization/qol/strings.tsv` and `src/localization/qol_text.h`, in
 English, Brazilian Portuguese, French, German, Italian and Spanish.
+
+## Frame rate
+
+The game already runs a variable step: its frame timer measures each frame with the performance counter and every
+update divides the time scale by the measured frame rate, with the step capped at 40 ms (25 FPS). One update runs per
+rendered frame, so a higher rate draws new frames at the same game speed and needs no interpolation.
+
+The launcher's Gameplay page offers 30 FPS (Original), 60 FPS (Recommended, the default), 90, 120, 144, 165 and 240 FPS.
+`NormalizeFrameRate` in `src/frame_rate.h` is the one rule that reads the setting; any other value, including the
+removed Unlimited (`0`), is read as 60. Unlimited reached 300 to 680 FPS in light scenes and loading screens, where
+the log showed a game clock of 1.86 to 1.99, and nothing proves that rate range, so the choices stop at 240. The hook on the game's D3D flip callback sets the guest present interval: two vblanks at 30, one at
+60 and immediate above 60. At 90 to 240 the VdSwap hook waits for the next frame time with a high-resolution timer and
+a short final spin, re-arming after a stall instead of catching up. Presentation still goes
+through the runtime's present thread, which shows only new frames and is limited by the monitor with VSync On.
+
+The frame timer (`sub_823B5318`) was run by the tests as recompiled code at 15 to 1000 FPS, with sub-millisecond and
+mixed intervals: game time equals real time, and an animation of a given length takes that long. The measured clock
+of log 036 was the sum of 1 / measured FPS per swap; the game swapped about 1.86 times per timer update in those
+windows, so that figure over-counted.
+
+Development builds hook the frame timer and log, every 10 seconds, under `[DEBUG_SAULO][FrameRate]`: the real and the
+guest seconds of the window, timer updates and swaps per second and per update, the presented FPS, the game speed (guest
+time over real time) split into the clock speed and the average, minimum and last time scale, the raw delta (real time
+between updates) with its average, minimum, maximum and jitter, the applied step (clock step times time scale) and late
+frames. Release builds do not. A game speed below 1 with a clock speed of 1 comes from the game's own time scale
+(scripted slow motion), not from the limiter.
+
+The game's time-scale ramps from scripts that give a duration in frames keep that frame count, so they run shorter at
+higher rates; ramps given in seconds are converted with the measured rate.
 
 ## Localization accounting
 
@@ -74,7 +110,8 @@ letters are in the game's supported set.
 
 ## Testing
 
-`tools/test.ps1 -Group GameplayQoL` builds and runs the headless tests. They cover the default-on setting, persistence,
+`tools/test.ps1 -Group GameplayQoL` builds and runs the headless tests. They cover the absence of the removed Modern button prompts setting, code and assets (an old saved
+value is dropped by the settings migration and the game keeps its original icons), the Subtitles default-on setting, persistence,
 the first-read apply and later synchronize rules, the six labels through the real patcher, missing-anchor rollback,
 the real core package and its script directory, the selection wiring of the three Exit Game rows, the Lua string
 argument reader, the per-menu selection action and host request, the single-request gate, the `kInGameQuit`
@@ -82,6 +119,10 @@ classification and the fingerprints in the supported image. `Localization`, `Lau
 `CpuRuntime`, `Runtime` and `SavesProfilesAchievements` cover the surrounding settings, navigation, shutdown and save
 behavior.
 
-The three menu rows have not been validated on screen yet. The first manual run should check the subtitle text during a
+`tools/test.ps1 -Group DisplayTiming` covers the frame rate choices and their fallback, the present interval for each
+rate, the limiter's drift over 60 seconds at 90 to 240 FPS, its re-arm after a rate change, the pacing statistics and
+the game's real frame timer at rates from 30 to 1000 FPS and with mixed intervals.
+
+The three menu rows and the frame rates have not been validated on screen yet. The first manual run should check the subtitle text during a
 cutscene, the title and pause row orders, that Exit Game closes directly on the first press with a clean exit log and no
 minidump, and that keyboard and controller navigation still match the original menus.

@@ -33,7 +33,9 @@ class IronMan2Settings : public rex::SettingOwner {
   // Up to 8 so a value saved by an earlier version loads and is lowered instead of being refused.
   REX_SETTING(rex::i32, resolution_scale, 1, "Render resolution multiplier applied to both gpu.resolution_scale axes",
               rex::Range{1, 8}, rex::kRequiresRestart);
-  REX_SETTING(rex::i32, frame_rate, 30, "Experimental frame-rate target: 30 (original), 60, 90, 120, 144, 165 or 240");
+  REX_SETTING(rex::i32, frame_rate, 60,
+              "Frame rate: 30 (original), 60 (recommended), 90, 120, 144, 165 or 240; any other value (including 0, "
+              "the removed Unlimited) is read as 60");
   REX_SETTING(bool, ultrawide_diagnostics, false, "Log the guest's back buffer, render target objects, projections and 2D canvas once per distinct call, for the "
               "True Ultrawide investigation; rendering is unchanged");
   REX_SETTING(bool, discard_normal_logs, false, "With Detailed logging off, delete a session's log after a normal exit (crash logs are kept)");

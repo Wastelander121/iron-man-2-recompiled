@@ -6,6 +6,7 @@
 #include "iron_man_2_pch.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -68,6 +70,9 @@ void FixtureMmioStore(u8* base, u32 address, u32 value) {
 #include "sub_827CD9F0.inc"
 #include "sub_822FA3E0.inc"
 #include "sub_8229FD78.inc"
+#include "__restgprlr_29.inc"
+#include "__savegprlr_29.inc"
+#include "sub_82416DD8.inc"
 
 constexpr u64 kTimebase = 50'000'000;
 
@@ -89,6 +94,20 @@ REX_EXTERN(__imp__sub_824301C0) {
 }
 REX_EXTERN(sub_824301C0) {
   __imp__sub_824301C0(ctx, base);
+}
+
+// The D3D read-pointer poll's callees: the current thread id and the GPU-hang handler.
+REX_EXTERN(__imp__sub_824348D0) {
+  ctx.r3.u64 = 0;
+}
+REX_EXTERN(sub_824348D0) {
+  __imp__sub_824348D0(ctx, base);
+}
+REX_EXTERN(__imp__sub_82421D20) {
+  ctx.r3.u64 = 0;
+}
+REX_EXTERN(sub_82421D20) {
+  __imp__sub_82421D20(ctx, base);
 }
 
 namespace {
@@ -229,29 +248,31 @@ void TestHookLink(GuestMemory&) {
 
 void TestFlipCallback(GuestMemory& memory) {
   EXPECT(im2_test::HasFlag(kFrameRateSetting));
-  EXPECT(im2_test::GetFlag(kFrameRateSetting) == "30");
-  EXPECT(ConfiguredFrameRate() == kFrameRateOriginal);
+  EXPECT(im2_test::GetFlag(kFrameRateSetting) == "60");
+  EXPECT(ConfiguredFrameRate() == kFrameRateDefault);
 
-  // Default: the game's own two vblanks per flip, queued for the vblank handler.
+  // Default 60: one flip per guest vblank, queued for the vblank handler.
   ResetDevice(memory, kVblank);
   Flip flip = RunFlip(memory, kGameArgument);
-  EXPECT(flip.queued == 1 && flip.address == kFrontbuffer && flip.due == kVblank + 2);
-  EXPECT(flip.last_due == kVblank + 2 && flip.immediate == 0 && flip.mmio.empty());
-
-  for (const int invalid : {0, 75, -1}) {
-    SetFrameRate(invalid);
-    ResetDevice(memory, kVblank);
-    flip = RunFlip(memory, kGameArgument);
-    EXPECT(flip.due == kVblank + 2 && flip.mmio.empty());
-  }
-
-  SetFrameRate(60);
-  ResetDevice(memory, kVblank);
-  flip = RunFlip(memory, kGameArgument);
   EXPECT(flip.queued == 1 && flip.address == kFrontbuffer && flip.due == kVblank + 1 && flip.mmio.empty());
   // Back-to-back frames keep one flip per vblank.
   flip = RunFlip(memory, kGameArgument);
   EXPECT(flip.queued == 2 && flip.last_due == kVblank + 2);
+
+  // 30 keeps the game's own two vblanks per flip.
+  SetFrameRate(kFrameRateOriginal);
+  ResetDevice(memory, kVblank);
+  flip = RunFlip(memory, kGameArgument);
+  EXPECT(flip.queued == 1 && flip.address == kFrontbuffer && flip.due == kVblank + 2);
+  EXPECT(flip.last_due == kVblank + 2 && flip.immediate == 0 && flip.mmio.empty());
+
+  // Values that are not choices read as the default.
+  for (const int invalid : {75, -1, 1000}) {
+    SetFrameRate(invalid);
+    ResetDevice(memory, kVblank);
+    flip = RunFlip(memory, kGameArgument);
+    EXPECT(flip.due == kVblank + 1 && flip.mmio.empty());
+  }
 
   for (const int fps : {90, 120, 144, 165, 240}) {
     SetFrameRate(fps);
@@ -280,7 +301,7 @@ void TestFlipCallback(GuestMemory& memory) {
     EXPECT((hooked.*reg).u64 == (direct.*reg).u64);
     EXPECT((hooked.*reg).u64 == (seeded.*reg).u64);
   }
-  SetFrameRate(kFrameRateOriginal);
+  SetFrameRate(kFrameRateDefault);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -317,7 +338,8 @@ double GameSpeed(GuestMemory& memory, double fps, double seconds) {
 void TestFrameTimer(GuestMemory& memory) {
   // The update runs on the measured frame time, so the game keeps real-time speed down to 25 FPS; below that the
   // 40 ms limit slows it to fps * 0.04.
-  for (const double fps : {15.0, 20.0, 24.0, 30.0, 40.0, 50.0, 60.0, 90.0, 120.0, 144.0, 165.0, 240.0}) {
+  for (const double fps : {15.0, 20.0, 24.0, 30.0, 40.0, 50.0, 60.0, 90.0, 120.0, 144.0, 165.0, 240.0, 360.0, 500.0,
+                           1000.0}) {
     const double speed = GameSpeed(memory, fps, 2.0);
     const double expected = std::min(1.0, fps * 0.04);
     EXPECT(std::abs(speed - expected) < 1e-3);
@@ -327,6 +349,58 @@ void TestFrameTimer(GuestMemory& memory) {
   EXPECT(std::abs(memory.LoadFloat(kMeasuredFps) - 30.0f) < 1e-3f);
   EXPECT(std::abs(TimerFrame(memory, 1.0 / 60.0) - 1.0 / 60.0) < 1e-6);
   EXPECT(std::abs(memory.LoadFloat(kElapsedSeconds) - 0.05f) < 1e-5f);
+
+  // Effective rates far above the selectable ones (a light scene or a loading screen at 300 to 1000 FPS, with the
+  // sub-millisecond intervals of log 036): the guest clock keeps real time and an animation of a given length
+  // takes that long, at a steady rate and at a mix of rates.
+  for (const double fps : {300.0, 400.0, 600.0, 682.5, 1000.0}) {
+    EXPECT(std::abs(GameSpeed(memory, fps, 2.0) - 1.0) < 1e-3);
+    for (const double length : {0.25, 1.0, 3.0}) {
+      ResetTimer(memory);
+      double game = 0.0;
+      double real = 0.0;
+      while (game < length) {
+        game += TimerFrame(memory, 1.0 / fps);
+        real += 1.0 / fps;
+      }
+      EXPECT(std::abs(real - length) < 2.0 / fps + 1e-6);
+    }
+  }
+  ResetTimer(memory);
+  {
+    const double intervals[] = {0.00007, 0.00036, 0.0024, 0.0118, 1.0 / 406.6, 1.0 / 303.8, 0.0003, 0.0082};
+    double game = 0.0;
+    double real = 0.0;
+    int frames = 0;
+    while (game < 4.0) {
+      const double seconds = intervals[frames++ % std::size(intervals)];
+      game += TimerFrame(memory, seconds);
+      real += seconds;
+    }
+    EXPECT(std::abs(real / game - 1.0) < 1e-3);
+  }
+  // A frame no longer than one counter tick gives a zero step instead of a runaway one.
+  ResetTimer(memory);
+  TimerFrame(memory, 1.0 / 60.0);
+  const double zero_step = TimerFrame(memory, 0.0);
+  EXPECT(std::isfinite(zero_step) && zero_step >= 0.0 && zero_step < 1e-6);
+  EXPECT(std::abs(TimerFrame(memory, 1.0 / 60.0) - 1.0 / 60.0) < 1e-6);
+
+  // Frame drops: whatever mix of intervals the frames take, game time equals real time (each above
+  // 25 FPS), so a GPU that cannot hold the selected rate neither slows nor speeds the game.
+  ResetTimer(memory);
+  {
+    double game = 0.0;
+    double real = 0.0;
+    const double intervals[] = {1.0 / 240.0, 1.0 / 240.0, 1.0 / 90.0, 1.0 / 30.0, 1.0 / 144.0, 0.0012, 0.0031,
+                                1.0 / 60.0, 0.039, 1.0 / 165.0};
+    for (int i = 0; i < 2000; ++i) {
+      const double seconds = intervals[i % std::size(intervals)];
+      game += TimerFrame(memory, seconds);
+      real += seconds;
+    }
+    EXPECT(std::abs(game / real - 1.0) < 1e-3);
+  }
 
   // A stall gives one 40 ms step and the next frame is back on its own time: no catch-up burst, the rest is lost.
   for (const double stall : {0.1, 0.25, 0.5}) {
@@ -496,6 +570,85 @@ void TestUltrawideDiagnostics(GuestMemory& memory) {
   EXPECT(kCanvasSizeOffset == 48);
 }
 
+// Log 036: ThreadRender spun in sub_82416DD8, the guest wait on the GPU's read pointer, for the whole stop timeout. A
+// wait whose pointer never advances keeps returning 1; the title's stop request has to end it.
+constexpr u32 kPollDevice = kHeap + 0xA000;
+constexpr u32 kPollObject = kHeap + 0xD000;
+constexpr u32 kPollFence = kHeap + 0xD100;
+constexpr u32 kPollThread = kHeap + 0xD200;
+constexpr u32 kPollPcr = kHeap + 0xD300;
+
+PPCContext PollContext(GuestMemory& memory, const std::atomic<bool>* stop) {
+  std::memset(memory.base + kPollDevice, 0, 0x3000);
+  memory.Store32(kPollObject, kPollDevice);
+  memory.Store32(kPollObject + 8, 0);
+  memory.Store32(kPollObject + 12, 100000);
+  memory.Store32(kPollDevice + 10896, kPollFence);
+  memory.Store32(kPollFence, 0);
+  memory.Store32(kPollThread + 88, 100000);
+  memory.Store32(kPollPcr + 256, kPollThread);
+  PPCContext ctx = NewContext();
+  ctx.r13.u64 = kPollPcr;
+  ctx.stop_requested = stop;
+  return ctx;
+}
+
+bool PollThrowsStop(GuestMemory& memory, PPCContext& ctx) {
+  try {
+    ctx.r3.u64 = kPollObject;
+    sub_82416DD8(ctx, memory.base);
+  } catch (const rex::ThreadStop&) {
+    return true;
+  }
+  return false;
+}
+
+void TestGpuPollStop(GuestMemory& memory) {
+  PPCFunc* volatile hooked = &sub_82416DD8;
+  PPCFunc* volatile original = &__imp__sub_82416DD8;
+  EXPECT(hooked != original);
+
+  std::atomic<bool> stop{false};
+  PPCContext ctx = PollContext(memory, &stop);
+  for (int i = 0; i < 1000; ++i) {
+    EXPECT(!PollThrowsStop(memory, ctx) && ctx.r3.u32 == 1);
+  }
+  memory.base[kPollDevice + 10941] = 2;
+  EXPECT(!PollThrowsStop(memory, ctx) && ctx.r3.u32 == 0);
+  memory.base[kPollDevice + 10941] = 0;
+
+  // A stopped thread leaves the wait at its next poll, from the recompiled caller's loop; the unhooked body keeps
+  // returning 1, which is the stall the log shows.
+  const auto spin = [&](bool through_hook, int limit_ms) {
+    PPCContext spinning = PollContext(memory, &stop);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
+    uint64_t polls = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+      try {
+        spinning.r3.u64 = kPollObject;
+        (through_hook ? sub_82416DD8 : __imp__sub_82416DD8)(spinning, memory.base);
+      } catch (const rex::ThreadStop&) {
+        return std::pair<bool, uint64_t>{true, polls};
+      }
+      ++polls;
+    }
+    return std::pair<bool, uint64_t>{false, polls};
+  };
+  stop = false;
+  std::thread stopper([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    stop = true;
+  });
+  const auto stopped = spin(true, 2000);
+  stopper.join();
+  EXPECT(stopped.first && stopped.second > 0);
+
+  stop = true;
+  const auto unhooked = spin(false, 200);
+  EXPECT(!unhooked.first);
+  stop = false;
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const std::filesystem::path image = IM2_IMAGE_FILE;
@@ -517,6 +670,7 @@ int main() {
                           {"production hook replaces the generated weak alias", TestHookLink},
                           {"recompiled flip callback under the frame-rate hook", TestFlipCallback},
                           {"recompiled frame timer at 15-240 FPS, stalls and pause", TestFrameTimer},
+                          {"recompiled D3D read-pointer wait ends on a stop request", TestGpuPollStop},
                           {"recompiled display aspect, projection and EDRAM rule", TestDisplayEvidence},
                           {"True Ultrawide diagnostic hooks match the image", TestUltrawideDiagnostics}};
   for (const Group& group : groups) {

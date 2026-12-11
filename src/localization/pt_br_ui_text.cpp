@@ -729,9 +729,10 @@ Circle	Círculo
 Square	Quadrado
 Triangle	Triângulo
 Render resolution lowered to what this graphics card supports.	Resolução de render reduzida ao que esta placa de vídeo suporta.
-30 (Original)	30 (Original)
-30 is the game's own pacing. Higher targets are not yet validated in gameplay: the game scales its updates by the measured frame time, but some effects may still run faster or behave differently.	30 é o ritmo original do jogo. Metas mais altas ainda não foram validadas no gameplay: o jogo ajusta as atualizações pelo tempo de quadro medido, mas alguns efeitos podem continuar mais rápidos ou se comportar de outro modo.
-Frame rate (experimental)	Taxa de quadros (experimental)
+30 FPS (Original)	30 FPS (Original)
+60 FPS (Recommended)	60 FPS (Recomendado)
+60 is recommended. 30 is the game's original rate. Higher rates draw new frames and keep the game's speed, but are experimental: some effects may behave differently.	60 é o recomendado. 30 é a taxa original do jogo. Taxas maiores desenham quadros novos e mantêm a velocidade do jogo, mas são experimentais: alguns efeitos podem se comportar de outro modo.
+Frame rate	Taxa de quadros
 GNU GPL version 2. Component licenses and credits are listed in the repository.	GNU GPL versão 2. As licenças e os créditos dos componentes estão no repositório.
 Graphics card, render resolution, anti-aliasing and texture filtering.	Placa de vídeo, resolução de render, antisserrilhamento e filtragem de texturas.
 How the picture fits a window or display of another shape. Letterbox keeps the game's proportions with bars; Stretch fills the screen.	Como a imagem se ajusta a uma janela ou tela de outro formato. Barras pretas mantém as proporções do jogo; Esticar preenche a tela.

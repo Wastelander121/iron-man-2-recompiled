@@ -21,7 +21,8 @@
 - **Native static recompilation**: the game's own PowerPC code, recompiled to native x86-64. It is not an emulator.
 - **TRG launcher** that installs the game from your own disc image or extracted folder, with drag and drop.
 - **Graphics options**: graphics card selection, Render resolution up to 4x, post-process anti-aliasing, multisampling and texture filtering.
-- **Display options**: display mode, window size, monitor, VSync, Letterbox or Stretch presentation, and an experimental Frame rate setting up to 240 FPS.
+- **Display options**: display mode, window size, monitor, VSync, and Letterbox or Stretch presentation.
+- **Frame rate**: 60 FPS by default, 30 FPS (the original) and experimental rates up to 240 FPS, keeping the game's speed.
 - **PlayStation and Xbox controllers** through SDL, with no DS4Windows or Steam Input, and keyboard remapping.
 - **Offline achievements**: the game's 50 achievements (1000G) on a single local profile, with notifications and an in-game list on **F7**.
 - **Portable user data**: settings, saves, achievements and logs stay next to the program.
@@ -90,7 +91,6 @@ Launcher navigation has been tested headlessly; its appearance has not yet been 
 - **Display mode**, **Window size**, **Monitor** and **VSync**. A window that does not fit the desktop, for example with 150% display scaling, is reduced when the game opens, without changing the saved choice.
 - **Presentation**: **Letterbox** (the default, keeps 16:9 with bars on 4:3, 16:10, 21:9 and 32:9 screens) or **Stretch** (fills the screen). The game renders in 16:9 only, and Stretch distorts the picture.
 - **VSync On** waits for the monitor. On Linux it limits Vulkan to FIFO mode, including with settings saved by earlier versions. The console vblank stays at 60 Hz regardless of the monitor and VSync.
-- **Frame rate (experimental)**: 30 (Original, the default), 60, 90, 120, 144, 165 or 240. The game derives each update step from the measured frame time, so simulation speed does not depend on the frame rate between 25 and 240 FPS. Below 25 FPS the game caps the step at 40 ms and slows down, as on the console. 60 presents one frame per vblank; 90 to 240 present immediately and are limited by the launcher. With VSync On, the monitor limits what is shown. Rates above 30 have not been validated in gameplay: animations, physics, effects and cutscenes may behave differently.
 
 When monitors are connected or disconnected, or the resolution, scaling, desktop area or arrangement changes, the launcher lists the monitors again. The monitor chosen for the game stays the same even if its number changes. If it is disconnected, the choice returns to **Default** (the primary monitor), with a notice, until Save or Play stores it.
 
@@ -110,13 +110,14 @@ Render resolution requires restarting the game. Settings for graphics options of
 - **Language**: English (the default), Português (Brasil), French, German, Italian or Spanish, for both the launcher and the game. The launcher switches as soon as it is chosen; the game uses it from the next start. See [Languages](#languages).
 - **Subtitles** (on by default): shows the game's own subtitles during dialogue and cutscenes. It is applied to the game's native `ShowSubtitles` preference after the profile loads; changing the in-game option writes the choice back to the launcher, so neither side overwrites the other. The game's own Subtitle Options menus keep working.
 - **Skip intro** (off by default): skips only the startup logos (SEGA, CRIWARE, Havok and Marvel). Cutscenes, menus and gameplay videos still play.
+- **Frame rate**: **30 FPS (Original)**, **60 FPS (Recommended)**, the default, and the experimental **90**, **120**, **144**, **165** and **240 FPS**. Every option draws new frames; there is no interpolation or frame generation. The game derives each update step from the measured frame time, so its speed does not depend on the frame rate; below 25 FPS it caps the step at 40 ms and slows down, as on the console. 30 and 60 present on the console's 60 Hz vblank; 90 to 240 present immediately and are paced by the launcher with a high-resolution timer. An uncapped rate is not offered: at 300 FPS and above the game speed was not proven. With VSync On, the monitor's refresh rate limits what is shown. A saved value that is not one of these options, including the removed Unlimited, is read as 60. No rate has been validated in gameplay yet; above 60, animations, physics, effects and cutscenes may behave differently.
 - **Frame rate in title** (on by default) and **Render resolution in title** (off by default) show the game's measured FPS and the render resolution in the window title.
 - **Frame counter** shows the FPS in a screen corner and is toggled with **F2**.
 - **Achievement notifications** (on by default) shows a notice once when an achievement unlocks.
 
 The game's title menu and its in-game pause menu also gain **Exit Game** as their last option. Selecting it asks the runtime to stop the title immediately, without a confirmation dialog, through its official shutdown lifecycle and with an intentional `InGameQuit` exit classification. Each added row binds its own selection action to a dedicated event, so hovering, cancelling or selecting an original row never exits. The headquarters pause menu gains it in its previously hidden last row. Exit Game and the subtitle page have been tested headlessly; the menu rows have not yet been validated on screen.
 
-Skip intro, the window title and the frame counter have not been validated in gameplay yet.
+Skip intro, the frame rate options, the window title and the frame counter have not been validated in gameplay yet.
 
 ### Controls
 

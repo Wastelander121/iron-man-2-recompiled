@@ -7,6 +7,7 @@
 #include <rex/ppc/hook.h>
 #include <rex/logging/log_category.h>
 #include <rex/memory/endian.h>
+#include <rex/platform/thread.h>
 #include <rex/ppc/context.h>
 
 #if defined(_WIN32)
@@ -27,7 +28,7 @@ using namespace std::chrono_literals;
 constexpr auto kSpinWindow = 500us;
 
 FrameLimiter g_limiter;
-std::atomic<int> g_logged_rate{0};
+std::atomic<int> g_logged_rate{-1};
 
 bool FlipCallbackMatches(const uint8_t* base) {
   static const bool matches = [base] {
@@ -44,10 +45,7 @@ bool FlipCallbackMatches(const uint8_t* base) {
 
 void LogRate(int fps) {
   if (g_logged_rate.exchange(fps) != fps) {
-    REXLOG_INFO("Frame rate: {} ({})", FrameRateLabel(fps),
-                fps == kFrameRateOriginal ? "guest present interval"
-                : PacedByHost(fps)        ? "experimental, immediate flip with host limiter"
-                                          : "experimental, every guest vblank");
+    REXLOG_INFO("Frame rate: {} ({})", FrameRateLabel(fps), FramePacingMode(fps));
   }
 }
 
@@ -87,7 +85,7 @@ void WaitUntil(LimiterClock::time_point deadline) {
 #endif
 
 int ConfiguredFrameRate() {
-  return FrameRateOrOriginal(Settings().frame_rate.Get());
+  return NormalizeFrameRate(Settings().frame_rate.Get());
 }
 
 void PaceGuestFrame() {
@@ -100,6 +98,7 @@ void PaceGuestFrame() {
 }  // namespace iron_man_2
 
 REX_EXTERN(__imp__sub_8241E0A0);
+REX_EXTERN(__imp__sub_82416DD8);
 
 // Runs on the guest's graphics interrupt; only r3's interval bits change, so the callee's ABI state is untouched.
 REX_HOOK_RAW(sub_8241E0A0) {
@@ -109,4 +108,13 @@ REX_HOOK_RAW(sub_8241E0A0) {
     ctx.r3.u32 = iron_man_2::FlipArgumentFor(fps, ctx.r3.u32);
   }
   __imp__sub_8241E0A0(ctx, base);
+}
+
+// The D3D wait on the GPU's read pointer polls in guest code without a kernel call, so a stop request never reaches
+// it; the recompiled caller loops on this function while it returns nonzero.
+REX_HOOK_RAW(sub_82416DD8) {
+  if (ctx.stop_requested && ctx.stop_requested->load(std::memory_order_acquire)) {
+    throw rex::ThreadStop{};
+  }
+  __imp__sub_82416DD8(ctx, base);
 }

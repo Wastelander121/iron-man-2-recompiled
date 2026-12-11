@@ -330,6 +330,7 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     listener_guard_ = ui.AddEventListener(*this);
     LoadLauncherFonts(&ui.GetFonts(), WindowContentScale(ui));
     AttachWindowHost(ui, GetInput(), [this] { ToggleWindowMode(); });
+    SetFrameTelemetryGraphics(&GetGraphics());
     ModalDialog::AttachEscapeKey(ui);
     CreateFrameCounter(ui);
     const auto display = MonitorForSetting(ui.GetSettings().monitor.Get());
@@ -415,6 +416,7 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     GraphicsAdapters().Shutdown();
     StopDisplayConfigurationWatch();
     ModalDialog::DetachEscapeKey();
+    SetFrameTelemetryGraphics(nullptr);
     DetachWindowHost();
     launcher_guard_ = {};
     listener_guard_ = {};

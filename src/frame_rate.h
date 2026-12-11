@@ -15,18 +15,27 @@ namespace iron_man_2 {
 inline constexpr std::string_view kFrameRateSetting = "iron_man_2_frame_rate";
 inline constexpr int kFrameRateOriginal = 30;
 inline constexpr int kFrameRateVblank = 60;
+inline constexpr int kFrameRateDefault = 60;
 inline constexpr int kFrameRates[] = {30, 60, 90, 120, 144, 165, 240};
 
 inline bool IsFrameRateChoice(int fps) {
   return std::find(std::begin(kFrameRates), std::end(kFrameRates), fps) != std::end(kFrameRates);
 }
 
-inline int FrameRateOrOriginal(int fps) {
-  return IsFrameRateChoice(fps) ? fps : kFrameRateOriginal;
+// The launcher's choices; any other value (an old or hand-edited one) is the default.
+inline int NormalizeFrameRate(int fps) {
+  return IsFrameRateChoice(fps) ? fps : kFrameRateDefault;
 }
 
+// English labels; the launcher translates them through its UI text table.
 inline std::string FrameRateLabel(int fps) {
-  return fps == kFrameRateOriginal ? "30 (Original)" : std::to_string(fps);
+  std::string label = std::to_string(fps) + " FPS";
+  if (fps == kFrameRateOriginal) {
+    label += " (Original)";
+  } else if (fps == kFrameRateDefault) {
+    label += " (Recommended)";
+  }
+  return label;
 }
 
 inline std::vector<std::pair<std::string, std::string>> FrameRateChoices() {
@@ -48,8 +57,9 @@ inline uint32_t FlipInterval(uint32_t argument) {
   return (argument & kFlipIntervalMask) >> kFlipIntervalShift;
 }
 
-// 30 keeps the game's interval. 60 flips at every guest vblank, which stays at 60 Hz; faster rates flip at once and
-// the host limiter paces them. The game's update already scales by the measured frame time (sub_823B5318).
+// 30 keeps the game's interval. 60 flips at every guest vblank, which stays at 60 Hz; faster rates flip
+// at once, and the host limiter paces the fixed ones. The game's update already scales by the measured frame time
+// (sub_823B5318), so every flip is a newly simulated and rendered frame.
 inline uint32_t FlipIntervalFor(int fps, uint32_t original) {
   if (fps == kFrameRateOriginal) {
     return original;
@@ -64,6 +74,20 @@ inline uint32_t FlipArgumentFor(int fps, uint32_t argument) {
 inline bool PacedByHost(int fps) {
   return fps > kFrameRateVblank;
 }
+
+inline const char* FramePacingMode(int fps) {
+  if (fps == kFrameRateOriginal) {
+    return "guest present interval";
+  }
+  if (fps == kFrameRateVblank) {
+    return "every guest vblank";
+  }
+  return "immediate flip with host limiter";
+}
+
+// sub_823B5318 stores time_scale / measured frame time here each frame; every update step is their quotient.
+inline constexpr uint32_t kGuestMeasuredFps = 0x8288D9F4;
+inline constexpr uint32_t kGuestTimeScale = 0x8287AED0;
 
 struct GuestWord {
   uint32_t address;

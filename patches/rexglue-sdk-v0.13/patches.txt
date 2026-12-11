@@ -142,3 +142,5 @@
 0228-command-processor-shutdown-cancellation.patch           windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
 0229-xma-control-register.patch                              windows,linux  rexkernel                                iron-man-2 shared
 0230-invalid-texture-fetch-diagnostics.patch                 windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
+0231-invalid-texture-fetch-shader-constants.patch            windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
+0232-shutdown-overrun-guest-registers.patch                  windows,linux  rexkernel                                iron-man-2 shared

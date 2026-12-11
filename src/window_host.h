@@ -24,6 +24,10 @@ namespace rex::ui {
 class IUISystem;
 }  // namespace rex::ui
 
+namespace rex::gpu {
+class IGraphicsSystem;
+}  // namespace rex::gpu
+
 // Window and cursor glue over IUISystem and IInputSystem. The cursor follows the last gameplay input device: mouse
 // shows it, keyboard or controller hides it. Overlays and a lost focus force it visible.
 
@@ -70,3 +74,6 @@ bool WindowIsFullscreen(rex::ui::IUISystem& ui);
 void SetWindowFullscreen(bool fullscreen);
 
 GuestFrameStats GetGuestFrameStats();
+
+// The source of the presented-frame count in development builds' frame telemetry; null detaches it.
+void SetFrameTelemetryGraphics(rex::gpu::IGraphicsSystem* graphics);

@@ -59,6 +59,20 @@ Development builds (not Release) set `gpu.xenos.frame_capture_directory` to a `<
 - `.xpso` files created by earlier versions have another format and are rebuilt once on the first run after this update, which can cause stutter while the pipelines are recreated.
 - The Vulkan driver pipeline cache (`.vkpc`) did not change.
 
+## Invalid texture fetch constants
+
+Some draws read texture fetch slot 3 while its constant has the invalid type (type 0) and an otherwise complete
+1280x720 tiled descriptor at `1D200000`; the previous type of the slot was a texture. Both renderers bind no texture
+for it, as the ReXGlue SDK does upstream, and `xenos.allow_invalid_fetch_constants` stays off.
+
+The pixel shader that reads it (`A8F8C38DD5FFC96E`) fetches slot 3 only behind a predicated jump and a predicated exec
+whose predicates come from `setp_gt` on its float constants `c76` and `c77`, so whether the draw samples the slot
+depends on values the game sets for each draw. Development builds log, at the first draw that reads each such
+constant, the slot, the shaders, the decoded descriptor and the values of the pixel shader's float constants, and the
+count of draws per constant when the renderer stops (`[DEBUG_SAULO][TextureFetch]`, patches 0230 and 0231). Until a
+log shows those values, whether the game skips the fetch or samples an unbound slot is not proven, and the warning is
+kept.
+
 ## Validation
 
 None of the graphics options have been validated visually or measured in FPS. Runtime validation is manual.
