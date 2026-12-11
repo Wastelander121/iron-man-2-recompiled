@@ -198,7 +198,7 @@ The launcher's **Bug Report** page sends reports only when you ask: a descriptio
 - **Attach crash report** is off by default and sends only the dump of the chosen log's session, after you read the privacy notice.
 - **My reports** keeps the local history and shows the status, messages from the developer, **What was sent**, and the question **Did this fix the issue?** when the developer asks for a new test.
 
-No report service address has been published yet (`IM2_BUG_REPORT_URL` is empty), so sending a report says that the service is not available. The real sending, the dashboard and dump uploads have not yet been validated against a published Worker; the tests use the Worker code on 127.0.0.1. How the service works is in [docs/bug-reports.md](docs/bug-reports.md).
+No Worker has been published yet. The launcher is compiled with `wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports`; until the maintainer deploys the Worker with `.\tools\worker.ps1`, sending says that the service cannot be reached, and Play is unaffected. The real sending, the dashboard and dump uploads are validated by the tests against the Worker code on 127.0.0.1. Deployment, the `IM2_DASHBOARD_TOKEN` secret, the dashboard at `/admin` and the service checks are described in [docs/bug-reports.md](docs/bug-reports.md).
 
 ## Building it yourself
 

@@ -419,6 +419,7 @@ if(BUILD_TESTING)
             get_filename_component(IM2_TRG_LAUNCHER_DIR "${IM2_TRG_TEST_INCLUDE}" DIRECTORY)
             include(cmake/Launcher.cmake)
         endif()
+        target_compile_definitions(iron_man_2_launcher PRIVATE IM2_TEST_BUILD=1)
         add_executable(iron_man_2_launcher_parity_tests tests/launcher_parity_tests.cpp)
         target_include_directories(iron_man_2_launcher_parity_tests PRIVATE tests "${IM2_SDK_DIR}/include" "${IM2_SDK_SOURCE_DIR}/src")
         target_compile_definitions(iron_man_2_launcher_parity_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""

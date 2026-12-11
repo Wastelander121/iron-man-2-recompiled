@@ -482,7 +482,9 @@ void TestWithoutServiceNothingIsSent() {
   TrackedReport report;
   CHECK(SendTestFeedback(none, report, TestResult::kFixed, Facts()).outcome == FeedbackOutcome::kNotSupported);
   CHECK(SendCrashDump(none, dir, *package, report) == DumpUpload::kNotRequested);
-  CHECK(ConfiguredIncidentService().url.empty() || ConfiguredIncidentService().url.starts_with("wss://"));
+  const std::string configured = ConfiguredIncidentService().url;
+  CHECK(configured.empty() || configured == "wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports" ||
+        configured.starts_with("ws://127.0.0.1:"));
 }
 
 void TestOutcomeMapping() {

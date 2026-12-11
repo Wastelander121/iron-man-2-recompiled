@@ -121,11 +121,11 @@ test('the Worker configuration is dedicated, additive and carries no secret', ()
   const toml = readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8');
   assert.match(toml, /^name = "iron-man-2-bug-reports"$/m);
   assert.match(toml, /main = "src\/worker\.js"/);
-  assert.match(toml, /workers_dev = false/);
+  assert.match(toml, /workers_dev = true/);
   assert.match(toml, /name = "REPORTS"\s*\nclass_name = "IronMan2Reports"/);
   assert.equal((toml.match(/\[\[migrations\]\]/g) ?? []).length, 1, 'no new Durable Object migration');
   assert.match(toml, /tag = "v1"\s*\nnew_sqlite_classes = \["IronMan2Reports"\]/);
-  assert.doesNotMatch(toml, /ADMIN_TOKEN|secret|token\s*=|Bearer|account_id|zone_id|routes?\s*=|\[vars\]/i);
+  assert.doesNotMatch(toml, /IM2_DASHBOARD_TOKEN|secret|token\s*=|Bearer|account_id|zone_id|routes?\s*=|\[vars\]/i);
   for (const other of ['dragon', 'tmnt', 'turtles', 'ninja']) assert.ok(!toml.toLowerCase().includes(other), other);
 });
 

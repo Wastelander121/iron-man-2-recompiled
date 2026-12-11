@@ -2,6 +2,8 @@ import { sha256Hex } from './sha256.js';
 
 export const SERVICE = 'iron-man-2-bug-reports';
 export const PROTOCOL = 4;
+// Incremented whenever a deployment changes what the service answers, so /health identifies the running build.
+export const WORKER_BUILD = 1;
 const GAME_ID = 'iron-man-2';
 const GUESTS = ['base'];
 

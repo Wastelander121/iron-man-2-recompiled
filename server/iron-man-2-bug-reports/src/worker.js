@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { handleAdmin, isAdminPath } from './admin.js';
 import { INCIDENT, isTicket, readStatusChange } from './incidents.js';
-import { LIMITS, PROTOCOL, SERVICE, ipGroup } from './protocol.js';
+import { LIMITS, PROTOCOL, SERVICE, WORKER_BUILD, ipGroup } from './protocol.js';
 import { ReportHub } from './report_hub.js';
 
 const SWEEP_EVERY_MS = 60 * 1000;
@@ -173,7 +173,7 @@ export default {
       }, (text) => console.log(text));
     }
     if (request.method === 'GET' && url.pathname === '/health') {
-      return Response.json({ service: SERVICE, protocol: PROTOCOL, status: 'ok' });
+      return Response.json({ service: SERVICE, protocol: PROTOCOL, build: WORKER_BUILD, status: 'ok' });
     }
     return new Response(null, { status: 404 });
   },

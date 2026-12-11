@@ -722,9 +722,27 @@ std::vector<ReportStatus> ReadReportStatuses(std::string_view answer) {
 
 IncidentServiceConfig ConfiguredIncidentService() {
   IncidentServiceConfig config;
+  std::string url;
 #ifdef IM2_BUG_REPORT_URL
-  config.url = IM2_BUG_REPORT_URL;
+  url = IM2_BUG_REPORT_URL;
 #endif
+#ifdef IM2_TEST_BUILD
+  // Tests never reach the published service: only the loopback service tools/test.ps1 starts.
+#if defined(_WIN32)
+  char* value = nullptr;
+  size_t value_size = 0;
+  if (_dupenv_s(&value, &value_size, "IM2_TEST_REPORT_SERVICE") == 0 && value) {
+    url = value;
+    std::free(value);
+  } else {
+    url.clear();
+  }
+#else
+  const char* test_service = std::getenv("IM2_TEST_REPORT_SERVICE");
+  url = test_service ? test_service : "";
+#endif
+#endif
+  if (url.empty() || IsSecureReportServiceUrl(url)) config.url = std::move(url);
   return config;
 }
 

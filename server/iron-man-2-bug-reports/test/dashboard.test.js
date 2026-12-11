@@ -4,6 +4,7 @@ import { Script } from 'node:vm';
 import { ADMIN_LIMITS, adminGuard, handleAdmin, isAdminPath } from '../src/admin.js';
 import { ADMIN_CSP, ADMIN_HTML, ADMIN_JS } from '../src/admin_page.js';
 import { INCIDENT } from '../src/incidents.js';
+import { TOKEN_KEY, adminPage } from './admin_page_harness.js';
 import { ADMIN_TOKEN, chunkFrame, dumpFields, fileReport, harness, syntheticDump, uploadDump } from './support.js';
 
 const auth = { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' };
@@ -20,7 +21,7 @@ test('the dashboard and its API answer 404 until a token is configured', async (
   for (const [method, path] of [['GET', '/admin'], ...ROUTES]) {
     const response = await handleAdmin(new Request(`https://local.invalid${path}`, { method }), {}, {});
     assert.equal(response.status, 404, `${method} ${path}`);
-    const short = await handleAdmin(new Request(`https://local.invalid${path}`, { method }), { ADMIN_TOKEN: 'short' }, {});
+    const short = await handleAdmin(new Request(`https://local.invalid${path}`, { method }), { IM2_DASHBOARD_TOKEN: 'short' }, {});
     assert.equal(short.status, 404);
   }
 });
@@ -220,7 +221,7 @@ test('wrong methods and unknown paths answer without leaking', async (t) => {
 
 test('an unavailable store answers 502 and not an error page', async (t) => {
   const env = harness(t);
-  const response = await handleAdmin(new Request('https://local.invalid/admin/api/incidents', { headers: auth }), { ADMIN_TOKEN }, {
+  const response = await handleAdmin(new Request('https://local.invalid/admin/api/incidents', { headers: auth }), { IM2_DASHBOARD_TOKEN: ADMIN_TOKEN }, {
     incidents: () => { throw new Error('boom'); },
   }, () => {}, adminGuard());
   assert.equal(response.status, 502);
@@ -242,50 +243,32 @@ test('the page embeds no token, loads nothing from outside and renders reports a
 });
 
 test('the page offers feedback filters, a dump download, a delete confirmation and a new test request', () => {
-  for (const id of ['bug-feedback-filter', 'bug-dump', 'bug-delete', 'bug-delete-confirm', 'bug-delete-yes', 'bug-retest', 'bug-more', 'bug-new', 'bug-diagnostics']) {
+  for (const id of ['bug-search', 'bug-sort', 'bug-crash-filter', 'bug-feedback-filter', 'bug-dump', 'bug-delete', 'bug-delete-confirm', 'bug-delete-yes', 'bug-retest', 'bug-more', 'bug-new', 'bug-totals', 'bug-diagnostics']) {
     assert.match(ADMIN_HTML, new RegExp(`id="${id}"`), id);
   }
-  for (const text of ['Awaiting response', 'Player confirmed fixed', 'Still happening', 'Awaiting player test', 'Ask for a new test', 'Download crash dump']) {
+  for (const text of ['Open', 'Awaiting response', 'Player confirmed fixed', 'Still happening', 'Awaiting player test', 'Ask for a new test', 'Download crash dump']) {
     assert.ok(ADMIN_HTML.includes(text), text);
   }
   assert.match(ADMIN_JS, /method: 'DELETE'/);
   assert.match(ADMIN_JS, /retest = true/);
 });
 
-test('the page script shows untrusted text only through textContent', () => {
-  const calls = [];
-  const elements = new Map();
-  const make = (tag) => ({
-    tag, children: [], style: {}, dataset: {}, hidden: false, value: '', className: '',
-    set textContent(value) { calls.push(['text', value]); this.text = value; },
-    get textContent() { return this.text; },
-    appendChild(child) { this.children.push(child); return child; },
-    removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
-    get firstChild() { return this.children[0] ?? null; },
-    addEventListener() {},
-    focus() {},
-  });
-  const document = {
-    getElementById: (id) => { if (!elements.has(id)) elements.set(id, make('x')); return elements.get(id); },
-    createElement: (tag) => make(tag),
-    hidden: false,
-  };
+test('the page script shows untrusted text only through textContent', async () => {
   const payload = '<img src=x onerror=alert(1)>';
-  const sandbox = {
-    document, window: {}, sessionStorage: { getItem: () => 'token-for-test-only-123', setItem() {}, removeItem() {} },
-    navigator: {}, Intl, URL, setTimeout, setInterval: () => 0, clearInterval() {}, Object, Array, Number, String, Promise, JSON, Math, Error,
-    fetch: (path) => Promise.resolve({
-      ok: true, status: 200, headers: { get: () => 'application/json' },
-      json: () => Promise.resolve({
-        incidents: [{ ticket: 'IM2-AAAAAA', ms: 1780000000000, launcher_version: payload, guest: payload, platform: payload, operating_system: payload,
-          preview: payload, status: 'new', player_feedback: '', dump_status: 'none', game_build: payload }],
-        total: 1, counts: { new: 1 }, awaiting_response: 0, path,
-      }),
-    }),
-  };
-  new Script(ADMIN_JS).runInNewContext(sandbox);
-  return new Promise((resolve) => setTimeout(resolve, 20)).then(() => {
-    assert.ok(calls.some(([, value]) => value === payload), 'the payload reached the page');
-    assert.ok(calls.every(([, value]) => typeof value === 'string'));
+  const answer = (body) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body });
+  const report = { ticket: 'IM2-AAAAAA', ms: 1780000000000, launcher_version: payload, guest: payload, platform: payload, operating_system: payload,
+    preview: payload, status: 'new', player_feedback: '', dump_status: 'none', game_build: payload, session_end: 'none' };
+  const page = await adminPage({
+    stored: { [TOKEN_KEY]: 'token-for-test-only-123' },
+    route: (path) => answer(path.includes('/IM2-AAAAAA')
+      ? { ...report, description: payload, log_text: payload, session_end_line: payload }
+      : { incidents: [report], total: 1, counts: { new: 1 }, by_session_end: {}, awaiting_response: 0 }),
   });
+  const texts = (node) => [node.textContent, ...node.children.flatMap(texts)];
+  assert.ok(texts(page.get('bug-list')).includes(payload), 'the payload reached the page');
+  page.get('bug-list').children[1].children[0].children[0].fire('click');
+  await page.settle();
+  assert.equal(page.get('bug-log').textContent, payload);
+  assert.equal(page.get('bug-text').textContent, payload);
+  assert.ok(!/innerHTML|insertAdjacentHTML/.test(ADMIN_JS));
 });

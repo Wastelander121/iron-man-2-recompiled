@@ -40,6 +40,49 @@ const MINIDUMP_DIRECTORY_ENTRY_BYTES = 12;
 export const INCIDENT_STATUSES = ['new', 'investigating', 'awaiting_player_test', 'fixed', 'cannot_reproduce', 'duplicate', 'not_a_bug',
   'closed'];
 export const AWAITING_TEST = 'awaiting_player_test';
+
+// How a session ended, read from the lines the port writes (src/session_lifecycle.cpp, src/crash_report.cpp). The exit
+// classifications below mirror src/lifecycle.cpp: an exit the player chose is never a crash.
+const NORMAL_EXITS = ['LauncherQuit', 'InGameQuit', 'WindowClose', 'NormalGuestExit', 'SettingsRelaunch', 'GuestBuildSwitch',
+  'UpdaterRestart'];
+const FAILED_EXITS = ['TerminalRuntimeFailure', 'TerminalGpuFailure', 'UnexpectedTermination'];
+const OUT_OF_MEMORY_MARKS = ['STATUS_NO_MEMORY', 'ErrorOutOfDeviceMemory', 'ErrorOutOfHostMemory', 'VK_ERROR_OUT_OF_DEVICE_MEMORY',
+  'VK_ERROR_OUT_OF_HOST_MEMORY', 'DXGI_ERROR_DEVICE_REMOVED', 'E_OUTOFMEMORY', 'std::bad_alloc', 'guest memory unavailable'];
+export const SESSION_ENDS = ['device_lost', 'native_exception', 'startup_failure', 'terminal_failure', 'out_of_memory', 'hang', 'normal',
+  'none'];
+export const CRASH_ENDS = ['device_lost', 'native_exception', 'startup_failure', 'terminal_failure', 'out_of_memory'];
+const SESSION_END_LINE_CHARS = 300;
+const CRASH_EVENT_LINES = 8;
+const SESSION_EXIT = /Session exit: ([A-Za-z]+)\s*$/;
+
+// A report row that crashed: by its log, or by the minidump it announced.
+export const isCrashRow = (row) => CRASH_ENDS.includes(row.session_end) || (row.dump_status !== undefined && row.dump_status !== 'none');
+
+// The end of the session of a log, from its text alone, so a report without a minidump still names its cause. A device
+// loss outranks the failures it causes.
+export function sessionEndOf(logText) {
+  const lines = typeof logText === 'string' ? logText.split('\n') : [];
+  const last = (test) => { for (let i = lines.length - 1; i >= 0; i--) if (test(lines[i])) return i; return -1; };
+  const exitName = (line) => SESSION_EXIT.exec(line.trimEnd())?.[1];
+  const marks = [
+    ['device_lost', last((line) => line.includes('GPU DEVICE LOST'))],
+    ['native_exception', last((line) => line.includes('CRASH REPORT'))],
+    ['startup_failure', last((line) => line.includes('STARTUP FAILURE ('))],
+    ['terminal_failure', last((line) => FAILED_EXITS.includes(exitName(line)))],
+    ['hang', last((line) => line.includes('=== BEGIN HANG REPORT ==='))],
+    ['normal', last((line) => NORMAL_EXITS.includes(exitName(line)))],
+  ];
+  const found = marks.find(([, index]) => index >= 0);
+  if (!found) return { session_end: 'none', session_end_line: '' };
+  let [kind, index] = found;
+  // The event of a crash report follows its header, after the rule.
+  if (kind === 'native_exception' && index + 2 < lines.length) index += 2;
+  const line = lines[index].trim().slice(0, SESSION_END_LINE_CHARS);
+  const event = lines.slice(found[1], found[1] + CRASH_EVENT_LINES).join('\n');
+  if (CRASH_ENDS.includes(kind) && kind !== 'device_lost' && OUT_OF_MEMORY_MARKS.some((mark) => event.includes(mark))) kind = 'out_of_memory';
+  return { session_end: kind, session_end_line: line };
+}
+
 export const TEST_RESULTS = ['fixed', 'not_fixed'];
 
 // Answer code of a refused report, and the abuse counter it adds to.
@@ -305,7 +348,7 @@ const LIST_COLUMNS = `incidents.ticket AS ticket, ms, launcher_version, guest, p
   log_file, substr(description, 1, ${INCIDENT.previewChars}) AS preview, COALESCE(t.status, 'new') AS status,
   COALESCE(t.status_ms, ms) AS status_updated_at,
   CASE WHEN t.status = '${AWAITING_TEST}' THEN CASE WHEN t.feedback_revision = t.status_ms THEN t.feedback ELSE 'pending' END
-  ELSE '' END AS player_feedback,
+  ELSE '' END AS player_feedback, session_end,
   COALESCE((SELECT CASE complete WHEN 1 THEN 'stored' ELSE 'uploading' END FROM incident_dumps d
     WHERE d.ticket = incidents.ticket), 'none') AS dump_status`;
 
@@ -314,6 +357,7 @@ const INCIDENT_COLUMNS = [
   ['media_id', `TEXT NOT NULL DEFAULT ''`],
   ['game_build', `TEXT NOT NULL DEFAULT ''`],
   ['xex_sha256', `TEXT NOT NULL DEFAULT ''`],
+  ['session_end', `TEXT NOT NULL DEFAULT ''`],
 ];
 
 const TRACKING_COLUMNS = [
@@ -358,6 +402,9 @@ export class IncidentDesk {
     addMissingColumns(sql, 'incidents', INCIDENT_COLUMNS);
     addMissingColumns(sql, 'incident_tracking', TRACKING_COLUMNS);
     addMissingColumns(sql, 'incident_dumps', DUMP_COLUMNS);
+    for (const row of sql.all("SELECT ticket, log_text FROM incidents WHERE session_end = ''")) {
+      sql.run('UPDATE incidents SET session_end = ? WHERE ticket = ?', sessionEndOf(row.log_text).session_end, row.ticket);
+    }
     sql.run('CREATE INDEX IF NOT EXISTS incident_tracking_request ON incident_tracking (request_hash)');
   }
 
@@ -381,11 +428,11 @@ export class IncidentDesk {
 
   file(incident, ticket, account, address, now, dump = null) {
     this.sql.run(`INSERT INTO incidents (ticket, ms, launcher_version, guest, platform, operating_system, runtime,
-      description, log_file, log_clipped, log_text, title_id, media_id, game_build, xex_sha256)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket, now,
+      description, log_file, log_clipped, log_text, title_id, media_id, game_build, xex_sha256, session_end)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket, now,
     incident.launcher_version, incident.guest, incident.platform, incident.operating_system, incident.runtime,
     incident.description, incident.log_file, incident.log_clipped, incident.log_text, incident.title_id, incident.media_id,
-    incident.game_build, incident.xex_sha256);
+    incident.game_build, incident.xex_sha256, sessionEndOf(incident.log_text).session_end);
     this.sql.run('INSERT INTO incident_quota (account_key, address_key, ms) VALUES (?, ?, ?)', this.key('account', account),
       this.key('address', address), now);
     if (dump) {
@@ -567,7 +614,7 @@ export class IncidentDesk {
     const row = this.claimed(claim);
     const stored = row && this.get(row.ticket);
     if (!stored) return null;
-    const { ms, ...report } = stored;
+    const { ms, session_end: _end, ...report } = stored;
     return { ...report, submitted_at: ms };
   }
 
@@ -627,6 +674,7 @@ export class IncidentDesk {
       total: counts.total,
       counts: counts.by_status,
       awaiting_response: counts.awaiting_response,
+      by_session_end: counts.by_session_end,
     };
   }
 
@@ -639,7 +687,11 @@ export class IncidentDesk {
     }
     const awaiting = this.sql.get(`SELECT COUNT(*) AS n FROM incidents JOIN incident_tracking t ON t.ticket = incidents.ticket
       WHERE t.status = '${AWAITING_TEST}' AND t.feedback_revision != t.status_ms`).n;
-    return { total, by_status: byStatus, awaiting_response: awaiting };
+    const bySessionEnd = Object.fromEntries(SESSION_ENDS.map((end) => [end, 0]));
+    for (const row of this.sql.all('SELECT session_end, COUNT(*) AS n FROM incidents GROUP BY 1')) {
+      if (Object.hasOwn(bySessionEnd, row.session_end)) bySessionEnd[row.session_end] = row.n;
+    }
+    return { total, by_status: byStatus, awaiting_response: awaiting, by_session_end: bySessionEnd };
   }
 
   get(ticket) {

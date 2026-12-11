@@ -166,7 +166,7 @@ The `Worker` group requires Node.js with `node:sqlite`.
 - dump changed after the report, dump resume, cancellation;
 - fix confirmation, wrong receipt and stale request.
 
-It also runs the Worker's full Node suite (receipts, messages, confirmation, dumps, dashboard, retention and limits with a synthetic clock) and `tools/worker.ps1` with a substitute wrangler, plus the real `DryRun` when wrangler is installed. Nothing is published. See [bug-reports.md](bug-reports.md).
+It also runs the Worker's full Node suite (receipts, messages, confirmation, dumps, dashboard, retention and limits with a synthetic clock) and `tests/worker_script_tests.ps1` (deploy, `-DryRun`, `-ConfigureSecret`, the masked password through standard input, exit codes and service checks) with a substitute `npx` and a loopback service, plus the real `DryRun` when wrangler is installed. Nothing is published. See [bug-reports.md](bug-reports.md).
 
 ### LinuxVulkanParity
 

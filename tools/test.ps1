@@ -460,60 +460,9 @@ function Invoke-WorkerSuite {
     if ($code) { throw "Node tests exited with $code" }
 }
 
-# tools/worker.ps1 against a stand-in wrangler: it must bundle without publishing, run in the Worker folder and pass the exit code on.
+# tools/worker.ps1 against a stand-in wrangler and a loopback service: deploy, secret handling, DryRun and exit codes.
 function Test-WorkerScript {
-    $hostPath = (Get-Process -Id $PID).Path
-    $script = Join-Path $PSScriptRoot 'worker.ps1'
-    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-worker-test-" + [Guid]::NewGuid().ToString('N'))
-    [void](New-Item -ItemType Directory -Path $scratch)
-    try {
-        $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'Check') $Root 60
-        if ($code) { throw "worker.ps1 -Mode Check exited with $code on the real configuration" }
-
-        $broken = Join-Path $scratch 'broken'
-        [void](New-Item -ItemType Directory -Path $broken)
-        [IO.File]::WriteAllText((Join-Path $broken 'wrangler.toml'), "name = `"iron-man-2-bug-reports`"`nmain = `"src/worker.js`"`n")
-        if ((Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'Check', '-WorkerDir', $broken) $Root 60) -eq 0) {
-            throw 'worker.ps1 accepted a Worker folder without its entry point'
-        }
-        $secret = Join-Path $scratch 'secret'
-        Copy-Item -LiteralPath $WorkerDir -Destination $secret -Recurse -Exclude 'node_modules'
-        Add-Content -LiteralPath (Join-Path $secret 'wrangler.toml') -Value "`nADMIN_TOKEN = `"placeholder`""
-        if ((Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'Check', '-WorkerDir', $secret) $Root 60) -eq 0) {
-            throw 'worker.ps1 accepted a wrangler.toml that holds a secret'
-        }
-
-        $windows = $env:OS -eq 'Windows_NT'
-        $record = Join-Path $scratch 'record.txt'
-        foreach ($exit in 0, 7) {
-            $fake = Join-Path $scratch $(if ($windows) { "wrangler$exit.cmd" } else { "wrangler$exit.sh" })
-            if ($windows) {
-                [IO.File]::WriteAllText($fake, "@echo off`r`n(echo %CD%& echo %*& echo token=%CLOUDFLARE_API_TOKEN%) > `"$record`"`r`nexit /b $exit`r`n")
-            } else {
-                [IO.File]::WriteAllText($fake, "#!/bin/sh`n{ pwd; echo `"`$*`"; echo token=`$CLOUDFLARE_API_TOKEN; } > `"$record`"`nexit $exit`n")
-                & chmod +x $fake
-            }
-            if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record -Force }
-            $env:CLOUDFLARE_API_TOKEN = 'must-not-reach-wrangler'
-            try {
-                $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'DryRun', '-WranglerPath', $fake) $Root 120
-            } finally {
-                Remove-Item Env:\CLOUDFLARE_API_TOKEN -ErrorAction SilentlyContinue
-            }
-            if ($code -ne $exit) { throw "worker.ps1 -Mode DryRun returned $code for a wrangler that exited with $exit" }
-            $lines = @(Get-Content -LiteralPath $record)
-            if ($lines.Count -lt 3) { throw 'The stand-in wrangler recorded nothing.' }
-            if ($lines[1] -notmatch '(^|\s)deploy --dry-run --outdir ') { throw "Unexpected wrangler arguments: $($lines[1])" }
-            if ($lines[1] -match 'publish|secret|migrations|--no-dry-run') { throw "Unexpected wrangler arguments: $($lines[1])" }
-            if ([IO.Path]::GetFullPath($lines[0].Trim()).TrimEnd('\', '/') -ne [IO.Path]::GetFullPath($WorkerDir).TrimEnd('\', '/')) { throw "wrangler ran in $($lines[0]), not in the Worker folder" }
-            if ($lines[2] -notmatch '^token=\s*$' -and $lines[2] -ne 'token=%CLOUDFLARE_API_TOKEN%') { throw 'A Cloudflare credential reached wrangler.' }
-        }
-        if ((Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Mode', 'DryRun', '-WranglerPath', (Join-Path $scratch 'missing.cmd')) $Root 60) -eq 0) {
-            throw 'worker.ps1 -Mode DryRun succeeded without a wrangler'
-        }
-    } finally {
-        Remove-OwnScratch $scratch 'im2-worker-test-'
-    }
+    Invoke-ScriptTest 'tests\worker_script_tests.ps1' 240 $true
 }
 
 # The real Worker bundled by an installed wrangler, through tools/worker.ps1: nothing is published, no login, nothing downloaded.
@@ -527,8 +476,8 @@ function Test-WorkerRealDryRun {
         return
     }
     $hostPath = (Get-Process -Id $PID).Path
-    $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'worker.ps1'), '-Mode', 'DryRun', '-TimeoutSeconds', '120') $Root 180
-    if ($code) { throw "worker.ps1 -Mode DryRun exited with $code against the installed wrangler" }
+    $code = Invoke-Bounded $hostPath @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'worker.ps1'), '-DryRun', '-TimeoutSeconds', '120') $Root 180
+    if ($code) { throw "worker.ps1 -DryRun exited with $code against the installed wrangler" }
 }
 
 # The other PowerShell edition on this machine (5.1 beside 7 and the reverse); null when it is not installed.

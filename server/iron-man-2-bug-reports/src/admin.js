@@ -1,6 +1,6 @@
-// The private routes under /admin: a static dashboard shell and its JSON routes, all answering 404 unless the ADMIN_TOKEN
-// secret is set, the JSON routes only with `Authorization: Bearer <ADMIN_TOKEN>`. No Cloudflare import, so Node runs it in
-// the tests and in the development server.
+// The private routes under /admin: a static dashboard shell and its JSON routes, all answering 404 unless the
+// IM2_DASHBOARD_TOKEN secret is set, the JSON routes only with `Authorization: Bearer <IM2_DASHBOARD_TOKEN>`. No Cloudflare
+// import, so Node runs it in the tests and in the development server.
 import { ADMIN_CSP, ADMIN_HTML } from './admin_page.js';
 import { INCIDENT, dumpDownloadName, isTicket, logDownloadName, readStatusChange } from './incidents.js';
 import { RateLimiter } from './rate_limit.js';
@@ -31,7 +31,8 @@ const SECURITY_HEADERS = {
 
 export const isAdminPath = (pathname) => pathname === '/admin' || pathname.startsWith('/admin/');
 
-export const adminEnabled = (env) => typeof env?.ADMIN_TOKEN === 'string' && env.ADMIN_TOKEN.length >= MIN_TOKEN_CHARS;
+export const adminEnabled = (env) => typeof env?.IM2_DASHBOARD_TOKEN === 'string'
+  && env.IM2_DASHBOARD_TOKEN.length >= MIN_TOKEN_CHARS;
 
 function reply(body, status, type, extra = {}) {
   return new Response(body, { status, headers: { ...SECURITY_HEADERS, 'Content-Type': type, ...extra } });
@@ -113,7 +114,7 @@ export async function handleAdmin(request, env, source, log = () => {}, guard = 
   const now = source.now?.() ?? Date.now();
   const caller = `${request.headers.get('CF-Connecting-IP') ?? ''}`;
   if (!guard.failures.allows(caller, now)) return json({ error: 'limit' }, 429, { 'Retry-After': '60' });
-  if (!tokenMatches(request.headers.get('Authorization'), env.ADMIN_TOKEN)) {
+  if (!tokenMatches(request.headers.get('Authorization'), env.IM2_DASHBOARD_TOKEN)) {
     guard.failures.take(caller, now);
     return json({ error: 'unauthorized' }, 401, { 'WWW-Authenticate': 'Bearer' });
   }

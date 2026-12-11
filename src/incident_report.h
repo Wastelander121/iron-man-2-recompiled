@@ -25,7 +25,7 @@ inline constexpr size_t kMostGameLogs = 5;
 inline constexpr size_t kFewestDescriptionCharacters = 10;
 inline constexpr size_t kMostDescriptionCharacters = 500;
 // Twice the largest log of a long support session. A log with 64 KiB of line breaks still fits the service's frame once
-// JSON has escaped them (server/iron-man-2-bug-report/src/incidents.js).
+// JSON has escaped them (server/iron-man-2-bug-reports/src/incidents.js).
 inline constexpr size_t kMostLogBytes = 64 * 1024;
 
 // How far a session got: kGameStarted left the launcher for the game, kGameplay reached the game's own code.

@@ -104,7 +104,9 @@ test('a lost reply is survived: the retry returns the same report', async (t) =>
 
 test('the service answers only on its own paths', async (t) => {
   const { base } = await startService(t);
-  assert.equal((await fetch(`${base}/health`)).status, 200);
+  const health = await fetch(`${base}/health`);
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { service: 'iron-man-2-bug-reports', protocol: 4, build: 1, status: 'ok' });
   assert.equal((await fetch(`${base}/elsewhere`)).status, 404);
   assert.equal((await fetch(`${base}/__test/missing`)).status, 404);
 });

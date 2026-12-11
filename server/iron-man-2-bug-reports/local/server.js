@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { adminGuard, handleAdmin, isAdminPath } from '../src/admin.js';
 import { readStatusChange } from '../src/incidents.js';
+import { PROTOCOL, SERVICE, WORKER_BUILD } from '../src/protocol.js';
 import { ReportHub } from '../src/report_hub.js';
 import { WebSocketPeer, acceptKey } from './ws.js';
 
@@ -200,14 +201,14 @@ const server = createServer(async (request, response) => {
   if (url.pathname.startsWith('/__test/')) { await control(request, response, url); return; }
   if (isAdminPath(url.pathname) && process.env.IM2_TEST_ADMIN_TOKEN) {
     const init = { method: request.method, headers: request.headers };
-    const result = await handleAdmin(new Request(`http://127.0.0.1${request.url}`, init), { ADMIN_TOKEN: process.env.IM2_TEST_ADMIN_TOKEN }, adminSource, () => {}, guard);
+    const result = await handleAdmin(new Request(`http://127.0.0.1${request.url}`, init), { IM2_DASHBOARD_TOKEN: process.env.IM2_TEST_ADMIN_TOKEN }, adminSource, () => {}, guard);
     response.writeHead(result.status, Object.fromEntries(result.headers));
     response.end(Buffer.from(await result.arrayBuffer()));
     return;
   }
   if (url.pathname === '/health') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    response.end(JSON.stringify({ service: 'iron-man-2-bug-reports', status: 'ok' }));
+    response.end(JSON.stringify({ service: SERVICE, protocol: PROTOCOL, build: WORKER_BUILD, status: 'ok' }));
     return;
   }
   response.writeHead(404);

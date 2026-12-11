@@ -1,5 +1,6 @@
 import {
   DUMP_FRAME, INCIDENT, IncidentDesk, incidentTicket, readClaims, readDumpClaim, readFeedback, readIncident, readReadClaim,
+  sessionEndOf,
 } from './incidents.js';
 import { RateLimiter } from './rate_limit.js';
 import { BUCKETS, LIMITS, ProtocolError, REPORT_SCHEMA, fail, ipGroup, isInt, isObject, parseHello, takeToken } from './protocol.js';
@@ -308,6 +309,8 @@ export class ReportHub {
 
   incident(ticket) {
     const found = this.desk.get(ticket);
-    return found ? { ...found, ...this.desk.status(ticket), ...this.desk.dumpSummary(ticket) } : null;
+    return found
+      ? { ...found, session_end_line: sessionEndOf(found.log_text).session_end_line, ...this.desk.status(ticket), ...this.desk.dumpSummary(ticket) }
+      : null;
   }
 }

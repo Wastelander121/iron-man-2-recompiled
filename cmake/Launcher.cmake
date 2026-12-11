@@ -1,5 +1,11 @@
 set(IM2_TRG_LAUNCHER_DIR "" CACHE PATH "Pinned TRG Launcher checkout")
-set(IM2_BUG_REPORT_URL "" CACHE STRING "Iron Man 2 Bug Report WebSocket URL")
+set(IM2_BUG_REPORT_URL "wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports" CACHE STRING
+    "Iron Man 2 Bug Report WebSocket URL")
+if(IM2_BUG_REPORT_URL STREQUAL "")
+    message(STATUS "IM2_BUG_REPORT_URL: the empty former default is replaced by the Iron Man 2 Worker address")
+    set(IM2_BUG_REPORT_URL "wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports" CACHE STRING
+        "Iron Man 2 Bug Report WebSocket URL" FORCE)
+endif()
 
 find_package(Git REQUIRED)
 
@@ -159,7 +165,7 @@ target_compile_definitions(iron_man_2_launcher PUBLIC
 
 if(IM2_BUG_REPORT_URL)
     string(TOLOWER "${IM2_BUG_REPORT_URL}" _incident_url)
-    if(_incident_url MATCHES "^wss://tmnt-")
+    if(_incident_url MATCHES "^wss://(tmnt|odin-sphere|shadow|13-sentinels|cfb|alienation|dcp|sons-of-sparta)-")
         message(FATAL_ERROR "IM2_BUG_REPORT_URL must use a dedicated Iron Man 2 endpoint")
     endif()
     if(NOT (IM2_BUG_REPORT_URL MATCHES "^wss://[A-Za-z0-9.-]+(:[0-9]+)?/reports$"

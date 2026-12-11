@@ -68,7 +68,7 @@ export function harness(t, { database } = {}) {
   }
 
   const adminApi = (path, init = {}, guard = adminGuard()) => handleAdmin(new Request(`https://local.invalid${path}`, init),
-    { ADMIN_TOKEN }, {
+    { IM2_DASHBOARD_TOKEN: ADMIN_TOKEN }, {
       now: () => clock.now,
       incidents: (page) => hub.desk.list(page),
       incident: (id) => hub.incident(id),

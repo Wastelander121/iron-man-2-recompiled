@@ -48,6 +48,7 @@ const CSS = String.raw`:root {
   --error: #f97066;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
@@ -57,7 +58,20 @@ body {
 }
 .top, main { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
 .top { padding-top: 24px; }
-h1 { font-size: 22px; margin: 0 0 4px; }
+.top-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+h1 { font-size: 22px; margin: 0 0 4px; min-width: 0; }
+.session { position: relative; flex: none; }
+.icon-button { padding: 8px 10px; background: transparent; color: var(--text-secondary); border-color: var(--border); line-height: 0; }
+.icon-button[aria-expanded="true"] { color: var(--text-primary); border-color: var(--accent); }
+.bars, .bars::before, .bars::after { display: block; width: 18px; height: 2px; border-radius: 1px; background: currentColor; }
+.bars { position: relative; }
+.bars::before, .bars::after { content: ""; position: absolute; left: 0; }
+.bars::before { top: -6px; }
+.bars::after { top: 6px; }
+.menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: 260px; padding: 12px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 20px rgba(0, 0, 0, .18); }
+.menu-title { margin: 0 0 4px; font-weight: 600; }
+.menu .muted { margin: 0 0 12px; }
+.menu button { width: 100%; }
 h2 { font-size: 15px; margin: 0 0 8px; }
 h2.section { font-size: 17px; margin: 24px 0 10px; }
 .up { color: var(--series-3); }
@@ -73,7 +87,7 @@ h2.section { font-size: 17px; margin: 24px 0 10px; }
 }
 .login { max-width: 420px; display: grid; gap: 10px; }
 .check { display: flex; gap: 8px; align-items: center; color: var(--text-secondary); }
-input[type="password"], select {
+input[type="password"], input[type="search"], select {
   font: inherit;
   padding: 8px 10px;
   border: 1px solid var(--border);
@@ -83,6 +97,8 @@ input[type="password"], select {
   width: 100%;
 }
 select { width: auto; }
+input[type="search"] { width: 16em; max-width: 100%; }
+#bug-list td.crash { color: var(--error); font-weight: 600; }
 button {
   font: inherit;
   padding: 8px 14px;
@@ -151,6 +167,11 @@ details summary { cursor: pointer; font-weight: 600; }
 .tabs .quiet { margin-left: auto; margin-bottom: 4px; }
 .bug-list { max-height: 340px; overflow-y: auto; }
 .bug-list table { min-width: 1080px; }
+.bug-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin: 0 0 16px; }
+.bug-totals[hidden] { display: none; }
+.bug-totals .cell { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-0); }
+.bug-totals .label { display: block; color: var(--text-secondary); font-size: 12px; }
+.bug-totals .value { display: block; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
 #bug-list td.bug-summary { max-width: 340px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .ticket { border: 0; background: transparent; color: var(--accent); padding: 0; font: inherit; text-decoration: underline; }
 .bug-detail { margin-top: 16px; }
@@ -204,7 +225,17 @@ const HEAD = String.raw`<!doctype html>
 const BODY = String.raw`</head>
 <body>
 <header class="top">
-  <h1>Iron Man 2 Recompiled &middot; Bug Reports</h1>
+  <div class="top-bar">
+    <h1>Iron Man 2 Recompiled &middot; Bug Reports</h1>
+    <div id="session" class="session" hidden>
+      <button id="menu-button" type="button" class="icon-button" aria-label="Dashboard session menu" aria-haspopup="true" aria-expanded="false" aria-controls="session-menu"><span class="bars" aria-hidden="true"></span></button>
+      <div id="session-menu" class="menu" role="menu" aria-label="Dashboard session" hidden>
+        <p class="menu-title">Dashboard session</p>
+        <p id="session-state" class="muted"></p>
+        <button id="signout" type="button" role="menuitem" class="quiet">Sign out</button>
+      </div>
+    </div>
+  </div>
 </header>
 <main>
   <form id="login" class="panel login" autocomplete="off">
@@ -215,10 +246,12 @@ const BODY = String.raw`</head>
     <p id="login-error" class="error" role="alert"></p>
   </form>
   <section id="dash" hidden>
-    <div class="toolbar"><button id="signout" type="button" class="quiet">Sign out</button></div>
     <div class="panel">
       <p class="muted">Reports players sent from the launcher, newest first. The log of a report is stored as the player previewed it and is shown and downloaded exactly as stored. No account or address is kept with a report, and the newest 500 are kept.</p>
+      <div id="bug-totals" class="bug-totals" role="list" hidden></div>
       <div class="toolbar">
+        <label for="bug-search">Search</label>
+        <input id="bug-search" type="search" autocomplete="off" spellcheck="false" placeholder="Report ID, description, build, system">
         <label for="bug-version">Port version</label>
         <select id="bug-version"></select>
         <label for="bug-build">Game image</label>
@@ -226,7 +259,7 @@ const BODY = String.raw`</head>
         <label for="bug-status-filter">Status</label>
         <select id="bug-status-filter">
             <option value="">All statuses</option>
-            <option value="new">New</option>
+            <option value="new">Open</option>
             <option value="investigating">Investigating</option>
             <option value="awaiting_player_test">Awaiting player test</option>
             <option value="fixed">Fixed</option>
@@ -241,6 +274,21 @@ const BODY = String.raw`</head>
             <option value="pending">Awaiting response</option>
             <option value="fixed">Player confirmed fixed</option>
             <option value="not_fixed">Still happening</option>
+        </select>
+        <label for="bug-crash-filter">Session end</label>
+        <select id="bug-crash-filter">
+            <option value="">Any end</option>
+            <option value="crash">Crashed</option>
+            <option value="dump">Crash dump stored</option>
+            <option value="normal">Normal exit</option>
+            <option value="none">No end line</option>
+        </select>
+        <label for="bug-sort">Sort</label>
+        <select id="bug-sort">
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="status">By status</option>
+            <option value="crash">Crashes first</option>
         </select>
         <button id="bug-refresh" type="button">Refresh reports</button>
         <span id="bug-new" class="muted" role="status"></span>
@@ -276,7 +324,7 @@ const BODY = String.raw`</head>
       <div class="bug-status-form">
         <label for="bug-status">Status</label>
         <select id="bug-status">
-            <option value="new">New</option>
+            <option value="new">Open</option>
             <option value="investigating">Investigating</option>
             <option value="awaiting_player_test">Awaiting player test</option>
             <option value="fixed">Fixed</option>
@@ -315,6 +363,8 @@ const JS = String.raw`(function () {
   var ZONE = 'America/Sao_Paulo';
   var token = '';
   var timer = null;
+  var kept = false;
+  var menuOpen = false;
   var $ = function (id) { return document.getElementById(id); };
   var stampLabel = new Intl.DateTimeFormat('en-GB', { timeZone: ZONE, day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   function storedToken() {
@@ -322,6 +372,7 @@ const JS = String.raw`(function () {
   }
   function storeToken(value) {
     try { if (value) sessionStorage.setItem(KEY, value); else sessionStorage.removeItem(KEY); } catch (e) { /* storage blocked */ }
+    kept = Boolean(value) && storedToken() === value;
   }
 
   function el(tag, cls, text) {
@@ -360,10 +411,16 @@ const JS = String.raw`(function () {
   var bugTotal = 0;
   var bugAwaiting = 0;
   var bugCounts = {};
+  var bugSessionEnds = {};
   var PAGE = 100;
+  var SESSION_ENDS = {
+    device_lost: 'GPU device lost', native_exception: 'Native crash', startup_failure: 'Startup failure',
+    terminal_failure: 'Terminal failure', out_of_memory: 'Out of memory', hang: 'Hang', normal: 'Normal exit'
+  };
+  var CRASH_ENDS = ['device_lost', 'native_exception', 'startup_failure', 'terminal_failure', 'out_of_memory'];
   var FEEDBACK = { '': '\u2014', pending: 'Awaiting response', fixed: 'Player confirmed fixed', not_fixed: 'Still happening' };
   var BUG_STATUSES = {
-    new: ['New', 'The report has not been reviewed yet.'],
+    new: ['Open', 'The report has not been reviewed yet.'],
     investigating: ['Investigating', 'The report is being investigated.'],
     awaiting_player_test: ['Awaiting player test', 'The player is asked to try a build and say whether the problem is gone. Their answer does not change this status.'],
     fixed: ['Fixed', 'The problem has been corrected.'],
@@ -375,6 +432,26 @@ const JS = String.raw`(function () {
 
   function bugStatusLabel(status) { return BUG_STATUSES[status] ? BUG_STATUSES[status][0] : status; }
   function bugBuildLabel(guest) { return guest; }
+
+  function isCrash(r) { return CRASH_ENDS.indexOf(r.session_end) >= 0 || (r.dump_status !== undefined && r.dump_status !== 'none'); }
+  function sessionEndLabel(r) { return SESSION_ENDS[r.session_end] || ''; }
+
+  function renderBugTotals() {
+    var node = $('bug-totals');
+    clear(node);
+    Object.keys(BUG_STATUSES).forEach(function (status) {
+      var cell = el('div', 'cell');
+      cell.appendChild(el('span', 'label', bugStatusLabel(status)));
+      cell.appendChild(el('span', 'value', fmt(bugCounts[status] || 0)));
+      node.appendChild(cell);
+    });
+    var crashed = CRASH_ENDS.reduce(function (sum, end) { return sum + (bugSessionEnds[end] || 0); }, 0);
+    var crashCell = el('div', 'cell');
+    crashCell.appendChild(el('span', 'label', 'Crashed'));
+    crashCell.appendChild(el('span', 'value', fmt(crashed)));
+    node.appendChild(crashCell);
+    node.hidden = !bugTotal;
+  }
 
   function bugOptions(id, key, label) {
     var select = $(id);
@@ -393,15 +470,43 @@ const JS = String.raw`(function () {
     select.value = seen[chosen] ? chosen : '';
   }
 
+  function matchesSearch(r, query) {
+    if (!query) return true;
+    return [r.ticket, r.preview, r.launcher_version, r.game_build, r.title_id, r.operating_system, r.log_file].some(function (value) {
+      return String(value || '').toLowerCase().indexOf(query) >= 0;
+    });
+  }
+
+  function matchesEnd(r, filter) {
+    if (!filter) return true;
+    if (filter === 'crash') return isCrash(r);
+    if (filter === 'dump') return r.dump_status === 'stored';
+    if (filter === 'normal') return r.session_end === 'normal';
+    return !r.session_end || r.session_end === 'none';
+  }
+
+  function sortedBugs(list) {
+    var order = Object.keys(BUG_STATUSES);
+    var by = $('bug-sort').value;
+    var copy = list.slice();
+    if (by === 'oldest') copy.sort(function (a, b) { return a.ms - b.ms; });
+    else if (by === 'status') copy.sort(function (a, b) { return order.indexOf(a.status) - order.indexOf(b.status) || b.ms - a.ms; });
+    else if (by === 'crash') copy.sort(function (a, b) { return Number(isCrash(b)) - Number(isCrash(a)) || b.ms - a.ms; });
+    else copy.sort(function (a, b) { return b.ms - a.ms; });
+    return copy;
+  }
+
   function bugShown() {
+    var query = $('bug-search').value.trim().toLowerCase();
     var version = $('bug-version').value;
     var build = $('bug-build').value;
     var status = $('bug-status-filter').value;
     var feedback = $('bug-feedback-filter').value;
-    return bugReports.filter(function (r) {
-      return (!version || r.launcher_version === version) && (!build || r.guest === build) && (!status || r.status === status) &&
-        (!feedback || r.player_feedback === feedback);
-    });
+    var end = $('bug-crash-filter').value;
+    return sortedBugs(bugReports.filter(function (r) {
+      return matchesSearch(r, query) && (!version || r.launcher_version === version) && (!build || r.guest === build) &&
+        (!status || r.status === status) && (!feedback || r.player_feedback === feedback) && matchesEnd(r, end);
+    }));
   }
 
   function bugFact(list, name, value) {
@@ -459,6 +564,7 @@ const JS = String.raw`(function () {
     bugFact(facts, 'Runtime', r.runtime);
     bugFact(facts, 'Original log file', r.log_file);
     bugFact(facts, 'Log clipped', r.log_clipped === 'yes' ? 'Yes, only its end was sent' : 'No');
+    bugFact(facts, 'Session end', sessionEndLabel(r) ? sessionEndLabel(r) + (r.session_end_line ? ': ' + r.session_end_line : '') : 'No exit or crash line in the sent log');
     bugFact(facts, 'Crash dump', dumpLabel(r));
     bugFact(facts, 'Player feedback', r.status === 'awaiting_player_test' ? feedbackLabel(r.player_feedback) : '');
     var diagnostics = diagnosticLines(bugLogText);
@@ -570,7 +676,7 @@ const JS = String.raw`(function () {
     var node = $('bug-list');
     clear(node);
     var head = el('tr');
-    ['Report ID', 'Submitted', 'Port', 'Game build', 'Platform', 'Operating system', 'Description', 'Status', 'Feedback', 'Dump'].forEach(function (c) { head.appendChild(el('th', '', c)); });
+    ['Report ID', 'Submitted', 'Port', 'Game build', 'Platform', 'Operating system', 'Description', 'Status', 'Session end', 'Feedback', 'Dump'].forEach(function (c) { head.appendChild(el('th', '', c)); });
     node.appendChild(head);
     shown.forEach(function (r) {
       var tr = el('tr', r.ticket === bugTicket ? 'selected' : '');
@@ -582,6 +688,7 @@ const JS = String.raw`(function () {
       tr.appendChild(el('td', '', r.operating_system));
       tr.appendChild(el('td', 'bug-summary', r.preview));
       tr.appendChild(el('td', '', bugStatusLabel(r.status)));
+      tr.appendChild(el('td', isCrash(r) ? 'crash' : '', sessionEndLabel(r)));
       tr.appendChild(el('td', '', r.status === 'awaiting_player_test' ? feedbackLabel(r.player_feedback) : ''));
       tr.appendChild(el('td', '', r.dump_status === 'stored' ? 'Yes' : r.dump_status === 'uploading' ? 'Incomplete' : ''));
       node.appendChild(tr);
@@ -593,7 +700,8 @@ const JS = String.raw`(function () {
       : shown.length === bugReports.length ? fmt(shown.length) + ' reports' : fmt(shown.length) + ' of ' + fmt(bugReports.length) + ' reports';
     $('bug-more').hidden = bugReports.length >= bugTotal;
     $('bug-more').textContent = 'Load more reports (' + fmt(bugTotal - bugReports.length) + ' not loaded)';
-    $('bug-new').textContent = bugTotal ? 'New: ' + fmt(bugCounts.new || 0) + ' \u00b7 Awaiting response: ' + fmt(bugAwaiting) + ' \u00b7 Total: ' + fmt(bugTotal) : '';
+    $('bug-new').textContent = bugTotal ? 'Awaiting response: ' + fmt(bugAwaiting) + ' \u00b7 Total: ' + fmt(bugTotal) : '';
+    renderBugTotals();
   }
 
   function takePage(r, append) {
@@ -601,6 +709,7 @@ const JS = String.raw`(function () {
     bugReports = append ? bugReports.concat(page) : page;
     bugTotal = Number(r.total) || bugReports.length;
     bugCounts = r.counts || {};
+    bugSessionEnds = r.by_session_end || {};
     bugAwaiting = Number(r.awaiting_response) || 0;
     bugOptions('bug-version', 'launcher_version');
     bugOptions('bug-build', 'guest', bugBuildLabel);
@@ -634,9 +743,24 @@ const JS = String.raw`(function () {
     return api('/admin/api/incidents?limit=' + Math.max(PAGE, bugReports.length) + '&offset=0').then(function (r) { takePage(r, false); }).catch(bugLoadFailed);
   }
 
+  function setMenu(open) {
+    menuOpen = open;
+    $('session-menu').hidden = !open;
+    $('menu-button').setAttribute('aria-expanded', String(open));
+  }
+
+  function showSessionState() {
+    $('session-state').textContent = kept
+      ? 'Signed in. The token is kept for this tab only, until you sign out or close the tab.'
+      : 'Signed in. The token is held in memory only; reloading the page asks for it again.';
+  }
+
   function showDashboard() {
     $('login').hidden = true;
     $('dash').hidden = false;
+    $('session').hidden = false;
+    setMenu(false);
+    showSessionState();
     loadBugReports();
     if (timer) clearInterval(timer);
     timer = setInterval(function () { if (!document.hidden) loadBugReports(); }, 60000);
@@ -647,8 +771,23 @@ const JS = String.raw`(function () {
     storeToken('');
     if (timer) clearInterval(timer);
     timer = null;
+    bugReports = [];
+    bugTotal = 0;
+    bugAwaiting = 0;
+    bugCounts = {};
+    bugSessionEnds = {};
+    closeBugReport();
+    renderBugList();
+    ['bug-text', 'bug-log', 'bug-diagnostics', 'bug-message', 'bug-count', 'bug-new', 'bug-note', 'bug-status-note'].forEach(function (id) { $(id).textContent = ''; });
+    clear($('bug-facts'));
+    $('bug-search').value = '';
+    $('bug-message').value = '';
+    $('bug-fixed').value = '';
+    setMenu(false);
+    $('session').hidden = true;
     $('dash').hidden = true;
     $('login').hidden = false;
+    $('remember').checked = false;
     $('token').value = '';
     $('login-error').textContent = message || '';
     $('token').focus();
@@ -664,7 +803,23 @@ const JS = String.raw`(function () {
     showDashboard();
   });
   $('signout').addEventListener('click', function () { signOut(''); });
+  $('menu-button').addEventListener('click', function () {
+    setMenu(!menuOpen);
+    if (menuOpen) $('signout').focus();
+  });
+  document.addEventListener('click', function (event) {
+    if (menuOpen && !$('session').contains(event.target)) setMenu(false);
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && menuOpen) {
+      setMenu(false);
+      $('menu-button').focus();
+    }
+  });
   $('bug-refresh').addEventListener('click', loadBugReports);
+  $('bug-search').addEventListener('input', renderBugList);
+  $('bug-crash-filter').addEventListener('change', renderBugList);
+  $('bug-sort').addEventListener('change', renderBugList);
   $('bug-version').addEventListener('change', renderBugList);
   $('bug-build').addEventListener('change', renderBugList);
   $('bug-status-filter').addEventListener('change', renderBugList);
@@ -682,7 +837,11 @@ const JS = String.raw`(function () {
   $('bug-status-save').addEventListener('click', function () { saveBugStatus(false); });
 
   token = storedToken();
-  if (token) { $('remember').checked = true; showDashboard(); }
+  if (token) {
+    kept = true;
+    $('remember').checked = true;
+    showDashboard();
+  }
 }());
 `;
 
