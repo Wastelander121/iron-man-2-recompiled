@@ -1,7 +1,7 @@
 # Tests tools\worker.ps1 on isolated copies, with a recording npx in place of the real one and a loopback HTTP listener in
 # place of the deployed service: no Wrangler runs, nothing reaches Cloudflare, and every credential is synthetic.
 [CmdletBinding()]
-param()
+param([switch]$FailAfterStart)
 
 $ErrorActionPreference = 'Stop'
 $script:Failures = 0
@@ -20,14 +20,10 @@ $source = Join-Path $repo 'tools\worker.ps1'
 $shell = (Get-Process -Id $PID).Path
 $windowsShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $onWindows = $env:OS -eq 'Windows_NT'
-$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-$root = Join-Path $temp "im2-worker-script-tests-$PID"
-if ($root.StartsWith($repo, [StringComparison]::OrdinalIgnoreCase) -or $repo.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or
-    (Split-Path -Parent $root).TrimEnd('\', '/') -ne $temp.TrimEnd('\', '/')) {
-    throw "unsafe test folder $root"
-}
-if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
-$null = New-Item -ItemType Directory -Path $root
+. (Join-Path $PSScriptRoot 'worker_test_support.ps1')
+$root = New-OwnTestRoot 'im2-worker-script-tests'
+$script:Services = @()
+try {
 $utf8 = New-Object Text.UTF8Encoding($false)
 
 $nodeExe = (Get-Command node -ErrorAction Stop).Source
@@ -84,51 +80,19 @@ const server = http.createServer((request, response) => {
   response.writeHead(404); response.end();
 });
 server.listen(0, '127.0.0.1', () => process.stdout.write(`LISTENING ${server.address().port}\n`));
+process.stdin.on('end', () => process.exit(0));
+process.stdin.resume();
 setTimeout(() => process.exit(0), 120000);
 '@
 $serviceFile = Join-Path $root 'service.js'
-$script:Services = @()
 
-function Start-Service([int]$health = 200, [int]$admin = 401, [string]$name = 'iron-man-2-bug-reports', [int]$protocol = 4, [int]$build = 1) {
-    $out = Join-Path $root ("service-out-" + [Guid]::NewGuid().ToString('N') + ".txt")
-    $err = Join-Path $root ("service-err-" + [Guid]::NewGuid().ToString('N') + ".txt")
-    $saved = @{
-        HEALTH = $env:IM2_SERVICE_HEALTH; ADMIN = $env:IM2_SERVICE_ADMIN; NAME = $env:IM2_SERVICE_NAME
-        PROTOCOL = $env:IM2_SERVICE_PROTOCOL; BUILD = $env:IM2_SERVICE_BUILD
+function Start-TestService([int]$health = 200, [int]$admin = 401, [string]$name = 'iron-man-2-bug-reports', [int]$protocol = 4, [int]$build = 1) {
+    $service = Start-LoopbackService $nodeExe $serviceFile @{
+        IM2_SERVICE_HEALTH = $health; IM2_SERVICE_ADMIN = $admin; IM2_SERVICE_NAME = $name
+        IM2_SERVICE_PROTOCOL = $protocol; IM2_SERVICE_BUILD = $build
     }
-    $env:IM2_SERVICE_HEALTH = "$health"
-    $env:IM2_SERVICE_ADMIN = "$admin"
-    $env:IM2_SERVICE_NAME = $name
-    $env:IM2_SERVICE_PROTOCOL = "$protocol"
-    $env:IM2_SERVICE_BUILD = "$build"
-    try {
-        $process = Start-Process -FilePath $nodeExe -ArgumentList @("`"$serviceFile`"") -PassThru -NoNewWindow `
-            -RedirectStandardOutput $out -RedirectStandardError $err
-    } finally {
-        $env:IM2_SERVICE_HEALTH = $saved.HEALTH
-        $env:IM2_SERVICE_ADMIN = $saved.ADMIN
-        $env:IM2_SERVICE_NAME = $saved.NAME
-        $env:IM2_SERVICE_PROTOCOL = $saved.PROTOCOL
-        $env:IM2_SERVICE_BUILD = $saved.BUILD
-    }
-    $service = @{ Process = $process; Out = $out; Err = $err }
-    $script:Services += $service
-    for ($i = 0; $i -lt 100; $i++) {
-        if ($process.HasExited) { break }
-        $text = if (Test-Path -LiteralPath $out) { Get-Content -LiteralPath $out -Raw -ErrorAction SilentlyContinue } else { '' }
-        if ($text -match 'LISTENING ([0-9]+)') { return @{ Url = "http://127.0.0.1:$($Matches[1])"; Process = $process } }
-        Start-Sleep -Milliseconds 100
-    }
-    throw 'the test service did not start'
-}
-
-function Stop-Service($service) {
-    if (-not $service -or -not $service.Process) { return }
-    if (-not $service.Process.HasExited) {
-        try { $service.Process.Kill($true) } catch { }
-        [void]$service.Process.WaitForExit(5000)
-    }
-    try { $service.Process.Dispose() } catch { }
+    $script:Services += $service.Process
+    return $service
 }
 
 function New-Layout([string]$name, [string]$config, [string]$url, [bool]$entry = $true, [bool]$folder = $true,
@@ -200,7 +164,7 @@ function Invoke-Layout([string]$base, [string[]]$arguments = @(), [hashtable]$op
     if ($process.WaitForExit(120000)) {
         $code = $process.ExitCode
     } else {
-        try { $process.Kill($true) } catch { }
+        Stop-ProcessTree $process
     }
     $output = $out.Result + $err.Result
     $process.Dispose()
@@ -215,12 +179,15 @@ function Invoke-Layout([string]$base, [string[]]$arguments = @(), [hashtable]$op
     }
 }
 
-try {
-    $service = Start-Service 200 401
-    $serviceNoSecret = Start-Service 200 404
-    $serviceDown = Start-Service 500 401
-    $serviceWrongIdentity = Start-Service 200 401 'other-game-bug-reports'
-    $serviceOpenAdmin = Start-Service 200 200
+    $service = Start-TestService 200 401
+    $serviceNoSecret = Start-TestService 200 404
+    $serviceDown = Start-TestService 500 401
+    $serviceWrongIdentity = Start-TestService 200 401 'other-game-bug-reports'
+    $serviceOpenAdmin = Start-TestService 200 200
+    if ($FailAfterStart) {
+        foreach ($process in $script:Services) { Write-Host "service pid $($process.Id)" }
+        throw 'injected failure after the services started'
+    }
 
     $base = New-Layout 'valid' $valid "ws://127.0.0.1:$([regex]::Match($service.Url, '[0-9]+$').Value)/reports"
 
@@ -347,14 +314,10 @@ try {
     $cmake = Get-Content -Raw -LiteralPath (Join-Path $repo 'cmake\Launcher.cmake')
     Check ($cmake -match '(?m)^set\(IM2_BUG_REPORT_URL\s+"wss://iron-man-2-bug-reports\.saulobenigno\.workers\.dev/reports"') 'Launcher.cmake gives the launcher the expected service address'
 } finally {
-    foreach ($service in $script:Services) { Stop-Service $service }
-    if ((Split-Path -Parent $root).TrimEnd('\', '/') -eq $temp.TrimEnd('\', '/') -and (Split-Path -Leaf $root) -like 'im2-worker-script-tests-*' -and
-        (Test-Path -LiteralPath $root)) {
-        for ($attempt = 0; $attempt -lt 5 -and (Test-Path -LiteralPath $root); $attempt++) {
-            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
-            if (Test-Path -LiteralPath $root) { Start-Sleep -Milliseconds 200 }
-        }
+    foreach ($process in $script:Services) {
+        try { Stop-LoopbackService $process } catch { Check $false "cleanup: $_" }
     }
+    try { Remove-OwnTestRoot $root 'im2-worker-script-tests' } catch { Check $false "cleanup: $_" }
 }
 
 Write-Host "worker script: $($script:Checks) checks, $($script:Failures) failures"

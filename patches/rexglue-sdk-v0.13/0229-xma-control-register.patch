@@ -5,11 +5,11 @@ recovers a stuck context. The decoder treated it as an unknown register and warn
 XMARegister::kControl, classified by ClassifyXMARegister next to the kick, lock and clear registers, kept in the register
 file so it reads back what the title wrote, and recorded by XMAControlRegister. The decoder takes no action on it: no
 hardware effect on decoding is established, so it does not gate or reorder kick, lock or clear. Registers without a name
-and named registers without handling still warn. The first write of each distinct value logs a temporary diagnostic.
+and named registers without handling still warn.
 Shared.
 
 diff --git a/src/kernel/xma/decoder.cpp b/src/kernel/xma/decoder.cpp
-index 9fdcc1c..938d9ec 100644
+index 9fdcc1c..7166c33 100644
 --- a/src/kernel/xma/decoder.cpp
 +++ b/src/kernel/xma/decoder.cpp
 @@ -223,6 +223,7 @@ u32 XMADecoder::ReadRegister(u32 addr) {
@@ -48,23 +48,13 @@ index 9fdcc1c..938d9ec 100644
      u32 base_context_id = (r - XMARegister::Context0Clear) * 32;
      for (int i = 0; value && i < 32; ++i, value >>= 1) {
        if (value & 1) {
-@@ -297,8 +299,20 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
+@@ -297,8 +299,10 @@ void XMADecoder::WriteRegister(u32 addr, u32 value) {
          context.Clear();
        }
      }
 +  } else if (register_class == XMARegisterClass::kControl) {
-+    bool first_value;
-+    u32 writes;
-+    {
-+      std::lock_guard lock(control_register_mutex_);
-+      first_value = control_register_.Write(value);
-+      writes = control_register_.writes();
-+    }
-+    if (first_value) {
-+      // DEBUG_SAULO: temporary XMA control register diagnostics.
-+      REXAPU_INFO("[DEBUG_SAULO][XMA] control register 0601 first write of value {:08X} (write #{})",
-+                  value, writes);
-+    }
++    std::lock_guard lock(control_register_mutex_);
++    static_cast<void>(control_register_.Write(value));
    } else {
 -    // Register 0x0601 receives 0x02000000 and 0x03000000 around a lock operation.
      const auto register_info = register_file_.GetRegisterInfo(r);
@@ -91,20 +81,9 @@ index 527f3d5..58766e6 100644
    rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_read_once_;
    rex::log::OncePerKey<XMARegisterFile::kRegisterCount> unhandled_write_once_;
  
-diff --git a/src/kernel/xma/register_table.inc b/src/kernel/xma/register_table.inc
-index 3ee322a..2e1581a 100644
---- a/src/kernel/xma/register_table.inc
-+++ b/src/kernel/xma/register_table.inc
-@@ -41,6 +41,7 @@
- #endif
- 
- REX_XMA_REGISTER(0x0600, kContextArrayAddress)
-+REX_XMA_REGISTER(0x0601, kControl)
- REX_XMA_REGISTER(0x0606, kCurrentContextIndex)
- REX_XMA_REGISTER(0x0607, kNextContextIndex)
- REX_XMA_REGISTER_CONTEXT_GROUP(0x0610, Unknown610)
 diff --git a/src/kernel/xma/register_dispatch.h b/src/kernel/xma/register_dispatch.h
 new file mode 100644
+index 0000000..488053a
 --- /dev/null
 +++ b/src/kernel/xma/register_dispatch.h
 @@ -0,0 +1,69 @@
@@ -177,3 +156,15 @@ new file mode 100644
 +};
 +
 +}  // namespace rex::kernel
+diff --git a/src/kernel/xma/register_table.inc b/src/kernel/xma/register_table.inc
+index 3ee322a..2e1581a 100644
+--- a/src/kernel/xma/register_table.inc
++++ b/src/kernel/xma/register_table.inc
+@@ -41,6 +41,7 @@
+ #endif
+ 
+ REX_XMA_REGISTER(0x0600, kContextArrayAddress)
++REX_XMA_REGISTER(0x0601, kControl)
+ REX_XMA_REGISTER(0x0606, kCurrentContextIndex)
+ REX_XMA_REGISTER(0x0607, kNextContextIndex)
+ REX_XMA_REGISTER_CONTEXT_GROUP(0x0610, Unknown610)

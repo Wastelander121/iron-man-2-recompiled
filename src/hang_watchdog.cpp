@@ -1,12 +1,24 @@
 #include "hang_watchdog.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <fstream>
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
 #include <format>
 #include <thread>
 #include <utility>
 
+#include <rex/logging/log_category.h>
+
+#include "active_log.h"
+#include "hang_report.h"
+#include "lifecycle.h"
+#include "session_log.h"
+#endif
+
+#if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -19,19 +31,47 @@
 #include <tlhelp32.h>
 // clang-format on
 
-#include <rex/logging/log_category.h>
-
-#include "active_log.h"
 #include "crash_dump.h"
-#include "hang_report.h"
-#include "lifecycle.h"
-#include "session_log.h"
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #endif
 
 namespace iron_man_2 {
 namespace {
 
 std::atomic<uint64_t> g_guest_frames{0};
+
+#if defined(_WIN32) || defined(__linux__)
+std::atomic<bool> g_reporting{false};
+
+HangReport NewHangReport(const char* reason, std::vector<std::string> state, const std::string& fingerprint,
+                         uint64_t uptime_ms) {
+  HangReport report;
+  report.timestamp = std::format("{:%Y-%m-%d %H:%M:%S}",
+                                 std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
+  report.reason = reason;
+  report.guest_frames = GuestFrameCount();
+  report.uptime_ms = uptime_ms;
+  report.session_id = CurrentSessionId();
+  report.runtime_fingerprint = fingerprint;
+  report.startup_phase = StartupPhaseName(GlobalLifecycle().startup_phase());
+  if (const char* transition = GlobalLifecycle().last_transition()) {
+    report.last_transition = transition;
+  }
+  report.state = std::move(state);
+  return report;
+}
+
+bool AppendHangReport(const std::filesystem::path& log_file, const char* reason, const HangReport& report) {
+  const bool written = AppendToLogFile(log_file, FormatHangReport(report));
+  g_reporting.store(false);
+  // The logger can be what is blocked; the report is already on disk.
+  REXLOG_ERROR("[HANG] {}: report {}", reason, written ? "appended to the session log" : "NOT written");
+  return written;
+}
+#endif
 
 #if defined(_WIN32)
 constexpr DWORD kWindowTimeoutMs = 5000;
@@ -152,8 +192,6 @@ std::string Describe(HANDLE process, DWORD64 address) {
   return text;
 }
 
-std::atomic<bool> g_reporting{false};
-
 void Watch(HWND window, std::filesystem::path log_file, std::string fingerprint) {
   HangMonitor monitor;
   while (!monitor.Exhausted()) {
@@ -175,6 +213,28 @@ void Watch(HWND window, std::filesystem::path log_file, std::string fingerprint)
       WriteHangReport(log_file, "the window stopped answering messages for 5 s", {state}, fingerprint);
     }
     if (verdict.frames_stalled) {
+      WriteHangReport(log_file, "the title produced no frame for 10 s", {state}, fingerprint);
+    }
+  }
+}
+#elif defined(__linux__)
+constexpr auto kPoll = std::chrono::seconds(1);
+
+uint64_t SystemUptimeMs() {
+  timespec now{};
+  clock_gettime(CLOCK_BOOTTIME, &now);
+  return uint64_t(now.tv_sec) * 1000 + uint64_t(now.tv_nsec) / 1000000;
+}
+
+// The window's message loop cannot be probed from here, so only the guest frames are watched.
+void Watch(HangWindowStateFn window_state, std::filesystem::path log_file, std::string fingerprint) {
+  HangMonitor monitor;
+  while (!monitor.Exhausted()) {
+    std::this_thread::sleep_for(kPoll);
+    const HangSample sample = SampleFromWindowState(window_state(), GuestFrameCount());
+    const HangVerdict verdict = monitor.Update(sample, std::chrono::steady_clock::now());
+    if (verdict.frames_stalled) {
+      const std::string state = std::format("focused={} minimized={}", sample.foreground, sample.iconic);
       WriteHangReport(log_file, "the title produced no frame for 10 s", {state}, fingerprint);
     }
   }
@@ -204,6 +264,64 @@ HangVerdict HangMonitor::Update(const HangSample& sample, std::chrono::steady_cl
   return verdict;
 }
 
+namespace {
+
+std::string ReadFirstLine(const std::filesystem::path& path, size_t max_bytes) {
+  std::ifstream in(path, std::ios::binary);
+  std::string text(max_bytes, '\0');
+  in.read(text.data(), std::streamsize(max_bytes));
+  text.resize(size_t(in.gcount()));
+  text.resize(std::min(text.find('\n'), text.size()));
+  for (char& c : text) {
+    if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
+      c = '?';
+    }
+  }
+  return text;
+}
+
+}  // namespace
+
+// Threads are described from /proc rather than interrupted: the runtime owns the fault signals, and a signal sent into a
+// guest thread could land while it holds a lock the report needs.
+std::vector<HangThreadReport> DescribeTaskDirectory(const std::filesystem::path& tasks, uint32_t self_id,
+                                                    size_t max_threads) {
+  std::vector<uint32_t> ids;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(tasks, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    char* last = nullptr;
+    const unsigned long id = std::strtoul(name.c_str(), &last, 10);
+    if (last != name.c_str() && *last == '\0' && id <= UINT32_MAX && id != self_id) {
+      ids.push_back(uint32_t(id));
+    }
+  }
+  std::sort(ids.begin(), ids.end());
+  const size_t omitted = ids.size() > max_threads ? ids.size() - max_threads : 0;
+  ids.resize(ids.size() - omitted);
+
+  std::vector<HangThreadReport> threads;
+  for (const uint32_t id : ids) {
+    const std::filesystem::path dir = tasks / std::to_string(id);
+    HangThreadReport& thread = threads.emplace_back();
+    thread.id = id;
+    thread.name = ReadFirstLine(dir / "comm", 64);
+    // The state follows the last ')' because the thread name inside the parentheses may contain any character.
+    const std::string stat = ReadFirstLine(dir / "stat", 512);
+    const size_t close = stat.rfind(')');
+    const std::string state = close != std::string::npos && close + 2 < stat.size() ? stat.substr(close + 2, 1) : "?";
+    const std::string wait = ReadFirstLine(dir / "wchan", kMaxHangWaitText);
+    thread.frames.push_back("state " + state + (wait.empty() || wait == "0" ? "" : ", waiting in " + wait));
+  }
+  if (omitted > 0) {
+    HangThreadReport& more = threads.emplace_back();
+    more.name = "not listed";
+    more.truncated = true;
+    more.frames.push_back(std::to_string(omitted) + " more threads");
+  }
+  return threads;
+}
+
 void NoteGuestFrame() {
   g_guest_frames.fetch_add(1, std::memory_order_relaxed);
 }
@@ -229,19 +347,7 @@ bool WriteHangReport(const std::filesystem::path& log_file, const char* reason, 
     SymRefreshModuleList(process);
   }
 
-  HangReport report;
-  report.timestamp = std::format("{:%Y-%m-%d %H:%M:%S}",
-                                 std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
-  report.reason = reason;
-  report.guest_frames = GuestFrameCount();
-  report.uptime_ms = GetTickCount64();
-  report.session_id = CurrentSessionId();
-  report.runtime_fingerprint = runtime_fingerprint;
-  report.startup_phase = StartupPhaseName(GlobalLifecycle().startup_phase());
-  if (const char* transition = GlobalLifecycle().last_transition()) {
-    report.last_transition = transition;
-  }
-  report.state = std::move(state);
+  HangReport report = NewHangReport(reason, std::move(state), runtime_fingerprint, GetTickCount64());
   for (const ThreadStack& stack : stacks) {
     HangThreadReport& thread = report.threads.emplace_back();
     thread.id = stack.id;
@@ -256,11 +362,15 @@ bool WriteHangReport(const std::filesystem::path& log_file, const char* reason, 
     ReleaseDbgHelpLock();
   }
   report.outcome = "no recovery attempted; the process was left running";
-  const bool written = AppendToLogFile(log_file, FormatHangReport(report));
-  g_reporting.store(false);
-  // The logger can be what is blocked; the report is already on disk.
-  REXLOG_ERROR("[HANG] {}: report {}", reason, written ? "appended to the session log" : "NOT written");
-  return written;
+  return AppendHangReport(log_file, reason, report);
+#elif defined(__linux__)
+  if (log_file.empty() || g_reporting.exchange(true)) {
+    return false;
+  }
+  HangReport report = NewHangReport(reason, std::move(state), runtime_fingerprint, SystemUptimeMs());
+  report.threads = DescribeTaskDirectory("/proc/self/task", static_cast<uint32_t>(syscall(SYS_gettid)));
+  report.outcome = "no recovery attempted; the process was left running; native stacks are not captured on Linux";
+  return AppendHangReport(log_file, reason, report);
 #else
   (void)log_file;
   (void)reason;
@@ -270,15 +380,23 @@ bool WriteHangReport(const std::filesystem::path& log_file, const char* reason, 
 #endif
 }
 
-void StartHangWatchdog(void* native_window, std::string runtime_fingerprint) {
+void StartHangWatchdog(void* native_window, std::string runtime_fingerprint, HangWindowStateFn window_state) {
 #if defined(_WIN32)
+  (void)window_state;
   if (!native_window) {
     return;
   }
   std::thread(Watch, static_cast<HWND>(native_window), ActiveLogFile(), std::move(runtime_fingerprint)).detach();
+#elif defined(__linux__)
+  (void)native_window;
+  if (!window_state) {
+    return;
+  }
+  std::thread(Watch, window_state, ActiveLogFile(), std::move(runtime_fingerprint)).detach();
 #else
   (void)native_window;
   (void)runtime_fingerprint;
+  (void)window_state;
 #endif
 }
 

@@ -420,6 +420,36 @@ void TestPatchSeries() {
   EXPECT(!NewFileFromPatch(cache, "src/gpu/xenos/vulkan/pipeline_cache_blob.h").empty());
 }
 
+// The AppImage runtime is built from a reviewed pin and a reviewed list of Alpine packages: an Alpine update cannot
+// change the runtime unnoticed.
+void TestAppImageRuntimePin() {
+  const fs::path dir = fs::path(IM2_REPO_ROOT) / "patches/appimage-runtime";
+  const std::string baseline = ReadText(dir / "baseline.env");
+  const size_t at = baseline.find("RUNTIME_SHA256=");
+  EXPECT(at != std::string::npos);
+  const std::string hash = at == std::string::npos ? std::string() : baseline.substr(at + 15, 64);
+  EXPECT(hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }));
+  EXPECT(Has(baseline, "RUNTIME_COMMIT=dd6cebedcbddde9c82f89b011e8e1d40b6e43868") && Has(baseline, "ALPINE_SHA256="));
+
+  std::set<std::string> names;
+  for (const std::string& line : Lines(ReadText(dir / "alpine-packages.lock"))) {
+    if (line.empty()) continue;
+    std::istringstream fields(line);
+    std::string name, version, checksum, extra;
+    fields >> name >> version >> checksum;
+    EXPECT(!name.empty() && !version.empty() && checksum.size() > 8 && checksum.rfind("Q1", 0) == 0 && !(fields >> extra));
+    EXPECT(names.insert(name).second);
+  }
+  for (const char* required : {"musl", "musl-dev", "zlib-static", "zstd-static", "mimalloc2-dev", "clang19", "gcc", "binutils"}) {
+    EXPECT(names.count(required) == 1);
+  }
+
+  const std::string script = ReadText(fs::path(IM2_REPO_ROOT) / "tools/build-appimage-runtime.sh");
+  EXPECT(Has(script, "alpine-packages.lock") && Has(script, "check_package_lock") && Has(script, "pin-packages.sh"));
+  EXPECT(Has(script, "differ from patches/appimage-runtime/alpine-packages.lock"));
+  EXPECT(Has(script, "\"$PATCH_DIR\"/*.patch \"$PACKAGE_LOCK\""));
+}
+
 void TestPreparedLinuxTree() {
   const std::string root_text = isolation::GetEnvironment("IM2_LINUX_PREPARED_DIR");
   if (root_text.empty()) {
@@ -736,11 +766,17 @@ class FixtureWriter {
     std::vector<std::string> libs;
     if (at == std::string::npos) return libs;
     std::string list = baseline.substr(at + key.size(), baseline.find_first_of("\r\n", at) - at - key.size());
+    std::string omits;
+    if (const size_t omit_at = baseline.find("SDK_RELEASE_OMITS="); omit_at != std::string::npos) {
+      const size_t value = omit_at + std::string("SDK_RELEASE_OMITS=").size();
+      omits = "," + baseline.substr(value, baseline.find_first_of("\r\n", value) - value) + ",";
+    }
     for (size_t start = 0; start <= list.size();) {
       size_t end = list.find(',', start);
       if (end == std::string::npos) end = list.size();
       const std::string module = list.substr(start, end - start);
-      if (!module.empty()) libs.push_back(module == "SDL3" ? "libSDL3.so.0" : "lib" + module + ".so");
+      const bool omitted = omits.find("," + module + ",") != std::string::npos;
+      if (!module.empty() && !omitted) libs.push_back(module == "SDL3" ? "libSDL3.so.0" : "lib" + module + ".so");
       start = end + 1;
     }
     return libs;
@@ -786,10 +822,13 @@ class FixtureWriter {
     for (const char* license : {"ReXGlue-LICENSE.txt", "THIRD-PARTY-LICENSES.txt", "THIRD-PARTY-LICENSES-LINUX.txt", "LICENSE"}) {
       Write(appdir / "usr/share/doc/iron_man_2" / license, "license text\n");
     }
+    Write(appdir / "usr/share/doc/iron_man_2/README.txt", "Iron Man 2 Recompiled 0.0.1\n");
     return appdir;
   }
 
-  void Add(const std::string& name, int expected_exit, const fs::path& root) { fixtures_.push_back({name, expected_exit, root}); }
+  void Add(const std::string& name, int expected_exit, const fs::path& root) {
+    fixtures_.push_back({name, expected_exit, root});
+  }
 
   void WriteAll() {
     {
@@ -810,6 +849,9 @@ class FixtureWriter {
     bad("missing-runtime-module", [&](const fs::path& a) { fs::remove(a / "usr/bin/librexkernel.so"); });
     bad("stock-monolithic-runtime", [&](const fs::path& a) { Write(a / "usr/bin/librexruntime.so", BuildElf(Plugin())); });
     bad("missing-licenses", [&](const fs::path& a) { fs::remove(a / "usr/share/doc/iron_man_2/THIRD-PARTY-LICENSES-LINUX.txt"); });
+    bad("missing-port-license", [&](const fs::path& a) { fs::remove(a / "usr/share/doc/iron_man_2/LICENSE"); });
+    bad("missing-readme", [&](const fs::path& a) { fs::remove(a / "usr/share/doc/iron_man_2/README.txt"); });
+    bad("unversioned-readme", [&](const fs::path& a) { Write(a / "usr/share/doc/iron_man_2/README.txt", "@VERSION@\n"); });
     bad("missing-icon", [&](const fs::path& a) { fs::remove(a / "iron_man_2.png"); });
     bad("missing-hicolor-icon", [&](const fs::path& a) { fs::remove(a / "usr/share/icons/hicolor/256x256/apps/iron_man_2.png"); });
     bad("icon-not-png", [&](const fs::path& a) { Write(a / "iron_man_2.png", "GIF89a not a png"); });
@@ -1148,6 +1190,8 @@ void TestApplicationIcon() {
   const std::string gate = ReadText(root / "tools/check-appdir.sh");
   EXPECT(Has(package, "usr/share/icons/hicolor/256x256/apps\"") && Has(package, "\"$ICON_DIR/$EXE.png\""));
   EXPECT(Has(package, "packaging/icons/app-icon-256.png"));
+  EXPECT(Has(package, "sed \"s/@VERSION@/$VERSION/g\" \"$ROOT/packaging/linux/README.txt\""));
+  EXPECT(Has(ReadText(root / "packaging/linux/README.txt"), "IronMan2Recompiled-v@VERSION@-x86_64.AppImage"));
   EXPECT(Has(gate, "usr/share/icons/hicolor/256x256/apps/$EXE.png"));
   EXPECT(Has(gate, "check_png"));
 }
@@ -1163,6 +1207,8 @@ int main(int argc, char** argv) {
   TestBlobFiles();
   std::printf("Patch series\n");
   TestPatchSeries();
+  std::printf("AppImage runtime pin\n");
+  TestAppImageRuntimePin();
   std::printf("Prepared Linux tree\n");
   TestPreparedLinuxTree();
 #if defined(_WIN32)

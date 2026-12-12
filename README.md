@@ -10,10 +10,10 @@
 
 ## Status
 
-- **No release has been published yet.** The port is in development and the full game build has not been validated in gameplay.
-- **PLAY stays locked** until the executable contains the recompiled and verified game code.
-- **ReXGlue SDK migration in progress**: the project is moving from ReXGlue SDK 0.10.0 to 0.13.1. The 0.13.1 patch stack is selected, its SDK is installed and the host and the headless test suites run on it, but the game, the launcher and the Linux build have not been run on it yet. Details are in [the migration ledger](docs/rexglue-v0.13-migration-ledger.md).
-- **Windows** uses Direct3D 12. **Linux** uses Vulkan and is packaged as an AppImage; the Linux build has not been compiled or run yet.
+- **v0.0.1 is the first release, and it is experimental.** Expect bugs, and please report them from the launcher's **Bug Report** page.
+- Built on **ReXGlue SDK 0.13.1** with this project's own patch series. Details are in [the migration ledger](docs/rexglue-v0.13-migration-ledger.md).
+- **Windows** uses Direct3D 12. **Linux** uses Vulkan and is packaged as an AppImage. The Linux build is compiled and packaged against glibc 2.31, but it has not been tested on a Linux desktop or a Steam Deck yet.
+- **60 FPS is the recommended frame rate.** The higher rates are experimental.
 - Features marked as not validated below have only been tested headlessly. Rendering, controllers and gameplay are tested by hand.
 
 ## Features
@@ -34,7 +34,7 @@
 
 ## What you need
 
-- 64-bit Windows with a Direct3D 12 graphics card, **or** 64-bit Linux with Vulkan (not yet built or tested).
+- 64-bit Windows with a Direct3D 12 graphics card and the Microsoft Visual C++ 2015-2022 Redistributable (x64), which Windows usually already has, **or** 64-bit Linux with Vulkan and glibc 2.31 or newer (experimental, not yet tested on real hardware).
 - A processor with **SSE4.2 and POPCNT** (x86-64-v2: Intel Nehalem, AMD Bulldozer or newer). AVX2 is not required.
 - **Your own Iron Man 2 Xbox 360 disc**, as an ISO image or a folder with its extracted files, this exact version:
 
@@ -53,12 +53,27 @@ Before copying anything, the launcher examines your selection read-only. It reco
 
 ## Installing
 
-1. Run `iron_man_2.exe`. The launcher opens.
-2. On the **Play** page, select your disc's ISO image or a folder with its extracted contents (**Install from ISO...**). Dragging the file or folder onto the window also works.
-3. Wait for the installation. The launcher shows the progress and can cancel without losing an earlier installation. The files are copied into the `game` folder next to the program.
-4. When the page shows **Ready to play**, press **PLAY**.
+### Windows
 
-**No game files are included** in this project.
+1. Download the Windows ZIP from the [latest release](https://github.com/saulob/iron-man-2-recompiled/releases/latest) and extract it anywhere you can write to.
+2. Run `iron_man_2.exe`. The launcher opens.
+3. On the **Play** page, select your disc's ISO image or a folder with its extracted contents (**Install from ISO...**). Dragging the file or folder onto the window also works.
+4. Wait for the installation. The launcher shows the progress and can cancel without losing an earlier installation. The files are copied into the `game` folder next to the program.
+5. When the page shows **Ready to play**, press **PLAY**.
+
+Windows may warn the first time you run the program, because the release is not digitally signed. If you downloaded it from this repository's releases page, choose **More info**, then **Run anyway**.
+
+### Linux and Steam Deck
+
+**Experimental.** The AppImage is a native Linux x86_64 build that uses ReXGlue's Vulkan backend, without Proton or Wine, with the same launcher and game features as the Windows build. It is built and checked by automated scripts and tests, but it has not been tested on a real Linux PC or a Steam Deck yet. Reports are welcome.
+
+1. Download the AppImage from the [latest release](https://github.com/saulob/iron-man-2-recompiled/releases/latest) and mark it executable (right-click > **Properties** > **Permissions** > **Is executable**, or `chmod +x`).
+2. Run it, then install your disc from the **Play** page as on Windows. The game files go in a `game` folder next to the AppImage.
+3. On a Steam Deck, do this in **Desktop Mode**, then add the AppImage with **Games > Add a Non-Steam Game to My Library** and play it from **Game Mode**.
+
+If the system cannot mount AppImages with FUSE, the AppImage unpacks itself into a temporary folder and runs from there. `user_data` and `logs` are kept next to the AppImage.
+
+**No game files are included** in either download.
 
 ### Saves and settings
 
@@ -97,7 +112,7 @@ When monitors are connected or disconnected, or the resolution, scaling, desktop
 ### Graphics
 
 - **Graphics card** lists the available GPUs and remembers the chosen one by its identity, not its position in the list. If it is unavailable, the first one is used until it returns, and choices from earlier versions are converted. Identical cards are told apart by PCI location on Windows and by Vulkan device UUID on Linux; when the system does not report it, their order is used. If the hardware is moved and the other identical card takes the saved location, the swap is not noticed.
-- **Renderer**: Direct3D 12 on Windows and Vulkan on Linux. There is no renderer choice: with the ReXGlue SDK 0.10.0 runtime, Windows is built without Vulkan, and the Windows renderer under 0.13.1 has not been decided or validated yet.
+- **Renderer**: Direct3D 12 on Windows and Vulkan on Linux. There is no renderer choice.
 - **Render resolution**: Original (1280×720), 2x, 3x or 4x of the game's internal picture, separate from the window. Cards that support less show fewer options. A picture larger than the window or screen is filtered down to fit it, so it shows no more detail than the window has pixels for; use a larger window or fullscreen to see more of it. A saved value above 4x from earlier versions is converted to the highest supported value. Fire, explosions, shots, thrusters, smoke and other particle effects are drawn at the render resolution too; this has not been validated visually yet.
 - **Anti-aliasing**: Off, FXAA or FXAA Extreme, applied to the finished frame.
 - **Multisampling**: 2× MSAA (the default) or 4× MSAA (Compatibility) for the host render targets. Try 4× only if 2× shows graphics problems. On the ROV path (Direct3D 12) or FSI path (Vulkan) the samples are fixed, and the launcher shows that instead of the choice.
@@ -174,7 +189,7 @@ When a save overwrites another, the previous save is kept aside and is only disc
 
 ## Updates
 
-The updater points to `saulob/iron-man-2-recompiled` and uses the stable channel only. The names reserved for future releases are `IronMan2Recompiled-v<version>-windows-x64.zip` and `IronMan2Recompiled-v<version>-x86_64.AppImage`, each with a `<package name>.sha256` holding the SHA-256 of that exact package. While no release is published, the launcher reports that there is no update and Play stays available.
+The updater points to `saulob/iron-man-2-recompiled` and uses the stable channel only. Release packages are named `IronMan2Recompiled-v<version>-windows-x64.zip` and `IronMan2Recompiled-v<version>-x86_64.AppImage`, each with a `<package name>.sha256` holding the SHA-256 of that exact package. When no newer release exists, the launcher reports that there is no update and Play stays available.
 
 - When a new version exists, the banner shows the installed and available versions, the release notes, the size and a link to the release page. Nothing is downloaded or installed without confirmation.
 - The download shows its progress in bytes, can be cancelled and retries temporary network failures a few times automatically, honoring `Retry-After`; after that, the banner offers to try again.
@@ -188,7 +203,7 @@ Installing an update from the launcher has not yet been validated against a real
 ## Logs, crash reports and freezes
 
 - Each session writes a log in `logs`. On startup the game keeps the 10 most recent normal sessions and the 10 most recent failed sessions and removes older ones. A relaunch from the launcher continues the same log.
-- A fatal error appends a report to the log and, on Windows, writes a `.dmp` minidump next to it. Startup failures are recorded in the log. On Windows, if the window or the game stops responding, the log receives a report with the thread stacks. Linux writes no minidump and no freeze report.
+- A fatal error appends a report to the log and, on Windows, writes a `.dmp` minidump next to it. Startup failures are recorded in the log. On Windows, if the window or the game stops responding, the log receives a report with the thread stacks. On Linux, if the game draws no frame for 10 seconds while its window is focused and not minimized, the log receives a report with the name and state of each thread, without stacks; Linux writes no minidump. The Linux report has not yet been seen in a real Linux run.
 - With **Detailed logging** off, the log keeps startup, warnings and errors, and is still kept. The `iron_man_2_discard_normal_logs` option (default `false`) deletes, with Detailed logging off, the log of a session that ended normally. Logs with a crash, freeze or minidump are never deleted by this option.
 - The diagnostic report lists the CPU features (`Runtime CPU features`).
 
@@ -199,7 +214,7 @@ The launcher's **Bug Report** page sends reports only when you ask: a descriptio
 - **Attach crash report** is off by default and sends only the dump of the chosen log's session, after you read the privacy notice.
 - **My reports** keeps the local history and shows the status, messages from the developer, **What was sent**, and the question **Did this fix the issue?** when the developer asks for a new test.
 
-No Worker has been published yet. The launcher is compiled with `wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports`; until the maintainer deploys the Worker with `.\tools\worker.ps1`, sending says that the service cannot be reached, and Play is unaffected. The real sending, the dashboard and dump uploads are validated by the tests against the Worker code on 127.0.0.1. Deployment, the `IM2_DASHBOARD_TOKEN` secret, the dashboard at `/admin` and the service checks are described in [docs/bug-reports.md](docs/bug-reports.md).
+Reports are sent to the project's service at `wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports`. If it cannot be reached, the launcher says so and Play is unaffected. The service, the dashboard and the service checks are described in [docs/bug-reports.md](docs/bug-reports.md).
 
 ## Building it yourself
 

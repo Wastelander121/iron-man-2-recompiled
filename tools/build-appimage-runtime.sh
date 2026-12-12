@@ -15,6 +15,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 PATCH_DIR="$ROOT/patches/appimage-runtime"
+PACKAGE_LOCK="$PATCH_DIR/alpine-packages.lock"
 
 # shellcheck source=../patches/appimage-runtime/baseline.env
 . "$PATCH_DIR/baseline.env"
@@ -24,7 +25,7 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 
 # The pins and the patches decide what is built; the stamp next to the runtime records which it was built from.
 fingerprint() {
-  { cat "$PATCH_DIR/baseline.env" "$PATCH_DIR"/*.patch; echo "$VERSION_MARK"; } | sha256sum | cut -c1-12
+  { cat "$PATCH_DIR/baseline.env" "$PATCH_DIR"/*.patch "$PACKAGE_LOCK" 2>/dev/null; echo "$VERSION_MARK"; } | sha256sum | cut -c1-12
 }
 
 check_runtime() {
@@ -110,6 +111,29 @@ fetch_source() {  # dir
   printf '%s' "$VERSION_MARK" > "$src/src/runtime/version"
 }
 
+# Installs exactly the reviewed package versions before upstream's build.sh asks for the same packages unpinned.
+write_chroot_helpers() {  # work
+  cat > "$1/pin-packages.sh" <<'PIN'
+apk update
+apk add $(awk '{print $1 "=" $2}' /alpine-packages.lock)
+PIN
+  cat > "$1/list-packages.sh" <<'LIST'
+awk -v RS= -F'\n' '{p = ""; v = ""; c = ""
+  for (i = 1; i <= NF; i++) {
+    if ($i ~ /^P:/) p = substr($i, 3)
+    if ($i ~ /^V:/) v = substr($i, 3)
+    if ($i ~ /^C:/) c = substr($i, 3)
+  }
+  print p, v, c}' /lib/apk/db/installed | sort
+LIST
+}
+
+check_package_lock() {  # work
+  [ -s "$PACKAGE_LOCK" ] || { cp "$1/packages.txt" "$1/alpine-packages.lock.new"; fail "no reviewed package lock; the installed set is in $1/alpine-packages.lock.new, review it and add it as patches/appimage-runtime/alpine-packages.lock"; }
+  diff -u "$PACKAGE_LOCK" "$1/packages.txt" > "$1/packages.diff" ||
+    { head -30 "$1/packages.diff" >&2; fail "the Alpine packages installed in the build root differ from patches/appimage-runtime/alpine-packages.lock"; }
+}
+
 build_runtime() {  # out work
   local out="$1" work="$2"
   local src="$work/source" root="$work/chroot"
@@ -132,6 +156,9 @@ build_runtime() {  # out work
   as_root tar -xzf "$tarball" -C "$root"
   as_root cp -R "$src/src" "$src/patches" "$src/scripts" "$root/"
   as_root cp -p /etc/resolv.conf "$root/etc/resolv.conf"
+  write_chroot_helpers "$work"
+  as_root cp "$work/pin-packages.sh" "$work/list-packages.sh" "$root/"
+  [ ! -s "$PACKAGE_LOCK" ] || as_root cp "$PACKAGE_LOCK" "$root/alpine-packages.lock"
 
   echo "== Build"
   # The mounts live in a private mount namespace and are gone when it ends, so removing the tree below is safe.
@@ -139,7 +166,9 @@ build_runtime() {  # out work
     mount --make-rprivate /
     mount --rbind /dev "$1/dev"
     mount -t proc proc "$1/proc"
+    if [ -s "$1/alpine-packages.lock" ]; then chroot "$1" /bin/sh -ex /pin-packages.sh; fi
     chroot "$1" /bin/sh -ex /scripts/chroot/build.sh
+    chroot "$1" /bin/sh -e /list-packages.sh > "$1/out/packages.txt"
     chroot "$1" /bin/sh -c "apk info -v | grep -E \"^(musl|musl-dev|clang[0-9]*|llvm[0-9]*|lld|binutils|zstd|zstd-dev|zstd-static|zlib|zlib-dev|zlib-static|mimalloc[0-9]*|mimalloc[0-9]*-dev|mimalloc[0-9]*-static|gcc|libgcc|compiler-rt)-[0-9]\" | sort; clang --version | head -1; ld --version | head -1; grep -E \"wget|sha256sum -c\" /scripts/common/install-dependencies.sh" > "$1/out/toolchain.txt" 2>&1 || true
   ' _ "$root" > "$work/build.log" 2>&1 || { tail -40 "$work/build.log" >&2; fail "the runtime build failed (log: $work/build.log)"; }
 
@@ -147,6 +176,8 @@ build_runtime() {  # out work
   mkdir -p "$(dirname "$out")"
   as_root cp "$root/out/runtime-x86_64" "$out.new"
   as_root cp "$root/out/toolchain.txt" "$work/toolchain.txt" 2>/dev/null || : > "$work/toolchain.txt"
+  as_root cp "$root/out/packages.txt" "$work/packages.txt"
+  check_package_lock "$work"
   if [ -n "${SUDO_UID:-}" ]; then as_root chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$out.new"; fi
   if grep -qs " $root/" /proc/mounts; then fail "$root still has mounts; not removing it"; fi
   check_work_child "$work" "$root"
@@ -168,6 +199,7 @@ write_manifest() {  # runtime work
     echo "upstream: $RUNTIME_REPO tag $RUNTIME_TAG commit $RUNTIME_COMMIT"
     for patch in "$PATCH_DIR"/*.patch; do echo "patch: $(basename "$patch") sha256 $(sha256sum "$patch" | cut -d' ' -f1)"; done
     echo "alpine: $ALPINE_VERSION minirootfs sha256 $ALPINE_SHA256"
+    echo "alpine package lock: $(wc -l < "$PACKAGE_LOCK") packages, sha256 $(sha256sum "$PACKAGE_LOCK" | cut -d' ' -f1)"
     echo "runtime: $(basename "$1") sha256 $(sha256sum "$1" | cut -d' ' -f1)"
     echo "installed in the build root (versions as resolved by apk at build time):"
     sed 's/^/  /' "$2/toolchain.txt"

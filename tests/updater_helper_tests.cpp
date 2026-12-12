@@ -22,6 +22,7 @@
 
 #include "test_isolation.h"
 #include "updater/sha256.h"
+#include "updater/update_job.h"
 
 namespace isolation = iron_man_2::test_isolation;
 using trg::update::Sha256Hex;
@@ -267,19 +268,20 @@ void ExpectProtectedIntact(const Workspace& workspace) {
   CHECK(ReadFile(workspace.install / "notes.txt") == "keep me");
 }
 
+// Written by the launcher's own serializer, as update_controller.cpp hands the job to the helper.
 void WriteJob(const Workspace& workspace, DWORD parent_pid) {
-  std::string text = "format=1\n";
-  text += "parent_pid=" + std::to_string(parent_pid) + "\n";
-  text += "install_dir=" + isolation::Utf8(workspace.install) + "\n";
-  text += "staging_dir=" + isolation::Utf8(workspace.staging()) + "\n";
-  text += "backup_dir=" + isolation::Utf8(workspace.backup()) + "\n";
-  text += "manifest=" + isolation::Utf8(workspace.root / "manifest.txt") + "\n";
-  text += "restart=" + isolation::Utf8(workspace.install / "iron_man_2.exe") + "\n";
-  text += "log=" + isolation::Utf8(workspace.log()) + "\n";
-  text += "arg=" + isolation::Utf8(workspace.marker_output) + "\n";
-  text += "arg=--flag=with space\n";
-  text += "arg=--launcher\n";
-  WriteFile(workspace.job(), text);
+  trg::update::UpdateJob job;
+  job.parent_pid = parent_pid;
+  job.install_dir = workspace.install;
+  job.staging_dir = workspace.staging();
+  job.backup_dir = workspace.backup();
+  job.manifest_file = workspace.root / "manifest.txt";
+  job.restart_executable = workspace.install / "iron_man_2.exe";
+  job.log_file = workspace.log();
+  job.restart_arguments = {isolation::Utf8(workspace.marker_output), "--flag=with space", "--launcher"};
+  Guard(workspace.job());
+  std::string error;
+  CHECK(trg::update::WriteUpdateJob(workspace.job(), job, error));
 }
 
 DWORD RunHelper(const Workspace& workspace, bool recover = false) {
@@ -428,6 +430,110 @@ void TestRefusedJobs() {
   CHECK(WaitForRestart(protected_entry.marker_output));
   ExpectProtectedIntact(protected_entry);
   CHECK(ReadFile(protected_entry.install / "iron_man_2.exe") == Launcher("previous"));
+
+  // A manifest path that leaves the installation is refused.
+  const Workspace escaping = NewWorkspace("escaping");
+  WriteFile(escaping.staging() / "iron_man_2.exe", Launcher("new"));
+  WriteFile(escaping.root / "manifest.txt", "format=2\n" + Sha256Hex(Launcher("new")) + " iron_man_2.exe\n" +
+                                                Sha256Hex("escaped") + " ../escaped.dll\n");
+  {
+    Parent parent(g_root / "parent escaping.txt");
+    WriteJob(escaping, parent.pid());
+    CHECK(RunHelper(escaping) == 4);
+  }
+  CHECK(WaitForRestart(escaping.marker_output));
+  CHECK(!std::filesystem::exists(escaping.install.parent_path() / "escaped.dll"));
+  CHECK(ReadFile(escaping.install / "iron_man_2.exe") == Launcher("previous"));
+  ExpectProtectedIntact(escaping);
+}
+
+// iron_man_2.exe is replaced before rexruntime.dll, so a failure on rexruntime.dll must restore it.
+Workspace NewTwoFileUpdate(const std::string& name) {
+  Workspace workspace = NewWorkspace(name);
+  WriteFile(workspace.install / "rexruntime.dll", "previous runtime");
+  WriteFile(workspace.staging() / "iron_man_2.exe", Launcher("new"));
+  WriteFile(workspace.staging() / "rexruntime.dll", "new runtime");
+  WriteFile(workspace.root / "manifest.txt", "format=2\n" + Sha256Hex(Launcher("new")) + " iron_man_2.exe\n" +
+                                                 Sha256Hex("new runtime") + " rexruntime.dll\n");
+  return workspace;
+}
+
+bool NoTemporaries(const Workspace& workspace) {
+  for (const auto& entry : std::filesystem::directory_iterator(workspace.install)) {
+    if (Contains(isolation::Utf8(entry.path().filename()), ".trg-update-")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void ExpectRolledBack(const Workspace& workspace) {
+  CHECK(ReadFile(workspace.install / "iron_man_2.exe") == Launcher("previous"));
+  CHECK(ReadFile(workspace.install / "rexruntime.dll") == "previous runtime");
+  CHECK(Contains(workspace.journal(), "rolledback"));
+  CHECK(NoTemporaries(workspace));
+  ExpectProtectedIntact(workspace);
+}
+
+// Open for reading with full sharing: preflight can still open the file for writing, but replacing it fails with
+// ERROR_ACCESS_DENIED, which the helper retries for about two seconds.
+HANDLE HoldOpen(const std::filesystem::path& path) {
+  return CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+void TestWriteFailures() {
+  std::printf("write failures roll back\n");
+  // A staged copy that cannot be flushed is never swapped in.
+  const Workspace unflushed = NewTwoFileUpdate("unflushed");
+  const std::filesystem::path read_only = unflushed.staging() / "rexruntime.dll";
+  CHECK(SetFileAttributesW(read_only.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+  {
+    Parent parent(g_root / "parent unflushed.txt");
+    WriteJob(unflushed, parent.pid());
+    CHECK(RunHelper(unflushed) == 6);
+  }
+  CHECK(WaitForRestart(unflushed.marker_output));
+  SetFileAttributesW(read_only.c_str(), FILE_ATTRIBUTE_NORMAL);
+  ExpectRolledBack(unflushed);
+  CHECK(Contains(ReadFile(unflushed.log()), "Cannot replace rexruntime.dll"));
+
+  std::printf("a file held for a moment is retried\n");
+  const Workspace transient = NewTwoFileUpdate("transient");
+  HANDLE held = HoldOpen(transient.install / "rexruntime.dll");
+  CHECK(held != INVALID_HANDLE_VALUE);
+  {
+    Parent parent(g_root / "parent transient.txt");
+    WriteJob(transient, parent.pid());
+    std::thread releaser([held] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+      CloseHandle(held);
+    });
+    CHECK(RunHelper(transient) == 0);
+    releaser.join();
+  }
+  CHECK(WaitForRestart(transient.marker_output));
+  CHECK(ReadFile(transient.install / "iron_man_2.exe") == Launcher("new"));
+  CHECK(ReadFile(transient.install / "rexruntime.dll") == "new runtime");
+  CHECK(Contains(transient.journal(), "committed"));
+  CHECK(NoTemporaries(transient));
+  ExpectProtectedIntact(transient);
+
+  std::printf("a file that stays held rolls back after bounded retries\n");
+  const Workspace permanent = NewTwoFileUpdate("permanent");
+  held = HoldOpen(permanent.install / "rexruntime.dll");
+  CHECK(held != INVALID_HANDLE_VALUE);
+  {
+    Parent parent(g_root / "parent permanent.txt");
+    WriteJob(permanent, parent.pid());
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(RunHelper(permanent) == 6);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(elapsed >= std::chrono::milliseconds(1900) && elapsed < std::chrono::seconds(20));
+  }
+  CloseHandle(held);
+  CHECK(WaitForRestart(permanent.marker_output));
+  ExpectRolledBack(permanent);
 }
 
 void TestRecovery() {
@@ -516,6 +622,7 @@ int main(int argc, char** argv) {
   TestArguments();
   TestInstall();
   TestRefusedJobs();
+  TestWriteFailures();
   TestRecovery();
 
   for (const char* name : kTestVariables) {

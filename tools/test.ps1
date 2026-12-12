@@ -13,8 +13,6 @@ param(
     [ValidateRange(0, 64)][int]$Jobs = 0,
     [switch]$Sequential,
     [switch]$ListGroups,
-    # Lote 17.5: the same as -Group ReXGlueSdkMigration.
-    [switch]$Lote17_5,
     [switch]$Plan
 )
 
@@ -23,7 +21,6 @@ $Root = Split-Path $PSScriptRoot -Parent
 $Results = [System.Collections.Generic.List[object]]::new()
 $ValidGroups = @('All', 'Installer', 'XDVDFS', 'InstallBuildDiagnostics', 'Icons', 'Media', 'Runtime', 'Worker', 'BringUp', 'Launcher', 'Sdk', 'Codegen', 'Environment', 'Incremental', 'OfflineSave', 'RuntimeMemory', 'GpuStability', 'AudioXma', 'CrashDiagnostics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'Localization', 'GameplayQoL', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback', 'LinuxVulkanParity', 'BuildTestReleaseHardening', 'AdvancedGraphics', 'ReXGlueSdkMigration')
 
-if ($Lote17_5) { $Group = 'ReXGlueSdkMigration' }
 if ($ListGroups) {
     Write-Host 'Test groups (tools\test.ps1 -Group <name>):'
     foreach ($name in $ValidGroups) { Write-Host "  $name" }
@@ -167,7 +164,9 @@ function Get-ProjectBash {
     }
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $git) { return $null }
+    # git.exe sits in cmd\, bin\ or mingw64\bin\ of the Git for Windows folder.
     $gitRoot = Split-Path (Split-Path $git.Source -Parent) -Parent
+    if ((Split-Path $gitRoot -Leaf) -eq 'mingw64') { $gitRoot = Split-Path $gitRoot -Parent }
     foreach ($candidate in (Join-Path $gitRoot 'bin\bash.exe'), (Join-Path $gitRoot 'usr\bin\bash.exe')) {
         if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and $candidate -notmatch '\\(Windows|WindowsApps)\\') { return $candidate }
     }
@@ -241,6 +240,8 @@ function Test-LinuxAppDirGates {
     if (-not (Test-Path -LiteralPath $fixtureTool -PathType Leaf)) { throw 'The fixture writer was not built.' }
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-appdir-gates-" + [Guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $scratch)
+    $survivors = New-Object System.Collections.Generic.List[string]
+    $failure = $null
     try {
         $made = Invoke-Captured $fixtureTool @('--write-fixtures', $scratch) $Root 60
         if ($made.ExitCode) { throw "The fixture writer exited with $($made.ExitCode):`n$($made.Output)" }
@@ -255,6 +256,9 @@ function Test-LinuxAppDirGates {
             'missing-runtime-module' = 'missing: usr/bin/librexkernel.so'
             'stock-monolithic-runtime' = 'library outside the ReXGlue stack in usr/bin: librexruntime.so'
             'missing-licenses' = 'missing: usr/share/doc/iron_man_2/THIRD-PARTY-LICENSES-LINUX.txt'
+            'missing-port-license' = 'missing: usr/share/doc/iron_man_2/LICENSE'
+            'missing-readme' = 'missing: usr/share/doc/iron_man_2/README.txt'
+            'unversioned-readme' = 'README.txt has no version'
             'missing-icon' = 'is not in the AppDir root'
             'missing-hicolor-icon' = 'missing: usr/share/icons/hicolor/256x256/apps/iron_man_2.png'
             'icon-not-png' = 'iron_man_2.png is not a PNG file'
@@ -293,49 +297,48 @@ function Test-LinuxAppDirGates {
         $refused = 0
         $logs = Join-Path $scratch 'logs'
         [void](New-Item -ItemType Directory -Path $logs)
-        $running = @()
+        $running = New-Object System.Collections.Generic.List[object]
         $finished = @{}
+        $release = {
+            param($entry)
+            $alive = @(Stop-OwnedProcess $entry.Owned)
+            if ($alive.Count) { $survivors.Add("$($entry.Name) (PID $($alive -join ', '))") }
+            [void]$running.Remove($entry)
+        }
         $collect = {
             param($entry)
-            $entry.Process.WaitForExit()
+            $code = Get-OwnedProcessExitCode $entry.Owned
+            & $release $entry
             $text = ''
             foreach ($file in $entry.Out, $entry.Err) {
                 if (Test-Path -LiteralPath $file) { $text += [string](Get-Content -LiteralPath $file -Raw -Encoding UTF8) + "`n" }
             }
-            $finished[$entry.Name] = @{ ExitCode = $entry.Process.ExitCode; Output = $text }
+            $finished[$entry.Name] = @{ ExitCode = $code; Output = $text }
+        }
+        $sweep = {
+            foreach ($done in @($running | Where-Object { Test-OwnedProcessExited $_.Owned })) { & $collect $done }
+            foreach ($late in $running) {
+                if ($late.Clock.Elapsed.TotalSeconds -gt $deadlineSeconds) {
+                    throw "The AppDir fixture '$($late.Name)' did not finish within $deadlineSeconds s."
+                }
+            }
         }
         $deadlineSeconds = 120
         $workers = 4
         try {
             foreach ($row in $rows) {
                 $fields = $row -split "`t"
-                while (@($running | Where-Object { -not $_.Process.HasExited }).Count -ge $workers) { Start-Sleep -Milliseconds 100 }
-                foreach ($done in @($running | Where-Object { $_.Process.HasExited })) { & $collect $done; $running = @($running | Where-Object { $_ -ne $done }) }
-                $entry = @{ Name = $fields[0]; Out = Join-Path $logs "$($fields[0]).out"; Err = Join-Path $logs "$($fields[0]).err"; Started = Get-Date }
-                $quoted = @($appDirGate, '--forbid-path', '/home/builder', (ConvertTo-PosixArgument $fields[2])) | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }
-                $entry.Process = Start-Process -FilePath $bash -ArgumentList $quoted -WorkingDirectory $Root -PassThru -NoNewWindow `
-                    -RedirectStandardOutput $entry.Out -RedirectStandardError $entry.Err
-                $null = $entry.Process.Handle
-                $running += $entry
-                foreach ($late in $running) {
-                    if (-not $late.Process.HasExited -and ((Get-Date) - $late.Started).TotalSeconds -gt $deadlineSeconds) {
-                        throw "The AppDir fixture '$($late.Name)' did not finish within $deadlineSeconds s."
-                    }
-                }
+                & $sweep
+                while ($running.Count -ge $workers) { Start-Sleep -Milliseconds 100; & $sweep }
+                $entry = @{ Name = $fields[0]; Out = Join-Path $logs "$($fields[0]).out"; Err = Join-Path $logs "$($fields[0]).err"
+                            Clock = [Diagnostics.Stopwatch]::StartNew() }
+                $entry.Owned = Start-OwnedProcess $bash @($appDirGate, '--forbid-path', '/home/builder', (ConvertTo-PosixArgument $fields[2])) `
+                    $Root $entry.Out $entry.Err
+                $running.Add($entry)
             }
-            while ($running.Count) {
-                foreach ($late in $running) {
-                    if (-not $late.Process.HasExited -and ((Get-Date) - $late.Started).TotalSeconds -gt $deadlineSeconds) {
-                        throw "The AppDir fixture '$($late.Name)' did not finish within $deadlineSeconds s."
-                    }
-                }
-                foreach ($done in @($running | Where-Object { $_.Process.HasExited })) { & $collect $done; $running = @($running | Where-Object { $_ -ne $done }) }
-                if ($running.Count) { Start-Sleep -Milliseconds 100 }
-            }
+            while ($running.Count) { Start-Sleep -Milliseconds 100; & $sweep }
         } finally {
-            foreach ($left in $running) {
-                if (-not $left.Process.HasExited) { try { $left.Process.Kill($true) } catch { } }
-            }
+            foreach ($left in $running.ToArray()) { & $release $left }
         }
         foreach ($row in $rows) {
             $fields = $row -split "`t"
@@ -353,9 +356,21 @@ function Test-LinuxAppDirGates {
             }
         }
         if ($good -lt 2 -or $refused -ne $expectations.Count) { throw "Unexpected fixture set: $good accepted, $refused refused, $($expectations.Count) expected." }
+        foreach ($script in 'check-appdir.sh', 'package-linux.sh') {
+            if ((Get-Content -LiteralPath (Join-Path $Root "tools/$script") -Raw) -match 'allow-debug-diagnostics') {
+                throw "tools/$script offers an exception to the DEBUG_SAULO policy; the AppDir policy has no exceptions."
+            }
+        }
         Write-Host "AppDir policy: $good layouts accepted, $refused refused for the expected reason."
+    } catch {
+        $failure = $_.Exception.Message
     } finally {
-        Remove-OwnScratch $scratch 'im2-appdir-gates-'
+        $residue = @()
+        if ($survivors.Count) { $residue += "fixture processes still running after they were stopped: $($survivors -join '; ')" }
+        else { Remove-OwnScratch $scratch 'im2-appdir-gates-' }
+        if (Test-Path -LiteralPath $scratch) { $residue += "$scratch was left behind" }
+        $messages = @($failure) + $residue | Where-Object { $_ }
+        if ($messages) { throw ($messages -join "`n") }
     }
 }
 
@@ -446,11 +461,13 @@ function Start-ReportService([int]$Seconds) {
 function Stop-ReportService($Service) {
     if (-not $Service) { return }
     $process = $Service.Process
-    if ($process -and -not $process.HasExited) {
-        try { $process.Kill($true) } catch { }
-        [void]$process.WaitForExit(5000)
+    if ($process) {
+        Stop-ProcessTree $process
+        if (-not $process.HasExited) { throw "The report service process $($process.Id) did not stop." }
+        $process.Dispose()
     }
     Remove-OwnScratch $Service.Scratch 'im2-report-service-'
+    if ($Service.Scratch -and (Test-Path -LiteralPath $Service.Scratch)) { throw "The report service left $($Service.Scratch) behind." }
 }
 
 function Invoke-WorkerSuite {
@@ -462,7 +479,10 @@ function Invoke-WorkerSuite {
 
 # tools/worker.ps1 against a stand-in wrangler and a loopback service: deploy, secret handling, DryRun and exit codes.
 function Test-WorkerScript {
+    Invoke-ScriptTest 'tests\worker_cleanup_tests.ps1' 120 $true
+    $cleanupChecks = $script:StepChecks
     Invoke-ScriptTest 'tests\worker_script_tests.ps1' 240 $true
+    $script:StepChecks += $cleanupChecks
 }
 
 # The real Worker bundled by an installed wrangler, through tools/worker.ps1: nothing is published, no login, nothing downloaded.
@@ -639,6 +659,7 @@ if ($Group -in 'All', 'LinuxVulkanParity') {
     Invoke-Check 'Linux AppRun selection of the bundled C++ runtime with a stand-in ldconfig and program' { Test-LinuxAppRunSelection }
     . (Join-Path $PSScriptRoot 'test-linux-scripts.ps1')
     Invoke-Check 'Modular Linux runtime scripts on a synthetic SDK with a stand-in compiler (not a Linux build)' { Test-LinuxRuntimeScripts }
+    Invoke-Check 'Linux build, test and codegen record scripts (syntax, group list, codegen record on synthetic and real trees)' { Test-LinuxBuildScripts }
 }
 
 if ($Group -in 'All', 'Runtime', 'ReXGlueSdkMigration', 'LinuxVulkanParity', 'AdvancedGraphics', 'CpuRuntime', 'GpuPerformance', 'DisplayTiming', 'InputController', 'LauncherParity', 'LauncherRobustness', 'SavesProfilesAchievements', 'UpdaterHardening', 'BugReportFeedback') {

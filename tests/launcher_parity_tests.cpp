@@ -83,7 +83,6 @@
 // The guest originals behind the host hooks this executable links; nothing here runs guest code.
 REX_EXTERN(__imp__sub_8241E0A0) {}
 REX_EXTERN(__imp__sub_82416DD8) {}
-REX_EXTERN(__imp__sub_823B5318) {}
 REX_EXTERN(__imp__sub_82306688) {}
 
 namespace {
@@ -2043,13 +2042,13 @@ void TestRenderScales() {
   for (const auto& [address_bits, scale] : bits) {
     EXPECT(MaxD3D12ResolutionScale(true, address_bits) == scale);
   }
-  const fs::path sdk = fs::path(IM2_REPO_ROOT) / "out/rexglue-sdk-src";
-  EXPECT(Has(isolation::ReadText(sdk / "include/rex/graphics/pipeline/texture/cache.h"),
+  const fs::path sdk = fs::path(IM2_SDK_SOURCE_DIR);
+  EXPECT(Has(isolation::ReadText(sdk / "src/gpu/xenos/pipeline/texture/cache.h"),
              "kMaxDrawResolutionScaleAlongAxis = 7;"));
-  EXPECT(Has(isolation::ReadText(sdk / "include/rex/graphics/shared_memory.h"), "kBufferSizeLog2 = 29;"));
-  const std::string clamp = isolation::ReadText(sdk / "src/graphics/d3d12/texture_cache.cpp");
+  EXPECT(Has(isolation::ReadText(sdk / "src/gpu/xenos/shared_memory.h"), "kBufferSizeLog2 = 29;"));
+  const std::string clamp = isolation::ReadText(sdk / "src/gpu/xenos/d3d12/texture_cache.cpp");
   EXPECT(Has(clamp, "provider.GetTiledResourcesTier() < D3D12_TILED_RESOURCES_TIER_1"));
-  EXPECT(Has(clamp, "uint64_t(SharedMemory::kBufferSize) * (scale_x * scale_y) - 1"));
+  EXPECT(Has(clamp, "static_cast<u64>(SharedMemory::kBufferSize) * (u64{scale_x} * scale_y) - 1"));
 }
 
 std::filesystem::path ExecutableFolder() {

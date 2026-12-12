@@ -23,20 +23,14 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
+#include "test_loopback.h"
+
+#ifndef _WIN32
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
-#include <sys/select.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 #include <trg/download.h>
@@ -101,25 +95,12 @@ isolation::TestSandbox g_sandbox;
 std::filesystem::path g_root;
 std::filesystem::path g_temp;
 
-#ifdef _WIN32
-using Socket = SOCKET;
-constexpr Socket kNoSocket = INVALID_SOCKET;
-constexpr int kNoSignal = 0;
-void CloseSocket(Socket s) { closesocket(s); }
-#else
-using Socket = int;
-constexpr Socket kNoSocket = -1;
-constexpr int kNoSignal = MSG_NOSIGNAL;
-void CloseSocket(Socket s) { close(s); }
-#endif
-
-bool Readable(Socket socket, int milliseconds) {
-  fd_set set;
-  FD_ZERO(&set);
-  FD_SET(socket, &set);
-  timeval timeout{milliseconds / 1000, (milliseconds % 1000) * 1000};
-  return select(int(socket) + 1, &set, nullptr, nullptr, &timeout) > 0;
-}
+using iron_man_2::test_loopback::CloseSocket;
+using iron_man_2::test_loopback::kNoSignal;
+using iron_man_2::test_loopback::kNoSocket;
+using iron_man_2::test_loopback::Listener;
+using iron_man_2::test_loopback::Readable;
+using iron_man_2::test_loopback::Socket;
 
 struct Step {
   enum class Kind { kBody, kStatus, kRedirect, kCutShort, kStall, kNoLength, kChunked, kChunkedCut, kDrip, kSilent };
@@ -154,32 +135,14 @@ Step Silent() { return {Step::Kind::kSilent, 200, {}, {}, {}}; }
 class Server {
  public:
   Server() {
-#ifdef _WIN32
-    WSADATA data;
-    WSAStartup(MAKEWORD(2, 2), &data);
-#endif
-    listener_ = socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = 0;
-    bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address));
-    listen(listener_, 8);
-    socklen_t length = sizeof(address);
-    getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &length);
-    port_ = ntohs(address.sin_port);
     thread_ = std::thread([this] { Run(); });
   }
   ~Server() {
     stop_ = true;
     thread_.join();
-    CloseSocket(listener_);
-#ifdef _WIN32
-    WSACleanup();
-#endif
   }
 
-  std::string Url(const std::string& path) const { return "http://127.0.0.1:" + std::to_string(port_) + path; }
+  std::string Url(const std::string& path) const { return "http://127.0.0.1:" + std::to_string(listener_.port()) + path; }
   bool Allows(const std::string& url) const { return url.rfind(Url("/"), 0) == 0; }
 
   void Script(const std::string& path, std::vector<Step> steps) {
@@ -199,10 +162,10 @@ class Server {
  private:
   void Run() {
     while (!stop_) {
-      if (!Readable(listener_, 50)) {
+      if (!Readable(listener_.socket_handle(), 50)) {
         continue;
       }
-      const Socket client = accept(listener_, nullptr, nullptr);
+      const Socket client = accept(listener_.socket_handle(), nullptr, nullptr);
       if (client != kNoSocket) {
         Serve(client);
         CloseSocket(client);
@@ -290,8 +253,7 @@ class Server {
     }
   }
 
-  Socket listener_ = kNoSocket;
-  unsigned short port_ = 0;
+  Listener listener_;
   std::atomic<bool> stop_{false};
   std::thread thread_;
   std::mutex mutex_;
@@ -1164,10 +1126,10 @@ void TestStatusClassification() {
     CHECK(fetched.body.empty());
     CHECK(server.Requests(path) == 1);
   }
-  server.Script("/after", {RetryAfter(429, "7")});
-  CHECK(Fetch(server.Url("/after"), LoopbackOptions(server)).report.retry_after_ms == 7000);
   server.Script("/after-date", {RetryAfter(503, "Wed, 21 Oct 2015 07:28:00 GMT")});
   CHECK(Fetch(server.Url("/after-date"), LoopbackOptions(server)).report.retry_after_ms == -1);
+  server.Script("/after", {RetryAfter(429, "7")});
+  CHECK(Fetch(server.Url("/after"), LoopbackOptions(server)).report.retry_after_ms == 7000);
   server.Script("/after-huge", {RetryAfter(503, "99999999")});
   CHECK(Fetch(server.Url("/after-huge"), LoopbackOptions(server)).report.retry_after_ms == 24ll * 3600 * 1000);
 
@@ -1682,10 +1644,22 @@ class FakeCurl {
               "#!/bin/sh\n"
               "dir=$(dirname \"$0\")\n"
               "echo $$ > \"$dir/pid.tmp\" && mv \"$dir/pid.tmp\" \"$dir/pid\"\n"
+              "case \" $* \" in *\" -f \"*) printf 'DCPHTTP 503 \\nIM2RETRY \\n' >&2; exit 22 ;; esac\n"
               "case $(cat \"$dir/mode\") in\n"
               "  ok) cat \"$dir/body\"; printf 'DCPHTTP 200 \\nIM2RETRY \\n' >&2 ;;\n"
-              "  busy) printf 'DCPHTTP 503 \\nIM2RETRY 9\\n' >&2; exit 22 ;;\n"
-              "  oldcurl) printf 'DCPHTTP 503 \\nIM2RETRY %%header{retry-after}\\n' >&2; exit 22 ;;\n"
+              "  busy) printf 'DCPHTTP 503 \\nIM2RETRY 9\\n' >&2 ;;\n"
+              "  oldcurl) printf 'DCPHTTP 503 \\nIM2RETRY %%header{retry-after}\\n' >&2 ;;\n"
+              "  olddump) printf 'HTTP/1.1 503 Busy\\r\\nRetry-After: 12\\r\\n\\r\\n' >&2;"
+              " printf 'DCPHTTP 503 \\nIM2RETRY %%header{retry-after}\\n' >&2 ;;\n"
+              "  olddump2) printf 'HTTP/2 429\\r\\nretry-after:  5\\r\\n\\r\\n' >&2;"
+              " printf 'DCPHTTP 429 \\nIM2RETRY %%header{retry-after}\\n' >&2 ;;\n"
+              "  olddate) printf 'HTTP/1.1 503 Busy\\r\\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\\r\\n\\r\\n' >&2;"
+              " printf 'DCPHTTP 503 \\nIM2RETRY %%header{retry-after}\\n' >&2 ;;\n"
+              "  errbody) cat \"$dir/body\"; printf 'DCPHTTP 404 \\nIM2RETRY \\n' >&2 ;;\n"
+              "  bigerr) printf 'HTTP/1.1 503 Busy\\r\\nRetry-After: 7\\r\\n\\r\\n' >&2; cat \"$dir/body\";"
+              " printf 'DCPHTTP 503 \\nIM2RETRY 7\\n' >&2 ;;\n"
+              "  bigok) printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' >&2; cat \"$dir/body\"; printf 'DCPHTTP 200 \\nIM2RETRY \\n' >&2 ;;\n"
+              "  errcut) printf 'DCPHTTP 503 \\nIM2RETRY \\n' >&2; exit 18 ;;\n"
               "  status0) cat \"$dir/body\"; printf 'DCPHTTP 000 \\n' >&2 ;;\n"
               "  unmarked) cat \"$dir/body\" ;;\n"
               "  hang) exec sleep 5 ;;\n"
@@ -1736,6 +1710,33 @@ void TestCurlTransport() {
   CHECK(busy.report.status == 503 && busy.report.transient && busy.report.retry_after_ms == 9000);
   curl.Mode("oldcurl");
   CHECK(Fetch(kFakeUrl, options).report.retry_after_ms == -1);
+  curl.Mode("olddump");
+  CHECK(Fetch(kFakeUrl, options).report.retry_after_ms == 12000);
+  curl.Mode("olddump2");
+  CHECK(Fetch(kFakeUrl, options).report.retry_after_ms == 5000);
+  curl.Mode("olddate");
+  CHECK(Fetch(kFakeUrl, options).report.retry_after_ms == -1);
+  curl.Body("not found page");
+  curl.Mode("errbody");
+  const Fetched missing = Fetch(kFakeUrl, options);
+  CHECK(missing.report.status == 404 && !missing.report.transient && missing.body.empty());
+  CHECK(missing.error.find("404") != std::string::npos);
+  const std::string large(size_t(200) << 10, 'x');
+  curl.Body(large);
+  curl.Mode("bigerr");
+  trg::HttpOptions capped = options;
+  capped.max_bytes = 100 << 10;
+  const Fetched busy_page = Fetch(kFakeUrl, capped);
+  CHECK(busy_page.report.status == 503 && busy_page.report.transient && busy_page.report.retry_after_ms == 7000);
+  CHECK(busy_page.body.empty() && busy_page.report.bytes == 0);
+  CHECK(busy_page.error.find("503") != std::string::npos);
+  curl.Mode("bigok");
+  const Fetched large_file = Fetch(kFakeUrl, options);
+  CHECK(large_file.error.empty() && large_file.body == large && large_file.report.status == 200);
+  curl.Mode("errcut");
+  const Fetched cut = Fetch(kFakeUrl, options);
+  CHECK(cut.report.status == 503 && cut.report.transient && !cut.report.interrupted);
+  CHECK(cut.error.find("503") != std::string::npos);
 
   curl.Body("hello");
   options.receive_timeout_ms = 20000;

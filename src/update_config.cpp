@@ -22,6 +22,7 @@ constexpr const char* kReleasesUrl =
 constexpr const char* kDownloadUrlPrefix =
     "https://github.com/saulob/iron-man-2-recompiled/releases/download/";
 
+#if defined(IM2_UPDATE_TEST_OVERRIDES)
 std::optional<std::string> Environment(const char* name) {
 #if defined(_WIN32)
   char* value = nullptr;
@@ -55,6 +56,7 @@ std::optional<std::string> TestVariable(const char* name) {
   }
   return Environment(name);
 }
+#endif
 
 }  // namespace
 
@@ -111,6 +113,7 @@ trg::update::UpdateConfig MakeUpdateConfig(const std::filesystem::path& install_
 
   config.log = [](std::string_view text) { REXLOG_INFO("Updater: {}", text); };
 
+#if defined(IM2_UPDATE_TEST_OVERRIDES)
   if (const std::optional<std::string> version = TestVariable("IM2_UPDATE_TEST_CURRENT_VERSION"); version) {
     config.current_version = *version;
     REXLOG_WARN("Updater test mode: reporting version {}", config.current_version);
@@ -121,6 +124,7 @@ trg::update::UpdateConfig MakeUpdateConfig(const std::filesystem::path& install_
   if (const std::optional<std::string> hash = TestVariable("IM2_UPDATE_TEST_ASSET_SHA256"); hash) {
     config.sha256_override = *hash;
   }
+#endif
   return config;
 }
 

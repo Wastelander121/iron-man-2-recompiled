@@ -56,13 +56,10 @@ package keeps the original menus and never forwards an exit request.
 - The request uses the same lifecycle as closing the window: graphics interrupts, guest threads, saves, achievements,
   shader and pipeline caches and audio follow the runtime's official shutdown path. The callback returns before the
   runtime stops the title.
-- A guest thread still running when the stop timeout ends is reported with a warning; development builds also log its
-  guest `lr`, `ctr`, `r1`, `r3` and `r31` (`[DEBUG_SAULO][Shutdown]`, patch 0232) to locate the loop it is in. The
-  thread is never forced to stop.
+- A guest thread still running when the stop timeout ends is reported with a warning; it is never forced to stop.
 - The D3D wait on the GPU's read pointer (`sub_82416DD8`) polls in guest code without a kernel call, so a stop request
-  never reached it: log 036 shows ThreadRender inside it (`lr=82416DE0`) for the whole timeout. The port hooks it and
-  delivers the stop request the way the runtime's own hooks do, so the thread leaves the wait at its next poll. Why the
-  read pointer stops advancing during shutdown is not proven.
+  never reached it. The port hooks it and delivers the stop request the way the runtime's own hooks do, so the thread
+  leaves the wait at its next poll.
 
 The only new text is the Exit Game label, in `localization/qol/strings.tsv` and `src/localization/qol_text.h`, in
 English, Brazilian Portuguese, French, German, Italian and Spanish.
@@ -75,24 +72,13 @@ rendered frame, so a higher rate draws new frames at the same game speed and nee
 
 The launcher's Gameplay page offers 30 FPS (Original), 60 FPS (Recommended, the default), 90, 120, 144, 165 and 240 FPS.
 `NormalizeFrameRate` in `src/frame_rate.h` is the one rule that reads the setting; any other value, including the
-removed Unlimited (`0`), is read as 60. Unlimited reached 300 to 680 FPS in light scenes and loading screens, where
-the log showed a game clock of 1.86 to 1.99, and nothing proves that rate range, so the choices stop at 240. The hook on the game's D3D flip callback sets the guest present interval: two vblanks at 30, one at
-60 and immediate above 60. At 90 to 240 the VdSwap hook waits for the next frame time with a high-resolution timer and
+removed Unlimited (`0`), is read as 60. The hook on the game's D3D flip callback sets the guest present interval: two
+vblanks at 30, one at 60 and immediate above 60. At 90 to 240 the VdSwap hook waits for the next frame time with a high-resolution timer and
 a short final spin, re-arming after a stall instead of catching up. Presentation still goes
 through the runtime's present thread, which shows only new frames and is limited by the monitor with VSync On.
 
 The frame timer (`sub_823B5318`) was run by the tests as recompiled code at 15 to 1000 FPS, with sub-millisecond and
-mixed intervals: game time equals real time, and an animation of a given length takes that long. The measured clock
-of log 036 was the sum of 1 / measured FPS per swap; the game swapped about 1.86 times per timer update in those
-windows, so that figure over-counted.
-
-Development builds hook the frame timer and log, every 10 seconds, under `[DEBUG_SAULO][FrameRate]`: the real and the
-guest seconds of the window, timer updates and swaps per second and per update, the presented FPS, the game speed (guest
-time over real time) split into the clock speed and the average, minimum and last time scale, the raw delta (real time
-between updates) with its average, minimum, maximum and jitter, the applied step (clock step times time scale), the 95th,
-99th and 99.9th percentile frame times with the 1% and 0.1% low FPS they give (nearest rank over the first 16384
-updates of the window) and late frames. Release builds do not. A game speed below 1 with a clock speed of 1 comes from the game's own time scale
-(scripted slow motion), not from the limiter.
+mixed intervals: game time equals real time, and an animation of a given length takes that long.
 
 The game's time-scale ramps from scripts that give a duration in frames keep that frame count, so they run shorter at
 higher rates; ramps given in seconds are converted with the measured rate.

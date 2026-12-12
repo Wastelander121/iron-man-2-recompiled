@@ -43,6 +43,8 @@ REQUIRED=(
   "$APP_ID.desktop"
   "usr/bin/$EXE"
   "usr/bin/$EXE.toml"
+  "usr/share/doc/$EXE/LICENSE"
+  "usr/share/doc/$EXE/README.txt"
   "usr/share/doc/$EXE/ReXGlue-LICENSE.txt"
   "usr/share/doc/$EXE/THIRD-PARTY-LICENSES.txt"
   "usr/share/doc/$EXE/THIRD-PARTY-LICENSES-LINUX.txt"
@@ -52,6 +54,7 @@ for lib in "${RUNTIME_LIBS[@]}"; do REQUIRED+=("usr/bin/$lib"); done
 for rel in "${REQUIRED[@]}"; do
   [ -f "$APPDIR/$rel" ] || problem "missing: $rel"
 done
+if grep -qsF "@VERSION@" "$APPDIR/usr/share/doc/$EXE/README.txt"; then problem "README.txt has no version"; fi
 # The execute bit means something only on a Linux file system.
 case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) CHECK_MODE=0 ;; *) CHECK_MODE=1 ;; esac
 if [ "$CHECK_MODE" = 1 ]; then
@@ -100,7 +103,7 @@ file_magic() {
 }
 
 ELF_FILES=()
-SCAN_ARGS=(-e DEBUG_SAULO)
+SCAN_ARGS=(-e DEBUG_SAULO -e 'Updater test mode')
 for path in "${FORBID_PATHS[@]+"${FORBID_PATHS[@]}"}"; do
   [ -n "$path" ] && SCAN_ARGS+=(-e "$path")
 done
@@ -128,6 +131,8 @@ while IFS= read -r -d '' item; do
     seen="$seen$found|"
     if [ "$found" = DEBUG_SAULO ]; then
       problem "temporary diagnostics (DEBUG_SAULO) in: $rel"
+    elif [ "$found" = 'Updater test mode' ]; then
+      problem "updater test overrides in: $rel"
     else
       problem "local path in file: $rel ($found)"
     fi

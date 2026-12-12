@@ -2,13 +2,9 @@
 // on the Direct3D 12 software adapter; no window or swap chain is created.
 
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <span>
 #include <sstream>
@@ -22,17 +18,12 @@
 #include <wrl/client.h>
 #endif
 
-#include <gpu/xenos/frame_capture.h>
-#include <gpu/xenos/frame_profile.h>
 #include <gpu/xenos/pipeline/shader/guest_pixel_grid.h>
 #include <gpu/xenos/host/present_policy.h>
 #include <rex/hash.h>
-#include <rex/setting.h>
 #include <rex/xenos/texture.h>
 
-#include "dev_gpu_diagnostics.h"
 #include "log_policy.h"
-#include "test_isolation.h"
 
 namespace {
 
@@ -96,183 +87,6 @@ void TestDownsamplePasses() {
   const std::string presenter = ReadSource("src/gpu/xenos/host/presenter.cpp");
   CHECK(presenter.find("NextDownsampleSize(size.first, output_width)") != std::string::npos);
   CHECK(presenter.find("if (!flow.effect_count) {") != std::string::npos);
-}
-
-void TestTimestampRing() {
-  using rex::gpu::ProfileSpan;
-  using rex::gpu::TimestampRing;
-  TimestampRing ring;
-  CHECK(ring.Close(ProfileSpan::kSubmission) == TimestampRing::kNone);
-  CHECK(ring.Open(ProfileSpan::kSubmission, 1) == 0);
-  CHECK(ring.Open(ProfileSpan::kSubmission, 1) == TimestampRing::kNone);
-  CHECK(ring.Open(ProfileSpan::kResolve, 1) == 1);
-  CHECK(ring.Close(ProfileSpan::kResolve) == 1);
-  CHECK(ring.Close(ProfileSpan::kResolve) == TimestampRing::kNone);
-  CHECK(ring.Close(ProfileSpan::kSubmission) == 0);
-  CHECK(ring.Open(ProfileSpan::kSubmission, 2) == 2);
-  CHECK(ring.Close(ProfileSpan::kSubmission) == 2);
-  // Every span kind has its own open slot, including the transfer and texture load spans.
-  CHECK(ring.Open(ProfileSpan::kTransfer, 2) == 3 && ring.Open(ProfileSpan::kTextureLoad, 2) == 4);
-  CHECK(ring.Close(ProfileSpan::kTextureLoad) == 4 && ring.Close(ProfileSpan::kTransfer) == 3);
-
-  std::vector<uint32_t> pairs;
-  ring.ForEachOf(2, [&](uint32_t pair) { pairs.push_back(pair); });
-  CHECK((pairs == std::vector<uint32_t>{4, 3, 2}));
-
-  pairs.clear();
-  const auto retire = [&](uint32_t pair, ProfileSpan) { pairs.push_back(pair); };
-  ring.Retire(0, retire);
-  CHECK(pairs.empty());
-  ring.Retire(1, retire);
-  CHECK((pairs == std::vector<uint32_t>{0, 1}));
-  pairs.clear();
-  ring.Retire(2, retire);
-  CHECK((pairs == std::vector<uint32_t>{2, 3, 4}));
-
-  ring.Reset();
-  uint32_t opened = 0;
-  while (ring.Open(ProfileSpan::kFxaa, 3) != TimestampRing::kNone && opened <= TimestampRing::kPairs) {
-    ring.Close(ProfileSpan::kFxaa);
-    ++opened;
-  }
-  CHECK(opened == TimestampRing::kPairs);
-  ring.Retire(3, [](uint32_t, ProfileSpan) {});
-  CHECK(ring.Open(ProfileSpan::kFxaa, 4) != TimestampRing::kNone);
-
-  // The backend's pattern over many wraps (log 039 had ~150 spans per frame): three submissions in flight, each
-  // resolving exactly its own closed pairs, and no pair reused before the submission that wrote it completed.
-  ring.Reset();
-  constexpr uint64_t kInFlight = 3;
-  constexpr ProfileSpan kSpans[] = {ProfileSpan::kResolve, ProfileSpan::kTransfer, ProfileSpan::kTextureLoad};
-  std::vector<uint64_t> pair_owner(TimestampRing::kPairs, 0);
-  bool reused_early = false, resolved_exactly = true, exhausted = false, recovered = true;
-  uint64_t completed = 0;
-  for (uint64_t submission = 1; submission <= 200; ++submission) {
-    std::vector<uint32_t> opened;
-    const auto open = [&](ProfileSpan span) {
-      const uint32_t pair = ring.Open(span, submission);
-      if (pair == TimestampRing::kNone) {
-        exhausted = true;
-        return;
-      }
-      reused_early = reused_early || pair_owner[pair] > completed;
-      pair_owner[pair] = submission;
-      opened.push_back(pair);
-    };
-    open(ProfileSpan::kSubmission);
-    for (int i = 0; i < 150; ++i) {
-      open(kSpans[i % 3]);
-      ring.Close(kSpans[i % 3]);
-    }
-    ring.Close(ProfileSpan::kSubmission);
-    std::vector<uint32_t> resolved;
-    ring.ForEachOf(submission, [&](uint32_t pair) { resolved.push_back(pair); });
-    std::sort(opened.begin(), opened.end());
-    std::sort(resolved.begin(), resolved.end());
-    resolved_exactly = resolved_exactly && resolved == opened;
-    if (submission > kInFlight) {
-      completed = submission - kInFlight;
-      ring.Retire(completed, [](uint32_t, ProfileSpan) {});
-    }
-  }
-  CHECK(!reused_early && resolved_exactly && !exhausted);
-  // With nothing retired the ring runs out, refuses further spans, and takes them again once a submission completes.
-  ring.Reset();
-  uint32_t taken = 0;
-  for (uint64_t submission = 1; submission <= 10; ++submission) {
-    for (int i = 0; i < 200; ++i) {
-      if (ring.Open(ProfileSpan::kTextureLoad, submission) != TimestampRing::kNone) {
-        ++taken;
-      }
-      ring.Close(ProfileSpan::kTextureLoad);
-    }
-  }
-  CHECK(taken == TimestampRing::kPairs);
-  CHECK(ring.Open(ProfileSpan::kTransfer, 11) == TimestampRing::kNone);
-  uint32_t retired = 0;
-  ring.Retire(1, [&](uint32_t, ProfileSpan) { ++retired; });
-  recovered = retired == 200 && ring.Open(ProfileSpan::kTransfer, 11) == 0;
-  CHECK(recovered);
-}
-
-void TestFrameProfile() {
-  using rex::gpu::FrameProfile;
-  using rex::gpu::ProfileCount;
-  using rex::gpu::ProfileSpan;
-  using rex::gpu::ProfileTime;
-  using std::chrono::milliseconds;
-
-  FrameProfile& profile = FrameProfile::Get();
-  rex::gpu::ProfileFrameState state;
-  state.render_width = 5120;
-  state.render_height = 2880;
-  const FrameProfile::Clock::time_point start = FrameProfile::Clock::now();
-
-  CHECK(!profile.enabled());
-  profile.Count(ProfileCount::kDraws, 999);
-  CHECK(!profile.EndFrame(start, state));
-
-  profile.SetEnabled(true);
-  CHECK(!profile.EndFrame(start, state));
-  std::optional<std::pair<std::string, std::string>> report;
-  int frames = 0;
-  while (!report && frames < 1000) {
-    ++frames;
-    profile.Count(ProfileCount::kDraws, 100);
-    profile.Time(ProfileTime::kGuestWait, milliseconds(5));
-    profile.Span(ProfileSpan::kSubmission, 40'000'000);
-    report = profile.EndFrame(start + frames * milliseconds(50), state);
-  }
-  CHECK(frames == 100);
-  CHECK(report.has_value());
-  if (report) {
-    CHECK(report->first.find("20.0 fps, frame 50.00 ms (longest 50.00)") != std::string::npos);
-    CHECK(report->first.find("GPU 40.00 ms (resolve n/a, transfers n/a, texture loads n/a, FXAA n/a)") !=
-          std::string::npos);
-    CHECK(report->first.find("CPU command thread 45.00 ms, game wait 5.00") != std::string::npos);
-    CHECK(report->second.find("per frame 100 draws") != std::string::npos);
-    CHECK(report->second.find("0.0 EDRAM transfers in 0.0 passes") != std::string::npos);
-    CHECK(report->second.find("0 unmeasured GPU spans") != std::string::npos);
-    CHECK(report->second.find("render 5120x2880 | video memory n/a") != std::string::npos);
-  }
-
-  // Transfers and texture loads reach the backend recorder only while the profile is on; resolve clears are timed
-  // with their resolve.
-  struct Recorded {
-    std::vector<std::pair<ProfileSpan, bool>> calls;
-  } recorded;
-  profile.SetSpanRecorder(
-      [](void* context, ProfileSpan span, bool begin) {
-        static_cast<Recorded*>(context)->calls.emplace_back(span, begin);
-      },
-      &recorded);
-  const std::array<std::vector<int>, 3> transfers = {std::vector<int>{1, 2}, std::vector<int>{3},
-                                                     std::vector<int>{4, 5, 6}};
-  int target = 0;
-  const std::array<int*, 3> targets = {&target, nullptr, &target};
-  CHECK(rex::gpu::CountProfiledTransfers(3, targets.data(), transfers.data(), false) == 5);
-  CHECK(rex::gpu::CountProfiledTransfers(3, targets.data(), transfers.data(), true) == 0);
-  {
-    const rex::gpu::ProfileTransfersScope none(0);
-    const rex::gpu::ProfileTransfersScope five(5);
-    const rex::gpu::ProfileSpanScope load(ProfileSpan::kTextureLoad);
-  }
-  CHECK((recorded.calls == std::vector<std::pair<ProfileSpan, bool>>{{ProfileSpan::kTransfer, true},
-                                                                     {ProfileSpan::kTextureLoad, true},
-                                                                     {ProfileSpan::kTextureLoad, false},
-                                                                     {ProfileSpan::kTransfer, false}}));
-  profile.SetEnabled(false);
-  recorded.calls.clear();
-  CHECK(rex::gpu::CountProfiledTransfers(3, targets.data(), transfers.data(), false) == 0);
-  {
-    const rex::gpu::ProfileTransfersScope off(5);
-  }
-  CHECK(recorded.calls.empty());
-  profile.SetSpanRecorder(nullptr, nullptr);
-  CHECK(!profile.EndFrame(start + milliseconds(60'000), state));
-
-  const std::string settings = ReadSource("src/gpu/xenos/xenos_settings.h");
-  CHECK(settings.find("REX_SETTING(bool, frame_profile, false,") != std::string::npos);
 }
 
 // The title's threads stop before the GPU detaches.
@@ -450,209 +264,30 @@ void TestGuestPixelGrid() {
 #endif
 }
 
-std::string ReadFile(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::binary);
-  std::ostringstream text;
-  text << file.rdbuf();
-  return text.str();
-}
+// The development-only frame profile, frame capture and automatic diagnostics are gone from the runtime and the host;
+// render target diagnostics stay an opt-in support setting.
+void TestTemporaryDiagnosticsRemoved() {
+  const std::string settings = ReadSource("src/gpu/xenos/xenos_settings.h");
+  CHECK(!settings.empty());
+  CHECK(settings.find("frame_profile") == std::string::npos);
+  CHECK(settings.find("frame_capture_directory") == std::string::npos);
+  CHECK(settings.find("render_target_diagnostics") != std::string::npos);
+  CHECK(ReadSource("src/gpu/xenos/frame_profile.h").empty());
+  CHECK(ReadSource("src/gpu/xenos/frame_capture.h").empty());
+  CHECK(ReadSource("src/gpu/xenos/pipeline/texture/invalid_fetch.h").empty());
+  CHECK(ReadSource("CMakeLists.txt").find("REX_DEV_DIAGNOSTICS") == std::string::npos);
+  CHECK(ReadSource("src/gpu/xenos/command_processor.cpp").find("FrameProfile") == std::string::npos);
 
-void TestFrameCaptureDds() {
-  rex::gpu::CaptureImage image;
-  image.dxgi_format = 24;  // DXGI_FORMAT_R10G10B10A2_UNORM
-  image.width = 3;
-  image.height = 2;
-  image.row_bytes = 12;
-  image.data.assign(24, 0x5A);
-  const std::vector<uint8_t> file = rex::gpu::EncodeCaptureDds(image);
-  CHECK(file.size() == 148 + 24);
-  uint32_t header[37] = {};
-  std::memcpy(header, file.data(), sizeof(header));
-  CHECK(header[0] == 0x20534444u && header[1] == 124 && header[3] == 2 && header[4] == 3 && header[5] == 12);
-  CHECK(header[19] == 32 && header[20] == 4 && header[21] == 0x30315844u && header[27] == 0x1000);
-  CHECK(header[32] == 24 && header[33] == 3 && header[35] == 1);
-  CHECK(file[148] == 0x5A && file.back() == 0x5A);
-}
+  CHECK(ReadRepoFile("cmake/Launcher.cmake").find("IM2_DEV_") == std::string::npos);
+  CHECK(ReadRepoFile("CMakeLists.txt").find("IM2_DEV_GPU_DIAGNOSTICS") == std::string::npos);
+  CHECK(ReadRepoFile("CMakeLists.txt").find("IM2_DEV_QOL_DIAGNOSTICS") == std::string::npos);
+  const std::string host = ReadRepoFile("src/launcher_host.cpp");
+  CHECK(!host.empty() && host.find("ApplyDevGpu") == std::string::npos);
+  CHECK(ReadRepoFile("src/dev_gpu_diagnostics.h").empty());
 
-// Runs a title frame with the given resolve count through the capture's frame accounting.
-void CaptureFrame(rex::gpu::FrameCapture& capture, const std::string& directory, uint32_t resolves) {
-  for (uint32_t i = 0; i < resolves; ++i) {
-    capture.Resolve(0x10000000u + i * 0x100000u, 0x100000u, "test");
-  }
-  capture.EndFrame(directory);
-}
-
-void TestFrameCaptureSelection() {
-  using rex::gpu::FrameCapture;
-  {
-    FrameCapture capture;
-    for (uint32_t frame = 0; frame < FrameCapture::kGameplayFrames + 10; ++frame) {
-      CaptureFrame(capture, {}, FrameCapture::kGameplayResolves);
-      CHECK(!capture.capturing());
-    }
-  }
-
-  iron_man_2::test_isolation::IsolatedTempDir temp("im2_frame_capture");
-  CHECK(temp.ok());
-  if (!temp.ok()) {
-    return;
-  }
-  const std::filesystem::path directory = temp.Child("iron_man_2_001_captures");
-  const std::u8string directory_u8 = directory.u8string();
-  const std::string directory_text(reinterpret_cast<const char*>(directory_u8.data()), directory_u8.size());
-  {
-    FrameCapture capture;
-    // Menus resolve less; a short drop restarts the gameplay streak.
-    for (uint32_t frame = 0; frame < FrameCapture::kGameplayFrames - 1; ++frame) {
-      CaptureFrame(capture, directory_text, FrameCapture::kGameplayResolves);
-    }
-    CaptureFrame(capture, directory_text, FrameCapture::kGameplayResolves - 1);
-    for (uint32_t frame = 0; frame < FrameCapture::kGameplayFrames - 1; ++frame) {
-      CaptureFrame(capture, directory_text, FrameCapture::kGameplayResolves);
-      CHECK(!capture.capturing());
-    }
-    CaptureFrame(capture, directory_text, FrameCapture::kGameplayResolves);
-    CHECK(capture.capturing());
-    const uint64_t first_frame = capture.frame();
-
-    // Three band resolves into one 1280x720 texture, then a later resolve elsewhere.
-    capture.Draw(0x1111, 0x2222, true);
-    capture.Resolve(0x00A00000u, 0x00140000u, "band 0");
-    capture.Resolve(0x00B40000u, 0x00140000u, "band 1");
-    CHECK(capture.LastResolveOf(0x00A00000u, 0x00384000u) == 2);
-    capture.Resolve(0x00C80000u, 0x00104000u, "band 2");
-    capture.Resolve(0x01000000u, 0x00040000u, "bloom");
-    CHECK(capture.LastResolveOf(0x00A00000u, 0x00384000u) == 3);
-    CHECK(capture.LastResolveOf(0x01000000u, 0x1000u) == 4);
-    CHECK(capture.LastResolveOf(0x02000000u, 0x1000u) == 0);
-    const int texture = 0;
-    CHECK(capture.AdmitTexture(&texture, 3));
-    CHECK(!capture.AdmitTexture(&texture, 3));
-    CHECK(capture.AdmitTexture(&texture, 4));
-    CHECK(!capture.AdmitTexture(&texture, 0));
-    CHECK(capture.DrawText() == "draw 1 vs 0000000000001111 ps 0000000000002222");
-
-    CHECK(!capture.Reserve("huge", FrameCapture::kMaxImageBytes + 1));
-    const auto name = capture.Reserve("swap", 24);
-    CHECK(name && *name == "f" + std::to_string(first_frame) + "_001_swap.dds");
-    for (uint32_t i = 1; i < FrameCapture::kMaxImagesPerFrame; ++i) {
-      CHECK(capture.Reserve("t", 1).has_value());
-    }
-    CHECK(!capture.Reserve("over", 1));
-    if (name) {
-      rex::gpu::CaptureImage image;
-      image.file_name = *name;
-      image.dxgi_format = 28;
-      image.width = 2;
-      image.height = 3;
-      image.row_bytes = 8;
-      image.data.assign(24, 0x7F);
-      capture.Write("swap metadata", std::move(image));
-    }
-    capture.RequestPresenterCapture("presented");
-    const auto request = capture.TakePresenterRequest();
-    CHECK(request && request->first == first_frame && request->second == "presented");
-    CHECK(!capture.TakePresenterRequest());
-    CaptureFrame(capture, directory_text, FrameCapture::kGameplayResolves);
-    CHECK(!capture.capturing());
-
-    // Later captures wait kFramesBetweenCaptures frames and stop after kMaxFrames.
-    uint32_t captures = 1;
-    for (uint32_t frame = 0; frame < FrameCapture::kFramesBetweenCaptures * 4; ++frame) {
-      CaptureFrame(capture, directory_text, FrameCapture::kGameplayResolves);
-      if (capture.capturing()) {
-        ++captures;
-        CHECK(capture.frame() - first_frame >= FrameCapture::kFramesBetweenCaptures);
-      }
-    }
-    CHECK(captures == FrameCapture::kMaxFrames);
-    capture.Stop();
-  }
-
-  const std::string index = ReadFile(directory / "index.txt");
-  CHECK(index.find(" begin: capture 1 of 3, 600 gameplay frames in a row") != std::string::npos);
-  CHECK(index.find(" resolve #3 band 2 | after draw 1 vs 0000000000001111 ps 0000000000002222") != std::string::npos);
-  CHECK(index.find("_001_swap.dds | swap metadata\n") != std::string::npos);
-  CHECK(index.find(" skipped over (0.0 MB): capture limit") != std::string::npos);
-  CHECK(index.find(" end: 1 draws (1 per sample), 20 resolves, 64 images") != std::string::npos);
-  std::filesystem::path dds;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() == ".dds") {
-      dds = entry.path();
-    }
-  }
-  const std::string dds_file = ReadFile(dds);
-  CHECK(dds_file.size() == 148 + 24 && dds_file.compare(0, 4, "DDS ") == 0);
-  CHECK(temp.Cleanup());
-}
-
-struct TestXenosSettings : rex::SettingOwner {
-  REX_SETTING(bool, frame_profile, false, "test");
-  REX_SETTING(bool, render_target_diagnostics, false, "test");
-  REX_SETTING(std::string, frame_capture_directory, "", "test");
-  TestXenosSettings() : rex::SettingOwner("gpu.xenos") {}
-};
-
-void TestAutoDevGpuDiagnostics() {
-  // Dev builds enable auto-diagnostics; Release builds do not.
-  CHECK(iron_man_2::kAutoDevGpuDiagnostics);
-  rex::SettingsRegistry& registry = rex::GetSettingsRegistry();
-  {
-    CHECK(!iron_man_2::ApplyDevGpuDiagnostics(registry, false));
-    TestXenosSettings xenos;
-    CHECK(registry.Register(xenos).has_value());
-    CHECK(!xenos.frame_profile.Get());
-    CHECK(!xenos.render_target_diagnostics.Get());
-    registry.Unregister(xenos);
-  }
-  {
-    CHECK(iron_man_2::ApplyDevGpuDiagnostics(registry, true));
-    TestXenosSettings xenos;
-    CHECK(registry.Register(xenos).has_value());
-    CHECK(xenos.frame_profile.Get());
-    CHECK(xenos.render_target_diagnostics.Get());
-    CHECK(xenos.frame_profile.GetLayer() == rex::SettingLayer::kTitle);
-    CHECK(xenos.render_target_diagnostics.GetLayer() == rex::SettingLayer::kTitle);
-    registry.Unregister(xenos);
-  }
-
-  // Frame captures go next to the session log; nothing is captured without a log.
-  const std::filesystem::path log_file = std::filesystem::path("logs") / "iron_man_2_010.log";
-  CHECK(iron_man_2::DevGpuCaptureDirectory(log_file) == std::filesystem::path("logs") / "iron_man_2_010_captures");
-  CHECK(iron_man_2::DevGpuCaptureDirectory({}).empty());
-  CHECK(!iron_man_2::ApplyDevGpuCaptureDirectory(registry, log_file, false));
-  CHECK(!iron_man_2::ApplyDevGpuCaptureDirectory(registry, {}, true));
-  {
-    CHECK(iron_man_2::ApplyDevGpuCaptureDirectory(registry, log_file, true));
-    TestXenosSettings xenos;
-    CHECK(registry.Register(xenos).has_value());
-    CHECK(std::filesystem::path(xenos.frame_capture_directory.Get()) ==
-          std::filesystem::path("logs") / "iron_man_2_010_captures");
-    CHECK(xenos.frame_capture_directory.GetLayer() == rex::SettingLayer::kTitle);
-    registry.Unregister(xenos);
-  }
-
-  // Minimal log policy keeps both diagnostic prefixes.
-  CHECK(iron_man_2::KeepWithoutDetailedLogging(iron_man_2::LogSeverity::kInfo,
-                                               "Frame profile: 60.0 fps, frame 16.67 ms"));
+  CHECK(!iron_man_2::KeepWithoutDetailedLogging(iron_man_2::LogSeverity::kInfo, "Frame profile: 60.0 fps"));
   CHECK(iron_man_2::KeepWithoutDetailedLogging(iron_man_2::LogSeverity::kInfo,
                                                "Render target diagnostics: created 1280x720"));
-
-  // CMake gates the macro off in Release; launcher_host applies it in OnConfigure (initial launch and relaunch).
-  const std::string launcher_cmake = ReadRepoFile("cmake/Launcher.cmake");
-  CHECK(launcher_cmake.find("$<$<NOT:$<CONFIG:Release>>:IM2_DEV_GPU_DIAGNOSTICS=1>") != std::string::npos);
-  const std::string host = ReadRepoFile("src/launcher_host.cpp");
-  const size_t on_configure = host.find("OnConfigure(rex::SettingsRegistry& registry)");
-  const size_t apply_call = host.find("ApplyDevGpuDiagnostics(registry);", on_configure);
-  CHECK(on_configure != std::string::npos && apply_call != std::string::npos);
-  const size_t attach_log = host.find("AttachLog(user_root);", on_configure);
-  const size_t capture_call = host.find("ApplyDevGpuCaptureDirectory(registry, ActiveLogFile());", on_configure);
-  CHECK(attach_log != std::string::npos && capture_call != std::string::npos && attach_log < capture_call);
-  // Player settings.cpp never persists these temporary diagnostic keys.
-  const std::string settings_cpp = ReadRepoFile("src/settings.cpp");
-  CHECK(settings_cpp.find("frame_profile") == std::string::npos);
-  CHECK(settings_cpp.find("render_target_diagnostics") == std::string::npos);
-  CHECK(settings_cpp.find("frame_capture_directory") == std::string::npos);
 }
 
 #ifdef _WIN32
@@ -917,14 +552,10 @@ void TestSyntheticImage() {
 
 int main() {
   TestDownsamplePasses();
-  TestTimestampRing();
-  TestFrameProfile();
   TestShutdownOrder();
   TestTextureMipLayoutAndIndexBufferMemo();
-  TestAutoDevGpuDiagnostics();
+  TestTemporaryDiagnosticsRemoved();
   TestGuestPixelGrid();
-  TestFrameCaptureDds();
-  TestFrameCaptureSelection();
 #ifdef _WIN32
   TestSyntheticImage();
 #endif

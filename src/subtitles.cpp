@@ -25,12 +25,6 @@ bool PreferenceLoadMatches(const uint8_t* base) {
   static const bool matches = MatchesFingerprint(kSubtitlePreferenceFingerprint, [base](uint32_t address) {
     return rex::memory::load_and_swap<uint32_t>(const_cast<uint8_t*>(base) + address);
   });
-  static std::atomic<bool> logged{false};
-  if (matches && !logged.exchange(true)) {
-#ifdef IM2_DEV_QOL_DIAGNOSTICS
-    REXLOG_INFO("[DEBUG_SAULO][QoL] Subtitles preference hook installed");
-#endif
-  }
   if (!matches && !g_warned.exchange(true)) {
     REXLOG_WARN("Subtitles: the preference loader does not match this build; the game keeps its own value");
   }

@@ -34,7 +34,6 @@
 #include <rex/gpu/overlay_pacing.h>
 
 #include "aspect_ratio.h"
-#include "frame_pacing_stats.h"
 #include "frame_rate.h"
 #include "setting_migration.h"
 #include "log_policy.h"
@@ -807,56 +806,6 @@ void TestFrameRatePolicy() {
     EXPECT(std::abs(frames - 90) <= 2);
   }
 
-  // Development telemetry: steady frames, a dropped slot, Unlimited and scripted slow motion against a slow clock.
-  {
-    FramePacingStats stats;
-    for (int i = 0; i < 600; ++i) stats.Add(1.0 / 60.0, 1.0 / 60.0, 1.0, 1.0 / 60.0);
-    const FramePacingSummary steady = stats.Take();
-    EXPECT(steady.frames == 600 && std::abs(steady.update_hz() - 60.0) < 1e-6);
-    EXPECT(steady.late == 0 && steady.jitter_ms < 1e-6 && std::abs(steady.game_speed() - 1.0) < 1e-9);
-    EXPECT(stats.Take().frames == 0);
-    for (int i = 0; i < 100; ++i) stats.Add(i % 10 == 9 ? 3.0 / 144.0 : 1.0 / 144.0, 1.0 / 144.0, 1.0, 1.0 / 144.0);
-    const FramePacingSummary dropped = stats.Take();
-    EXPECT(dropped.late == 10 && dropped.max_ms > 20.0 && dropped.jitter_ms > 1.0);
-    for (int i = 0; i < 100; ++i) stats.Add(0.002 + 0.001 * (i % 3), 0.002 + 0.001 * (i % 3), 1.0, 0.0);
-    const FramePacingSummary unlimited = stats.Take();
-    EXPECT(unlimited.late == 0 && std::abs(unlimited.game_speed() - 1.0) < 1e-9);
-    // 120 FPS with a script time scale of 0.5 for a third of the frames: the clock keeps real time.
-    for (int i = 0; i < 1200; ++i) stats.Add(1.0 / 120.0, 1.0 / 120.0, i < 400 ? 0.5 : 1.0, 1.0 / 120.0);
-    const FramePacingSummary slow_motion = stats.Take();
-    EXPECT(std::abs(slow_motion.clock_speed() - 1.0) < 1e-9 && std::abs(slow_motion.game_speed() - 5.0 / 6.0) < 1e-9);
-    EXPECT(std::abs(slow_motion.average_time_scale() - 5.0 / 6.0) < 1e-9 && slow_motion.min_time_scale == 0.5);
-    // A clock that advances less than real time is a slow game, whatever the time scale.
-    for (int i = 0; i < 100; ++i) stats.Add(1.0 / 60.0, 1.0 / 120.0, 1.0, 1.0 / 60.0);
-    const FramePacingSummary slow_clock = stats.Take();
-    EXPECT(std::abs(slow_clock.clock_speed() - 0.5) < 1e-9 && slow_clock.average_time_scale() == 1.0);
-    stats.Add(0.0, 1.0, 1.0, 1.0);
-    stats.Add(-1.0, 1.0, 1.0, 1.0);
-    EXPECT(stats.Take().frames == 0);
-    // Log 036: about 1.86 swaps for every timer update. Counting the clock per swap read 1.856; per update it is 1.0.
-    for (int i = 0; i < 2190; ++i) stats.Add(1.0 / 219.0, 1.0 / 219.0, 1.0, 0.0);
-    const FramePacingSummary doubled = stats.Take(4066);
-    EXPECT(std::abs(doubled.game_speed() - 1.0) < 1e-9 && std::abs(doubled.swaps_per_update() - 1.856) < 1e-3);
-    EXPECT(std::abs(doubled.applied_ms() - 1000.0 / 219.0) < 1e-6 && std::abs(doubled.swap_hz() - 406.6) < 0.5);
-    // Nearest-rank percentiles and lows: 989 frames of 10 ms, 9 of 20 ms and two of 50 ms, in any order.
-    for (int i = 0; i < 1000; ++i) {
-      stats.Add(i % 100 == 7 && i < 900 ? 0.020 : i == 950 || i == 960 ? 0.050 : 0.010, 0.01, 1.0, 0.0);
-    }
-    const FramePacingSummary tail = stats.Take();
-    EXPECT(tail.frames == 1000 && std::abs(tail.p95_ms - 10.0) < 1e-4 && std::abs(tail.p99_ms - 20.0) < 1e-4);
-    EXPECT(std::abs(tail.p999_ms - 50.0) < 1e-4 && std::abs(tail.low_1_fps() - 50.0) < 1e-3 &&
-           std::abs(tail.low_01_fps() - 20.0) < 1e-3);
-    const FramePacingSummary empty = stats.Take();
-    EXPECT(empty.p95_ms == 0.0 && empty.p999_ms == 0.0 && empty.low_1_fps() == 0.0 && empty.low_01_fps() == 0.0);
-    // A window longer than the sample bound keeps the percentiles of its first frames and counts every frame.
-    for (size_t i = 0; i < FramePacingStats::kMaxSamples + 100; ++i) {
-      stats.Add(i < FramePacingStats::kMaxSamples ? 0.004 : 0.5, 0.004, 1.0, 0.0);
-    }
-    const FramePacingSummary bounded = stats.Take();
-    EXPECT(bounded.frames == FramePacingStats::kMaxSamples + 100 && std::abs(bounded.p999_ms - 4.0) < 1e-4 &&
-           bounded.max_ms == 500.0);
-  }
-
   const std::filesystem::path src = std::filesystem::path(IM2_REPO_ROOT) / "src";
   const std::string host = ReadText(src / "window_host.cpp");
   const size_t pace = host.find("iron_man_2::PaceGuestFrame();");
@@ -875,10 +824,7 @@ void TestFrameRatePolicy() {
   EXPECT(pages.find("kFrameRateSetting", display) > gameplay);
   EXPECT(Count(pages, "kFrameRateSetting") == 1);
   const std::string host_text = ReadText(src / "window_host.cpp");
-  EXPECT(Has(host_text, "constexpr double kFrameTelemetrySeconds = 10.0;"));
-  const size_t timer_hook = host_text.find("REX_HOOK_RAW(sub_823B5318)");
-  EXPECT(timer_hook != std::string::npos && host_text.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", timer_hook) != std::string::npos &&
-         host_text.rfind("#endif", timer_hook) < host_text.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", timer_hook));
+  EXPECT(!Has(host_text, "sub_823B5318") && !Has(host_text, "Telemetry"));
   EXPECT(Has(rate, "REX_HOOK_RAW(sub_82416DD8)") && Has(rate, "throw rex::ThreadStop{};"));
   EXPECT(!IsWindowSetting(WindowSettingKeys(), kFrameRateSetting));
   const std::string launcher_cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "cmake/Launcher.cmake");
@@ -890,7 +836,6 @@ void TestFrameRatePolicy() {
   const std::string poll_body = rate.substr(poll_hook, rate.find("\n}", poll_hook) - poll_hook);
   EXPECT(poll_hook != std::string::npos && Count(poll_body, ";") == 2 && Has(poll_body, "__imp__sub_82416DD8(ctx, base);"));
   EXPECT(!std::filesystem::exists(src / "gpu_wait.cpp") && !Has(host_text, "GpuWait"));
-  EXPECT(Has(host_text, "1% low {:.1f} FPS, 0.1% low {:.1f} FPS"));
   EXPECT(Has(launcher_cmake, "iron_man_2_common_core iron_man_2_frame_rate"));
   EXPECT(!Has(launcher_cmake, "src/frame_rate.cpp"));
   // launcher_host.cpp -> AttachWindowHost pulls window_host.o, whose VdSwap hook pulls frame_rate.o from the archive.
@@ -899,31 +844,19 @@ void TestFrameRatePolicy() {
              "target_link_libraries(iron_man_2 PRIVATE iron_man_2_host_source iron_man_2_launcher)"));
 }
 
-// DEBUG_SAULO: the flight telemetry hooks exist only in development builds, run the real step once and restore the
-// step's registers after reading the physics entity.
-void TestFlightTelemetryHooks() {
+// The development-only frame rate and flight telemetry and its build switch are gone.
+void TestTemporaryTelemetryRemoved() {
   const std::filesystem::path root(IM2_REPO_ROOT);
-  const std::string hooks = ReadText(root / "src/flight_telemetry.cpp");
-  const std::string cmake = ReadText(root / "CMakeLists.txt");
-  for (const char* function : {"sub_823CE9F8", "sub_823D23C0"}) {
-    const std::string hook = std::string("REX_HOOK_RAW(") + function + ") {";
-    const size_t start = hooks.find(hook);
-    const size_t end = hooks.find("\n}\n", start);
-    EXPECT(Count(hooks, hook) == 1 && start != std::string::npos && end != std::string::npos);
-    if (start != std::string::npos && end != std::string::npos) {
-      EXPECT(Count(hooks.substr(start, end - start), std::string("__imp__") + function + "(ctx, base);") == 1);
-      EXPECT(hooks.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", start) != std::string::npos &&
-             (hooks.rfind("#endif", start) == std::string::npos ||
-              hooks.rfind("#endif", start) < hooks.rfind("#ifdef IM2_DEV_QOL_DIAGNOSTICS", start)));
-    }
+  for (const char* file : {"src/flight_telemetry.cpp", "src/flight_telemetry.h", "src/frame_pacing_stats.h"}) {
+    EXPECT(!std::filesystem::exists(root / file));
   }
-  EXPECT(Has(hooks, "const PPCContext saved = ctx;") && Has(hooks, "ctx = saved;"));
-  EXPECT(!Has(hooks, "store_and_swap") && !Has(hooks, "StoreFloat") && !Has(hooks, "Store32"));
-  EXPECT(Has(cmake, "add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp "
-                    "src/flight_telemetry.cpp)"));
-  EXPECT(Has(cmake, "target_compile_definitions(iron_man_2_gameplay_qol PRIVATE\n"
-                    "    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_QOL_DIAGNOSTICS=1>)"));
-  EXPECT(Has(ReadText(root / "src/launcher_host.cpp"), "    LogFlightTelemetryState();\n    LogUltrawideDiagnosticsState();"));
+  const std::string cmake = ReadText(root / "CMakeLists.txt");
+  EXPECT(Has(cmake, "add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp)"));
+  EXPECT(!Has(cmake, "IM2_DEV_QOL_DIAGNOSTICS") && !Has(ReadText(root / "cmake/Launcher.cmake"), "IM2_DEV_"));
+  for (const char* file : {"src/gameplay_qol.cpp", "src/subtitles.cpp", "src/launcher_host.cpp", "src/window_host.cpp"}) {
+    const std::string text = ReadText(root / file);
+    EXPECT(!text.empty() && !Has(text, "IM2_DEV_QOL_DIAGNOSTICS") && !Has(text, "DEBUG_" "SAULO"));
+  }
   EXPECT(Has(cmake, "iron_man_2_guest_timing_fixture_tests iron_man_2_flight_fixture_tests"));
 }
 
@@ -945,9 +878,9 @@ int main() {
                           {"render target ClearCache unreachable", TestClearCacheUnreachable},
                           {"patch series", TestPatchSeries},
                           {"overlay-only present pacing policy and rexgpu API", TestOverlayPacingPolicy},
-                          {"frame rate selector, host limiter and pacing telemetry", TestFrameRatePolicy},
+                          {"frame rate selector and host limiter", TestFrameRatePolicy},
                           {"True Ultrawide diagnostics off by default and read-only", TestUltrawideDiagnostics},
-                          {"flight telemetry hooks are development-only", TestFlightTelemetryHooks}};
+                          {"temporary frame and flight telemetry removed", TestTemporaryTelemetryRemoved}};
   for (const Group& group : groups) {
     const int failures_before = g_failures;
     const int checks_before = g_checks;

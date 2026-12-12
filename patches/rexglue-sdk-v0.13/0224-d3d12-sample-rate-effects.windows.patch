@@ -1,22 +1,8 @@
 Direct3D 12 sets the per-sample shading bit of 0223.
 
-With host render targets and a scaled draw resolution, a draw into a 4x MSAA surface gets pixel.sample_rate; the frame
-capture counts those draws. Pair of the Vulkan 0225 (Windows) and 0226 (Linux).
+With host render targets and a scaled draw resolution, a draw into a 4x MSAA surface gets pixel.sample_rate.
+Pair of the Vulkan 0225 (Windows) and 0226 (Linux).
 
-diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
-index 44d99c1..4d64bf7 100644
---- a/src/gpu/xenos/d3d12/command_processor.cpp
-+++ b/src/gpu/xenos/d3d12/command_processor.cpp
-@@ -2443,7 +2443,8 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
-   }
- 
-   FrameCapture::Get().Draw(vertex_shader->GetUcodeDataHash(),
--                           pixel_shader != nullptr ? pixel_shader->GetUcodeDataHash() : 0);
-+                           pixel_shader != nullptr ? pixel_shader->GetUcodeDataHash() : 0,
-+                           pixel_shader_modification.pixel.sample_rate != 0);
- 
-   // Updating textures may bind pipelines.
-   u32 used_texture_mask =
 diff --git a/src/gpu/xenos/d3d12/pipeline_cache.cpp b/src/gpu/xenos/d3d12/pipeline_cache.cpp
 index 44579ff..7335e09 100644
 --- a/src/gpu/xenos/d3d12/pipeline_cache.cpp

@@ -15,7 +15,7 @@
 #include <functional>
 #include <vector>
 
-#include "flight_telemetry.h"
+#include "frame_rate.h"
 #include "guest_fixture.h"
 
 #include "__restfpr_24.inc"
@@ -57,6 +57,26 @@ void Expect(bool ok, const char* expr, int line) {
   }
 }
 #define EXPECT(cond) Expect(static_cast<bool>(cond), #cond, __LINE__)
+
+// The hover component's layout as sub_823CE9F8 reads it: component+84 -> +4 is its data, +8 bit 31 marks it active.
+constexpr u32 kComponentDataHolder = 84;
+constexpr u32 kComponentDataPointer = 4;
+constexpr u32 kComponentFlags = 8;
+constexpr u32 kComponentActive = 0x80000000u;
+constexpr u32 kHoverModeFlags = 68;
+constexpr u32 kHoverModeUp = 0x40000000u;
+constexpr u32 kHoverModeDown = 0x20000000u;
+constexpr u32 kHoverVelocityY = 20;
+constexpr u32 kEntityVelocitySlot = 148;
+
+constexpr std::array<GuestWord, 6> kHoverStepFingerprint = {{
+    {0x823CE9F8, 0x7D8802A6},  // mflr r12
+    {0x823CEA0C, 0x81630054},  // lwz r11,84(r3)
+    {0x823CEA14, 0xFF000890},  // fmr f24,f1
+    {0x823CEA18, 0x83EB0004},  // lwz r31,4(r11)
+    {0x823CEA3C, 0x814B0094},  // lwz r10,148(r11)
+    {0x823CED74, 0xD15F0014},  // stfs f10,20(r31)
+}};
 
 constexpr u32 kComponent = kHeap + 0x100;
 constexpr u32 kHolder = kHeap + 0x200;
@@ -268,7 +288,6 @@ constexpr int kRates[] = {30, 60, 90, 120, 144, 165, 240};
 
 void TestImage(GuestMemory& memory) {
   EXPECT(MatchesFingerprint(kHoverStepFingerprint, [&](u32 address) { return memory.Load32(address); }));
-  EXPECT(MatchesFingerprint(kFlightStepFingerprint, [&](u32 address) { return memory.Load32(address); }));
 }
 
 void TestCommandPath(GuestMemory& memory) {
@@ -364,50 +383,6 @@ void TestDetectsPerFrameDisplacement(GuestMemory& memory) {
   }
 }
 
-void TestTelemetryAggregation() {
-  for (const int rate : {30, 240}) {
-    FlightTelemetry telemetry;
-    std::optional<FlightTelemetrySummary> summary;
-    const double dt = 1.0 / rate;
-    for (int frame = 0; !summary; ++frame) {
-      FlightStepSample sample;
-      sample.mode = FlightMode::kFlight;
-      sample.input = VerticalInput::kUp;
-      sample.dt = dt;
-      sample.wall_seconds = frame * dt;
-      sample.altitude = float(8.0 * frame * dt);
-      sample.vertical_velocity = 8.0f;
-      summary = telemetry.Add(sample);
-    }
-    const VerticalBucket& up = summary->modes[size_t(FlightMode::kFlight)].inputs[size_t(VerticalInput::kUp)];
-    EXPECT(Near(up.climb / up.span_dt, 8.0, 0.01));
-    EXPECT(Near(up.climb / up.velocity_integral, 1.0, 0.01));
-    EXPECT(Near(summary->modes[size_t(FlightMode::kFlight)].dt_sum / summary->real_seconds, 1.0, 0.01));
-    const auto lines = FormatFlightTelemetry(*summary);
-    EXPECT(lines[size_t(FlightMode::kHover)].empty());
-    EXPECT(lines[size_t(FlightMode::kFlight)].starts_with("[DEBUG_SAULO][Flight] flight | real 10.0"));
-  }
-  FlightTelemetry telemetry;
-  FlightStepSample sample;
-  sample.altitude = 0.0f;
-  sample.wall_seconds = 0.0;
-  EXPECT(!telemetry.Add(sample));
-  sample.altitude = 100.0f;
-  sample.wall_seconds = 2.0;
-  EXPECT(!telemetry.Add(sample));
-  sample.mode = FlightMode::kFlight;
-  sample.wall_seconds = 10.0;
-  const auto summary = telemetry.Add(sample);
-  EXPECT(summary && summary->modes[0].inputs[size_t(VerticalInput::kNone)].spans == 0);
-  EXPECT(summary && summary->transitions == 1);
-  EXPECT(HoverVerticalInput(kHoverModeUp) == VerticalInput::kUp);
-  EXPECT(HoverVerticalInput(kHoverModeDown) == VerticalInput::kDown);
-  EXPECT(HoverVerticalInput(kHoverModeOverride | kHoverModeUp) == VerticalInput::kNone);
-  EXPECT(FlightVerticalInput(-1.0f) == VerticalInput::kDown);
-  EXPECT(FlightVerticalInput(0.0f) == VerticalInput::kNone);
-  EXPECT(sizeof(FlightTelemetry) < 1024);
-}
-
 }  // namespace
 
 int main() {
@@ -428,12 +403,11 @@ int main() {
     void (*run)(GuestMemory&);
   };
   const Group groups[] = {
-      {"hover and flight step fingerprints match the image", TestImage},
+      {"hover step fingerprint matches the image", TestImage},
       {"recompiled hover step commands its climb through the entity", TestCommandPath},
       {"recompiled hover climb at 30-240 FPS and 70-160 FPS", TestRisePerRate},
       {"recompiled hover stop, hold and up/hold/down transitions per rate", TestStopHoldAndTransitions},
       {"per-frame displacement is detected", TestDetectsPerFrameDisplacement},
-      {"flight telemetry aggregation", [](GuestMemory&) { TestTelemetryAggregation(); }},
   };
   for (const Group& group : groups) {
     const int failures_before = g_failures;

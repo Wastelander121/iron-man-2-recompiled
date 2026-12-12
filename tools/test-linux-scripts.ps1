@@ -12,8 +12,10 @@ function Get-LinuxRuntimeFixtureFiles([string]$Root) {
     $baselineText = [IO.File]::ReadAllText((Join-Path $Root "patches\$stack\baseline.env"))
     $value = { param($key) ($baselineText -split "`r?`n" | Where-Object { $_ -like "$key=*" } | Select-Object -First 1) -replace "^$key=", '' }
     $libs = New-Object System.Collections.Generic.List[string]
+    $omits = @((& $value 'SDK_RELEASE_OMITS') -split ',')
     foreach ($module in (& $value 'SDK_LINUX_MODULES') -split ',') {
         foreach ($suffix in '', 'rd') {
+            if ($suffix -eq '' -and $omits -contains $module) { continue }
             $libs.Add($(if ($module -eq 'SDL3') { "lib/libSDL3$suffix.so.0" } else { "lib/lib$module$suffix.so" }))
         }
     }
@@ -61,7 +63,9 @@ function Test-LinuxRuntimeScripts {
         & $expect ($releaseNames -contains 'libSDL3.so.0' -and $releaseNames -contains 'librexgpu-xenos-vulkan.so' -and $releaseNames -contains 'librexbase.so') 'the Release layout holds the modules, the Vulkan plugin and SDL3 under its soname'
         & $expect (-not ($releaseNames | Where-Object { $_ -like '*rd.so*' -or $_ -eq 'librexruntime.so' -or $_ -eq 'librexgpu-xenos.so' })) 'the Release layout has no debug or monolithic names'
         $rd = Invoke-Captured $bash @('-c', ". '$selector' && rexglue_staged_names '$baselinePath' RelWithDebInfo") $Root 30
-        & $expect (@($rd.Output -split "`r?`n" | Where-Object { $_ -like '*rd.so*' }).Count -eq $releaseNames.Count) 'RelWithDebInfo stages the rd variant of every module'
+        $omitted = @(([IO.File]::ReadAllText((Join-Path $Root "patches\$($fixture.Stack)\baseline.env")) -split "`r?`n" |
+            Where-Object { $_ -like 'SDK_RELEASE_OMITS=*' } | Select-Object -First 1) -replace '^SDK_RELEASE_OMITS=', '' -split ',' | Where-Object { $_ })
+        & $expect (@($rd.Output -split "`r?`n" | Where-Object { $_ -like '*rd.so*' }).Count -eq ($releaseNames.Count + $omitted.Count)) 'RelWithDebInfo stages the rd variant of every module, the Release-omitted ones included'
 
         # --list: the Linux patches in order, the fingerprint last.
         $list = & $sh @('--list')
@@ -157,4 +161,112 @@ function Test-LinuxRuntimeScripts {
         $env:PATH = $savedPath
         Remove-OwnScratch $scratch 'im2-linuxrt-'
     }
+}
+
+# Checks the Linux build and test scripts without building anything.
+function Test-LinuxBuildScripts {
+    $bash = Get-ProjectBash
+    if (-not $bash) { throw 'BLOCKED_BY_ENVIRONMENT: no POSIX shell (Git for Windows bash) was found; the WSL launcher is never used.' }
+    $script:linuxChecks = 0
+    $expect = {
+        param([bool]$Condition, [string]$What)
+        $script:linuxChecks++
+        if (-not $Condition) { throw "Linux build script fixture failed: $What" }
+    }
+    $scripts = @{}
+    foreach ($name in 'build.sh', 'test.sh', 'check-guest-code.sh', 'setup-linux-build-env.sh') {
+        $scripts[$name] = ConvertTo-PosixArgument (Join-Path $Root "tools\$name")
+        $syntax = Invoke-Captured $bash @('-n', $scripts[$name]) $Root 30
+        & $expect ($syntax.ExitCode -eq 0) "tools/$name parses ($($syntax.Output.Trim()))"
+    }
+    $list = Invoke-Captured $bash @($scripts['test.sh'], '--list') $Root 30
+    $groups = @($CompiledGroups | ForEach-Object { $_.Groups })
+    & $expect ($list.ExitCode -eq 0 -and (@($list.Output -split "`r?`n" | Where-Object { $_ }) -join ',') -ceq ($groups -join ',')) "tools/test.sh lists the compiled groups of tools/test.ps1 ($($list.Output.Trim()))"
+    if ($env:OS -eq 'Windows_NT') {
+        foreach ($name in 'build.sh', 'test.sh') {
+            $refused = Invoke-Captured $bash @($scripts[$name]) $Root 30
+            & $expect ($refused.ExitCode -eq 2 -and $refused.Output.Contains('Linux only')) "tools/$name refuses to run off Linux with exit code 2"
+        }
+    }
+
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("im2-linuxbuild-" + [Guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $scratch)
+    try {
+        $fx = Join-Path $scratch 'root'
+        $put = { param([string]$Relative, [string]$Text) Write-FixtureFile (Join-Path $fx $Relative) $Text }
+        $sha = { param([string]$Relative) (Get-FileHash -LiteralPath (Join-Path $fx $Relative) -Algorithm SHA256).Hash.ToLowerInvariant() }
+        Write-FixtureFile (Join-Path $fx 'tools\rexglue-stack.sh') ([IO.File]::ReadAllText((Join-Path $Root 'tools\rexglue-stack.sh')))
+        & $put 'patches\rexglue-sdk-stack.env' "ACTIVE_SDK_STACK=rexglue-sdk-v9.9`n"
+        & $put 'patches\rexglue-sdk-v9.9\baseline.env' "SDK_VERSION=9.9.0`n"
+        & $put 'patches\rexglue-sdk-v9.9\0001-kernel-fix.patch' "diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp`n"
+        & $put 'patches\rexglue-sdk-v9.9\0002-gpu-tweak.windows.patch' "diff --git a/src/gpu/draw.cpp b/src/gpu/draw.cpp`n"
+        # Get-RuntimeCodegenPatchSha256 matches without regard to case.
+        & $put 'patches\rexglue-sdk-v9.9\0003-templates.windows.patch' "diff --git a/RESOURCES/templates/codegen/x.h b/RESOURCES/templates/codegen/x.h`n"
+        & $put 'patches\rexglue-sdk-v9.9\0004-codegen.linux.patch' "diff --git a/src/codegen/a.cpp b/src/codegen/a.cpp`n"
+        $patchText = (@('0001-kernel-fix.patch', '0003-templates.windows.patch') | ForEach-Object { "$_ $(& $sha "patches\rexglue-sdk-v9.9\$_")" }) -join "`n"
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try { $loader = ([BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($patchText))) -replace '-', '').ToLowerInvariant() }
+        finally { $hasher.Dispose() }
+        $xexBytes = 0..31 | ForEach-Object { '0x{0:X2}' -f $_ }
+        $xexHex = -join (0..31 | ForEach-Object { '{0:x2}' -f $_ })
+        $manifestHeader = "inline constexpr uint32_t kImageBase = 0x82000000;`ninline constexpr uint32_t kEntryPoint = 0x82123456;`n" +
+            "inline constexpr std::array<uint8_t, 32> kXexSha256 = {`n    $($xexBytes[0..15] -join ', '),`n    $($xexBytes[16..31] -join ', '),`n};`n"
+        & $put 'src\game_manifest.h' $manifestHeader
+        & $put 'iron_man_2_manifest.toml' "includes = [`"config/a.toml`"]`n"
+        & $put 'config\a.toml' "includes = ['b.toml']`n"
+        & $put 'config\b.toml' "x = 1`n"
+        & $put 'generated\default\sources.cmake' ((@('set(GENERATED_SOURCES', '    ${CMAKE_CURRENT_LIST_DIR}/iron_man_2_init.cpp',
+            '    ${CMAKE_CURRENT_LIST_DIR}/iron_man_2_recomp.0.cpp', ')') -join "`n") + "`n")
+        & $put 'generated\default\iron_man_2_init.cpp' "init`n"
+        & $put 'generated\default\iron_man_2_recomp.0.cpp' "part 0`n"
+        & $put 'generated\default\iron_man_2_funcs.h' "funcs`n"
+        $writeRecord = {
+            $lines = @('schema=3', "rexglue=$('c' * 64)", "loader_patches=$loader", 'image_base=0x82000000', 'entry_point=0x82123456',
+                "$(& $sha 'iron_man_2_manifest.toml')  iron_man_2_manifest.toml", "$xexHex  game/xex/default.xex",
+                "$(& $sha 'config\a.toml')  config/a.toml", "$(& $sha 'config\b.toml')  config/b.toml", '[output]')
+            foreach ($name in 'sources.cmake', 'iron_man_2_init.cpp', 'iron_man_2_recomp.0.cpp', 'iron_man_2_funcs.h') {
+                $lines += "$(& $sha "generated\default\$name")  $name"
+            }
+            & $put 'generated\codegen-inputs.stamp' (($lines -join "`n") + "`n")
+        }
+        $check = { Invoke-Captured $bash @($scripts['check-guest-code.sh'], (ConvertTo-PosixArgument $fx)) $Root 60 }
+        $stale = { param($Result, [string]$Text) $Result.ExitCode -eq 2 -and $Result.Output.Contains($Text) }
+
+        & $writeRecord
+        $current = & $check
+        & $expect ($current.ExitCode -eq 0 -and $current.Output.Contains('Guest code: current')) "a record written as codegen.ps1 writes it is current, with the XEX absent ($($current.Output.Trim()))"
+        & $put 'config\b.toml' "x = 2`n"
+        & $expect (& $stale (& $check) 'config/b.toml changed') 'a changed nested include is stale'
+        & $put 'config\b.toml' "x = 1`n"
+        & $put 'generated\default\iron_man_2_recomp.0.cpp' "edited`n"
+        & $expect (& $stale (& $check) 'generated/default/iron_man_2_recomp.0.cpp changed') 'an edited generated source is stale'
+        & $put 'generated\default\iron_man_2_recomp.0.cpp' "part 0`n"
+        & $put 'patches\rexglue-sdk-v9.9\0005-more-codegen.linux.patch' "diff --git a/src/codegen/b.cpp b/src/codegen/b.cpp`n"
+        & $expect ((& $check).ExitCode -eq 0) 'a Linux-only patch does not change the codegen tool'
+        & $put 'patches\rexglue-sdk-v9.9\0006-codegen-fix.patch' "diff --git a/src/codegen/c.cpp b/src/codegen/c.cpp`n"
+        & $expect (& $stale (& $check) 'the codegen patches changed') 'a new codegen patch is stale'
+        Remove-Item -LiteralPath (Join-Path $fx 'patches\rexglue-sdk-v9.9\0006-codegen-fix.patch')
+        & $put 'game\xex\default.xex' 'another build'
+        & $expect (& $stale (& $check) 'game/xex/default.xex changed') 'a present XEX of another build is stale'
+        Remove-Item -LiteralPath (Join-Path $fx 'game\xex\default.xex')
+        & $put 'src\game_manifest.h' ($manifestHeader -replace '0x82123456', '0x82000010')
+        & $expect (& $stale (& $check) 'entry point changed') 'another guest entry point is stale'
+        & $put 'src\game_manifest.h' $manifestHeader
+        & $put 'iron_man_2_manifest.toml' "includes = [`"config/a.toml`", `"../outside.toml`"]`n"
+        & $expect ((& $check).ExitCode -eq 2) 'an include outside the checkout is refused'
+        & $put 'iron_man_2_manifest.toml' "includes = [`"config/a.toml`"]`n"
+        & $writeRecord
+        & $expect ((& $check).ExitCode -eq 0) 'the restored tree is current again'
+    } finally {
+        Remove-OwnScratch $scratch 'im2-linuxbuild-'
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $Root 'generated\codegen-inputs.stamp') -PathType Leaf) {
+        $real = Invoke-Captured $bash @($scripts['check-guest-code.sh'], (ConvertTo-PosixArgument $Root)) $Root 180
+        & $expect ($real.ExitCode -eq 0 -and $real.Output.Contains('Guest code: current')) "the codegen record of this checkout reads as current on Linux ($($real.Output.Trim()))"
+    } else {
+        Write-Host 'Codegen record of this checkout: NOT RUN (generated/ is absent)' -ForegroundColor Yellow
+    }
+    Write-Host "Linux build, test and codegen-check scripts (not a Linux build): $script:linuxChecks checks as expected."
+    $script:StepChecks = $script:linuxChecks
 }

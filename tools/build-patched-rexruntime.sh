@@ -176,6 +176,19 @@ lib_config() {  # lib
 }
 built_lib() { echo "$SRC/out/linux-amd64/$(lib_config "$1")/$(basename "$1")"; }
 
+# The SDK archive ships libSDL3[rd].so and libSDL3[rd].so.<x.y.z> as regular copies of the stock soname file. CMake links
+# the application against them, so they must be the rebuilt library too, never the stock one built for a newer glibc.
+sdl_alias_files() {  # SDK_DIR
+  local file
+  for file in "$1"/lib/libSDL3.so "$1"/lib/libSDL3.so.[0-9]*.[0-9]*.[0-9]* "$1"/lib/libSDL3rd.so \
+    "$1"/lib/libSDL3rd.so.[0-9]*.[0-9]*.[0-9]*; do
+    if [ -f "$file" ] && [ ! -L "$file" ]; then echo "$file"; fi
+  done
+}
+sdl_alias_target() {  # alias file: the soname file it must equal
+  case "${1##*/}" in libSDL3rd.so*) echo "${1%/*}/libSDL3rd.so.0" ;; *) echo "${1%/*}/libSDL3.so.0" ;; esac
+}
+
 inputs_change() {  # stamp: which inputs differ from the ones the stamp was written for
   local old current added removed name
   old="$(sed -n 's/^patches=//p' "$1")"
@@ -256,6 +269,10 @@ check_stamp() {  # SDK_DIR
     [ -n "${installed[$leaf]:-}" ] || { echo "  missing header: $leaf" >&2; problems=1; continue; }
     [ "${installed[$leaf]}" = "${recorded[$leaf]}" ] || { echo "  header $leaf does not match the patched build" >&2; problems=1; }
   done
+  local alias
+  while IFS= read -r alias; do
+    cmp -s "$alias" "$(sdl_alias_target "$alias")" || { echo "  ${alias#"$sdk"/} is not the rebuilt SDL3 library" >&2; problems=1; }
+  done < <(sdl_alias_files "$sdk")
   local known=" ${LIBS[*]} $(header_leaves | tr '
 ' ' ')"
   for leaf in "${!recorded[@]}"; do
@@ -367,7 +384,7 @@ EXTRA=()
     "-DCMAKE_C_FLAGS=$FLAGS" "-DCMAKE_CXX_FLAGS=$FLAGS" -DCMAKE_SKIP_RPATH=ON \
     "-DCMAKE_SHARED_LINKER_FLAGS=-pthread -Wl,-rpath,'$LINK_RPATH'" -DCMAKE_EXE_LINKER_FLAGS=-pthread "${EXTRA[@]}" >/dev/null
   for config in "${BUILD_CONFIGS[@]}"; do
-    cmake --build out/build/linux-amd64 --config "$config" --target "${BUILD_TARGETS[@]}" --parallel
+    cmake --build out/build/linux-amd64 --config "$config" --target "${BUILD_TARGETS[@]}" --parallel "${IM2_BUILD_JOBS:-4}"
   done
 )
 for lib in "${LIBS[@]}"; do
@@ -398,6 +415,7 @@ done
 rm -f "$SDK/$STAMP_NAME"
 # --remove-destination replaces the symbolic links the SDK archive holds instead of writing through them.
 for lib in "${LIBS[@]}"; do cp --remove-destination "$(built_lib "$lib")" "$SDK/$lib"; done
+while IFS= read -r alias; do cp --remove-destination "$(sdl_alias_target "$alias")" "$alias"; done < <(sdl_alias_files "$SDK")
 # The headers the patches change, so the project compiles against what the runtime was built with.
 for leaf in $(header_leaves); do
   [ -f "$SRC/$leaf" ] || fail "the patched header is missing in the source tree: $leaf"

@@ -7,6 +7,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(cmake/Sdk.cmake)
 
+# Clang does not protect the stack by default; MSVC-style command lines already do.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(IM2_STACK_PROTECTOR "$<$<COMPILE_LANGUAGE:C,CXX>:-fstack-protector-strong>")
+    add_compile_options("${IM2_STACK_PROTECTOR}")
+endif()
+
 find_package(Threads REQUIRED)
 add_library(iron_man_2_installer STATIC
     src/build_diagnostics.cpp
@@ -90,14 +96,12 @@ add_library(iron_man_2_ultrawide_diagnostics STATIC src/ultrawide_diagnostics.cp
 target_include_directories(iron_man_2_ultrawide_diagnostics PUBLIC src)
 target_link_libraries(iron_man_2_ultrawide_diagnostics PUBLIC iron_man_2_common_core im2::sdk)
 
-add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp src/flight_telemetry.cpp)
+add_library(iron_man_2_gameplay_qol STATIC src/gameplay_qol.cpp src/subtitles.cpp)
 target_include_directories(iron_man_2_gameplay_qol PUBLIC src)
 target_link_libraries(iron_man_2_gameplay_qol PUBLIC iron_man_2_common_logging iron_man_2_common_core im2::sdk)
 if(MSVC)
     target_compile_options(iron_man_2_gameplay_qol PRIVATE /utf-8)
 endif()
-target_compile_definitions(iron_man_2_gameplay_qol PRIVATE
-    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_QOL_DIAGNOSTICS=1>)
 
 add_executable(iron_man_2_prepare_xex EXCLUDE_FROM_ALL tools/prepare-xex.cpp)
 target_link_libraries(iron_man_2_prepare_xex PRIVATE iron_man_2_installer)
@@ -235,8 +239,7 @@ if(BUILD_TESTING)
         "${IM2_SDK_SOURCE_DIR}/include" "${IM2_SDK_DIR}/include")
     target_compile_definitions(iron_man_2_gpu_presentation_tests PRIVATE
         "IM2_SDK_SOURCE_DIR=\"${IM2_SDK_SOURCE_DIR}\""
-        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\""
-        $<$<NOT:$<CONFIG:Release>>:IM2_DEV_GPU_DIAGNOSTICS=1>)
+        "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
     target_link_libraries(iron_man_2_gpu_presentation_tests PRIVATE im2::sdk Threads::Threads)
     if(WIN32)
         target_link_libraries(iron_man_2_gpu_presentation_tests PRIVATE d3d12 dxgi)
@@ -583,13 +586,30 @@ if(BUILD_TESTING)
         add_test(NAME iron_man_2_updater_network_tests COMMAND iron_man_2_updater_network_tests)
         set_tests_properties(iron_man_2_updater_network_tests PROPERTIES LABELS "updater-hardening" TIMEOUT 180)
         list(APPEND _updater_hardening_tests iron_man_2_updater_network_tests)
+
+        # The same update_config.cpp as Release compiles it and as development builds do.
+        foreach(_mode IN ITEMS release development)
+            set(_name iron_man_2_update_config_${_mode}_tests)
+            add_executable(${_name} tests/update_config_override_tests.cpp src/update_config.cpp)
+            target_include_directories(${_name} PRIVATE src tests)
+            target_link_libraries(${_name} PRIVATE iron_man_2_launcher Threads::Threads)
+            if(_mode STREQUAL "development")
+                target_compile_definitions(${_name} PRIVATE IM2_UPDATE_TEST_OVERRIDES)
+            endif()
+            if(WIN32)
+                target_link_libraries(${_name} PRIVATE dxgi d3d12)
+            endif()
+            add_test(NAME ${_name} COMMAND ${_name})
+            set_tests_properties(${_name} PROPERTIES LABELS "updater-hardening" TIMEOUT 30)
+            list(APPEND _updater_hardening_tests ${_name})
+        endforeach()
     endif()
 
     # The real trg-updater against a copied install; the restarted program only writes a marker file.
     if(TARGET trg-updater)
         add_executable(iron_man_2_update_restart_marker WIN32 EXCLUDE_FROM_ALL tests/update_restart_marker.cpp)
         target_link_libraries(iron_man_2_update_restart_marker PRIVATE shell32)
-        add_executable(iron_man_2_updater_helper_tests tests/updater_helper_tests.cpp)
+        add_executable(iron_man_2_updater_helper_tests tests/updater_helper_tests.cpp src/updater/update_job.cpp)
         target_include_directories(iron_man_2_updater_helper_tests PRIVATE src tests)
         target_link_libraries(iron_man_2_updater_helper_tests PRIVATE iron_man_2_common_core)
         if(MSVC)
@@ -644,6 +664,7 @@ if(BUILD_TESTING)
             src/imgui_gamepad.cpp src/runtime_sdl.cpp src/sdl_pads.cpp
             src/app_settings.cpp src/setting_access.cpp)
         target_include_directories(iron_man_2_input_sdl_device_tests PRIVATE src tests "${IM2_SDK_DIR}/include")
+        target_compile_definitions(iron_man_2_input_sdl_device_tests PRIVATE "IM2_REPO_ROOT=\"${PROJECT_SOURCE_DIR}\"")
         target_link_libraries(iron_man_2_input_sdl_device_tests PRIVATE im2::sdk Threads::Threads)
         add_test(NAME iron_man_2_input_sdl_device_tests COMMAND iron_man_2_input_sdl_device_tests)
         set_tests_properties(iron_man_2_input_sdl_device_tests PROPERTIES LABELS "input-controller" TIMEOUT 120)
@@ -739,8 +760,11 @@ if(BUILD_TESTING)
     im2_add_test_group(iron_man_2_gpu_stability_group iron_man_2_gpu_stability_tests iron_man_2_shader_storage_tests)
     im2_add_test_group(iron_man_2_audio_xma_group iron_man_2_audio_xma_tests)
     im2_add_test_group(iron_man_2_crash_diagnostics_group ${_diagnostics_tests})
-    im2_add_test_group(iron_man_2_cpu_runtime_group iron_man_2_cpu_runtime_tests iron_man_2_ppc_instruction_tests
-        iron_man_2_title_shutdown_tests)
+    set(_cpu_runtime_tests iron_man_2_cpu_runtime_tests iron_man_2_title_shutdown_tests)
+    if(TARGET iron_man_2_ppc_instruction_tests)
+        list(APPEND _cpu_runtime_tests iron_man_2_ppc_instruction_tests)
+    endif()
+    im2_add_test_group(iron_man_2_cpu_runtime_group ${_cpu_runtime_tests})
     im2_add_test_group(iron_man_2_gpu_performance_group iron_man_2_gpu_performance_tests
         iron_man_2_gpu_presentation_tests)
     im2_add_test_group(iron_man_2_linux_vulkan_parity_group iron_man_2_linux_vulkan_parity_tests
@@ -797,7 +821,9 @@ if(BUILD_TESTING)
     foreach(_im2_migration_test IN ITEMS iron_man_2_runtime_identity_tests iron_man_2_session_log_tests
             iron_man_2_session_lifecycle_tests iron_man_2_skip_intro_fixture_tests iron_man_2_physical_heap_stress
             iron_man_2_offline_save_tests iron_man_2_render_scale_tests)
-        set_property(TEST ${_im2_migration_test} APPEND PROPERTY LABELS "rexglue-sdk-migration")
+        if(TEST ${_im2_migration_test})
+            set_property(TEST ${_im2_migration_test} APPEND PROPERTY LABELS "rexglue-sdk-migration")
+        endif()
     endforeach()
     if(WIN32 AND EXISTS "${PROJECT_SOURCE_DIR}/generated/default/sources.cmake")
         include(cmake/GuestObjects.cmake)

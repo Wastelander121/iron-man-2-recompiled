@@ -9,6 +9,13 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <csignal>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "settings_fixture.h"
 #include <rex/logging/log_category.h>
@@ -161,7 +168,7 @@ int RunHang(const std::filesystem::path& log) {
   worker.join();
   iron_man_2::RequestExit(ExitClassification::kNormalGuestExit);
   iron_man_2::EndSession();
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
   return written ? 0 : 7;
 #else
   return written ? 7 : 0;
@@ -382,7 +389,7 @@ void TestHangReport() {
   std::printf("hang report is appended and keeps the log\n");
   const Scenario run = Run("hang", false, true);
   CHECK(run.succeeded());
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
   const std::string text = isolation::ReadText(run.log);
   CHECK(Has(text, iron_man_2::kHangReportBegin));
   CHECK(Has(text, iron_man_2::kHangReportEnd));
@@ -391,6 +398,11 @@ void TestHangReport() {
   CHECK(Has(text, "Startup phase: Running"));
   CHECK(Has(text, "state-line"));
   CHECK(Has(text, "Threads ("));
+  CHECK(!Has(text, "Threads (0)"));
+#endif
+#if defined(__linux__)
+  CHECK(Has(text, "    state "));
+  CHECK(Has(text, "native stacks are not captured on Linux"));
 #endif
 }
 
@@ -417,6 +429,129 @@ void TestHangMonitor() {
   CHECK(iron_man_2::GuestFrameCount() == frames + 1);
 }
 
+void TestHangWindowStates() {
+  std::printf("hang monitor window states and report limit\n");
+  using std::chrono::seconds;
+  const std::chrono::steady_clock::time_point start{seconds(5000)};
+  iron_man_2::HangMonitor minimized;
+  const iron_man_2::HangSample hidden = iron_man_2::SampleFromWindowState({true, true}, 7);
+  CHECK(hidden.iconic && hidden.foreground);
+  CHECK(!minimized.Update(hidden, start).frames_stalled);
+  CHECK(!minimized.Update(hidden, start + seconds(120)).frames_stalled);
+
+  iron_man_2::HangMonitor unfocused;
+  const iron_man_2::HangSample background = iron_man_2::SampleFromWindowState({false, false}, 7);
+  CHECK(!background.foreground && !background.iconic);
+  CHECK(!unfocused.Update(background, start).frames_stalled);
+  CHECK(!unfocused.Update(background, start + seconds(120)).frames_stalled);
+  const iron_man_2::HangSample visible = iron_man_2::SampleFromWindowState({true, false}, 7);
+  CHECK(!unfocused.Update(visible, start + seconds(121)).frames_stalled);
+  CHECK(!unfocused.Update(visible, start + seconds(129)).frames_stalled);
+  CHECK(unfocused.Update(visible, start + seconds(130)).frames_stalled);
+
+  iron_man_2::HangMonitor limited;
+  int reports = 0;
+  seconds now{0};
+  for (int round = 0; round < 8; ++round) {
+    iron_man_2::HangSample moving = iron_man_2::SampleFromWindowState({true, false}, uint64_t(100 + round));
+    limited.Update(moving, start + now);
+    now += seconds(1);
+    for (int tick = 0; tick < 30; ++tick, now += seconds(1)) {
+      reports += limited.Update(moving, start + now).frames_stalled ? 1 : 0;
+    }
+  }
+  CHECK(reports == iron_man_2::HangMonitor::kMaxReports);
+
+  iron_man_2::HangMonitor not_started;
+  const iron_man_2::HangSample no_frames = iron_man_2::SampleFromWindowState({true, false}, 0);
+  CHECK(!not_started.Update(no_frames, start).frames_stalled);
+  CHECK(!not_started.Update(no_frames, start + seconds(600)).frames_stalled);
+}
+
+void TestHangTaskDirectory() {
+  std::printf("hang report reads a task folder safely\n");
+  const std::filesystem::path tasks = g_sandbox.NewDir("hang-tasks") / "task";
+  const auto thread = [&](uint32_t id, const std::string& comm, const std::string& stat, const std::string& wchan) {
+    const std::filesystem::path dir = tasks / std::to_string(id);
+    CHECK(g_sandbox.Write(dir / "comm", comm));
+    if (!stat.empty()) {
+      CHECK(g_sandbox.Write(dir / "stat", stat));
+    }
+    if (!wchan.empty()) {
+      CHECK(g_sandbox.Write(dir / "wchan", wchan));
+    }
+  };
+  thread(4001, "main\n", "4001 (main) S 1 2 3\n", "futex_wait_queue");
+  thread(4002, "odd) R name\n", "4002 (odd) R name) D 1 2 3\n", "0");
+  thread(4003, "exited\n", "", "");
+  thread(4004, "gpu\n", "4004 (gpu) R 1\n", std::string(500, 'w'));
+  thread(4005, "ctl\x01\x02\n", "4005 (ctl) T\n", "");
+  CHECK(g_sandbox.Write(tasks / "notes" / "comm", "ignored"));
+  CHECK(g_sandbox.Write(tasks / "12x" / "comm", "ignored"));
+
+  const auto listed = iron_man_2::DescribeTaskDirectory(tasks, 4001);
+  CHECK(listed.size() == 4);
+  if (listed.size() == 4) {
+    CHECK(listed[0].id == 4002 && listed[1].id == 4003 && listed[2].id == 4004 && listed[3].id == 4005);
+    CHECK(listed[0].frames.at(0) == "state D");
+    CHECK(listed[1].frames.at(0) == "state ?");
+    CHECK(listed[1].name == "exited");
+    CHECK(listed[2].frames.at(0) == "state R, waiting in " + std::string(iron_man_2::kMaxHangWaitText, 'w'));
+    CHECK(listed[3].name == "ctl??");
+  }
+  const auto with_main = iron_man_2::DescribeTaskDirectory(tasks, 0);
+  CHECK(with_main.size() == 5 && with_main.front().frames.at(0) == "state S, waiting in futex_wait_queue");
+
+  const auto capped = iron_man_2::DescribeTaskDirectory(tasks, 4001, 2);
+  CHECK(capped.size() == 3 && capped.back().truncated && capped.back().frames.at(0) == "2 more threads");
+  CHECK(iron_man_2::DescribeTaskDirectory(tasks / "missing", 1).empty());
+
+  const std::string block = iron_man_2::FormatHangReport([&] {
+    iron_man_2::HangReport report;
+    report.threads = capped;
+    return report;
+  }());
+  CHECK(Has(block, "Threads (3)") && Has(block, "[truncated]"));
+}
+
+#if defined(__linux__)
+void TestHangProcessThreads() {
+  std::printf("hang report describes this process without touching signal handlers\n");
+  const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+  struct sigaction before[5];
+  for (int i = 0; i < 5; ++i) {
+    CHECK(sigaction(signals[i], nullptr, &before[i]) == 0);
+  }
+  std::atomic<bool> stop{false};
+  std::thread blocked([&] {
+    while (!stop.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  const auto self = static_cast<uint32_t>(syscall(SYS_gettid));
+  bool found_other = false;
+  for (int round = 0; round < 100; ++round) {
+    std::thread brief([] {});
+    const auto threads = iron_man_2::DescribeTaskDirectory("/proc/self/task", self);
+    brief.join();
+    for (const auto& thread : threads) {
+      CHECK(thread.id != self);
+      CHECK(thread.frames.size() == 1 && thread.frames[0].rfind("state ", 0) == 0);
+      CHECK(thread.frames[0].size() <= 6 + 1 + 15 + iron_man_2::kMaxHangWaitText);
+    }
+    found_other = found_other || !threads.empty();
+  }
+  stop.store(true);
+  blocked.join();
+  CHECK(found_other);
+  for (int i = 0; i < 5; ++i) {
+    struct sigaction after;
+    CHECK(sigaction(signals[i], nullptr, &after) == 0);
+    CHECK(after.sa_handler == before[i].sa_handler && after.sa_flags == before[i].sa_flags);
+  }
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -425,6 +560,11 @@ int main(int argc, char** argv) {
   }
   isolation::ClearSessionLogEnvironment();
   TestHangMonitor();
+  TestHangWindowStates();
+  TestHangTaskDirectory();
+#if defined(__linux__)
+  TestHangProcessThreads();
+#endif
   TestNormalExits();
   TestFailuresAreKept();
   TestFatalEnds();

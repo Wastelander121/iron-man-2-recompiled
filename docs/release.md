@@ -11,13 +11,19 @@ The version is the `project(iron_man_2 VERSION x.y.z)` line in `CMakeLists.txt`.
 
 `tools\package-release.ps1` packages an existing Release build as `dist\IronMan2Recompiled-v<version>-windows-x64.zip` with its `.zip.sha256`. It:
 
-- checks the Release runtime against the patch series;
+- stages in a temporary folder of its own, never in `dist`;
 - ships `iron_man_2.exe`, `trg-updater.exe`, the runtime stamp `rexruntime-patch.txt` and every Release module of the active ReXGlue stack, each the file installed in `tools\rexglue\win-amd64`;
-- refuses game files, saves, logs, dumps, symbols, caches, development DLLs and local paths;
+- refuses game files, saves, logs, dumps, symbols, caches, development DLLs, local paths and a program built with updater test overrides;
+- requires `iron_man_2.exe` and `trg-updater.exe` to have ASLR and DEP and to carry the product name, file description, original file name and the project version in their version information. Neither program is code-signed;
 - verifies the extracted ZIP;
-- swaps the ZIP and its hash in together.
+- swaps the ZIP and its hash in together;
+- leaves the released files in `dist\IronMan2Recompiled-v<version>-windows-x64-clean` for inspection. A folder that holds `user_data`, `game`, `logs` or `settings.toml` is never deleted, and `dist\IronMan2Recompiled-v<version>-windows-x64` is never touched.
 
 `tools\release-check.ps1` runs only the verification.
+
+### Build hardening
+
+The programs are built by Clang targeting the Microsoft ABI and linked with `lld-link`. Host code on Windows and Linux is compiled with `-fstack-protector-strong`; the recompiled guest code and the ReXGlue runtime libraries are not. The `IM2_UPDATE_TEST*` variables that redirect the updater for manual testing are compiled only into non-Release configurations, and both release checks refuse a program that contains them.
 
 ### Runtime modules
 
@@ -51,8 +57,23 @@ A launcher built on the v0.10 runtime cannot install a modular package. It looks
 
 ## Linux
 
-`tools/package-linux.sh` builds `IronMan2Recompiled-v<version>-x86_64.AppImage` and `<name>.AppImage.sha256`, also swapped in together. `tools/check-appdir.sh` checks the AppDir, and `tools/check-glibc-baseline.sh` checks the glibc 2.31 baseline.
+Build first with `bash tools/build.sh release` (see [building.md](building.md)). `tools/package-linux.sh` then builds `IronMan2Recompiled-v<version>-x86_64.AppImage` and `<name>.AppImage.sha256`, also swapped in together. `tools/check-appdir.sh` checks the AppDir, and `tools/check-glibc-baseline.sh` checks the glibc 2.31 baseline.
+
+The AppImage carries the licenses and `README.txt` (from `packaging/linux/README.txt`, with the version filled in) under `usr/share/doc/iron_man_2`; the AppDir check requires them.
+
+The AppDir policy refuses any temporary development marker and has no exception; the Release configuration carries no
+development-only diagnostics.
+
+### AppImage runtime
+
+The runtime at the front of the AppImage is built by `tools/build-appimage-runtime.sh` from `AppImage/type2-runtime` tag `20251108` (commit `dd6cebedcbddde9c82f89b011e8e1d40b6e43868`), this project's `0001-extract-and-run-when-fuse-fails.patch`, the Alpine 3.21.0 mini root file system (SHA-256 in `baseline.env`) and the Alpine packages listed in `patches/appimage-runtime/alpine-packages.lock`. The lock names every installed package with its version and apk checksum (150 packages: `clang19` 19.1.4-r0, `gcc` 14.2.0-r4, `musl` 1.2.5-r12, `zlib` 1.4-r0, `zstd` 1.6.0-r1, `mimalloc2` 2.1.7-r0, `binutils` 2.43.1-r3 and their dependencies). The build installs exactly those versions before upstream's script runs and stops when the installed set differs from the lock. libfuse 3.15.0 and squashfuse 0.5.2 are downloaded by upstream's script against pinned SHA-256 values.
+
+The runtime's SHA-256 is pinned in `baseline.env` (`RUNTIME_SHA256`) and is checked again on the finished AppImage: every byte of the runtime in front of the SquashFS, except the `.digest_md5` section appimagetool writes, must be the pinned one.
+
+The pin is `f6a411db17a61755fac2a3048e3a429e499f640796241ff753ac8ec56b862cad` (reproduced by four builds). It replaces `9e458da0e30e2dd06a206af0f345d98a872bf7c1ce69eba31d44e139488e4ab8`, which the AppImages of the other projects still carry. Both runtimes come from the same upstream commit and patch with clang 19.1.4 and gcc 14.2.0; they differ only in the static libraries Alpine 3.21 supplied at the time (zlib 1.3.2 and zstd 1.5.6 in the old one, zlib 1.4 and zstd 1.6.0 now), and the mirror no longer serves the old package versions, so the old runtime cannot be rebuilt. Both start the payload the same way with gzip and zstd SquashFS images: mounted read-only through FUSE, with `APPIMAGE_EXTRACT_AND_RUN`, with the FUSE mount refused (the extract fallback), and through the `$APPIMAGE` relaunch. If Alpine removes a locked package version, the build stops at the lock until the new set is reviewed and the lock and the pin are updated on purpose.
 
 ## Status
 
-Packaging has not yet been run with a complete Release build, and Linux packaging has not been run. The modular package rules, the update from a v0.10 layout and its rollback are tested on synthetic packages and installs only (`-Group UpdaterHardening`, `-Group BuildTestReleaseHardening`).
+The v0.0.1 packages are built from complete Release builds through the scripts above. The AppImage is built on Ubuntu 20.04 (glibc 2.31) from the 100-patch Linux series, passes `tools/check-appdir.sh` and carries the pinned runtime; its programs and libraries need at most `GLIBC_2.30`, `GLIBCXX_3.4.32` and `CXXABI_1.3.13`, and the bundled libstdc++ is used only on systems with an older one.
+
+The SHA-256 of each current package is listed in `.github/release-notes-v0.0.1.md`. Both packages are checked headlessly only: the game has not been played from the AppImage, and nothing has been run on a Steam Deck. The modular package rules, the update from a v0.10 layout and its rollback are tested on synthetic packages and installs only (`-Group UpdaterHardening`, `-Group BuildTestReleaseHardening`).

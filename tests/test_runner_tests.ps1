@@ -217,6 +217,62 @@ Start-Sleep -Milliseconds 500
 $alive = if ($grandchild) { [bool](Get-Process -Id $grandchild -ErrorAction SilentlyContinue) } else { $false }
 if ($alive) { Stop-Process -Id $grandchild -Force -ErrorAction SilentlyContinue }
 Assert-Check (-not $alive) 'the whole process tree of a timed-out program is stopped'
+
+# ---- owned processes: a descendant whose parent already ended is stopped with it, and the files are released
+Use-Scratch {
+    param($scratch)
+    $folder = Join-Path $scratch ('owned espa' + [char]0x00E7 + 'o ' + [char]0x00E9)
+    $owner = Join-Path $folder 'owner script.ps1'
+    Write-TestFile $owner ('param([string]$Text)' + "`n" +
+        '$p = Start-Process -PassThru -WindowStyle Hidden -FilePath (Get-Process -Id $PID).Path -ArgumentList ''-NoProfile'',''-Command'',''Start-Sleep 90''' + "`n" +
+        '"orphan=$($p.Id) length=$($Text.Length) last=$([int]$Text[-1])"')
+    $out = Join-Path $folder 'out log.txt'
+    $err = Join-Path $folder 'err log.txt'
+    $orphan = 0
+    try {
+        $owned = Start-OwnedProcess $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $owner, ('a b ' + [char]0x00FC)) $folder $out $err
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-OwnedProcessExited $owned) -and $clock.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+        Assert-Check ((Test-OwnedProcessExited $owned) -and (Get-OwnedProcessExitCode $owned) -eq 0) 'the owned program ran and exited 0'
+        $text = [IO.File]::ReadAllText($out)
+        if ($text -match 'orphan=(\d+)') { $orphan = [int]$Matches[1] }
+        Assert-Check ($text -match 'length=5 last=252') "arguments with spaces and accents reach the owned program intact: $text"
+        if ($env:OS -eq 'Windows_NT') {
+            Assert-Check ($orphan -gt 0 -and [bool](Get-Process -Id $orphan -ErrorAction SilentlyContinue)) 'the descendant outlives its parent, the case taskkill /T cannot follow'
+            Assert-Check ($owned.Job.ActiveProcesses -ge 1) 'the descendant is in the job'
+        }
+        $stopClock = [Diagnostics.Stopwatch]::StartNew()
+        $left = @(Stop-OwnedProcess $owned 10)
+        Assert-Check ($left.Count -eq 0 -and $stopClock.Elapsed.TotalSeconds -lt 15) 'stopping the owned program ends every descendant within the limit'
+        Start-Sleep -Milliseconds 300
+        if ($env:OS -eq 'Windows_NT') { Assert-Check (-not (Get-Process -Id $orphan -ErrorAction SilentlyContinue)) 'the orphaned descendant is gone' }
+        Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue
+        Assert-Check (-not (Test-Path -LiteralPath $out) -and -not (Test-Path -LiteralPath $err)) 'the output files are released'
+
+        $sleeper = Start-OwnedProcess $shell @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep 90') $folder $out $err
+        Start-Sleep -Milliseconds 500
+        Assert-Check (-not (Test-OwnedProcessExited $sleeper)) 'a running owned program is still running'
+        $stopClock = [Diagnostics.Stopwatch]::StartNew()
+        $left = @(Stop-OwnedProcess $sleeper 10)
+        Assert-Check ($left.Count -eq 0 -and $stopClock.Elapsed.TotalSeconds -lt 15) 'a running owned program is stopped within the limit'
+
+        # The folder is the current directory of the whole job: it must be removable as soon as the stop returns.
+        $orphaning = '$null = Start-Process -PassThru -WindowStyle Hidden -FilePath (Get-Process -Id $PID).Path -ArgumentList ''-NoProfile'',''-Command'',''Start-Sleep 90''; Start-Sleep 90'
+        foreach ($attempt in 1..3) {
+            $busy = Join-Path $scratch "busy $attempt"
+            [void][IO.Directory]::CreateDirectory($busy)
+            $held = Start-OwnedProcess $shell @('-NoProfile', '-NonInteractive', '-Command', $orphaning) $busy $out $err
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            if ($env:OS -eq 'Windows_NT') { while ($held.Job.ActiveProcesses -lt 2 -and $clock.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 } }
+            $left = @(Stop-OwnedProcess $held 10)
+            $removal = try { [IO.Directory]::Delete($busy); '' } catch { $_.Exception.Message }
+            Assert-Check ($left.Count -eq 0 -and -not $removal) "the working folder is free once the job is stopped (attempt $attempt) $removal"
+        }
+    } finally {
+        $still = if ($orphan) { Get-Process -Id $orphan -ErrorAction SilentlyContinue } else { $null }
+        if ($still -and $still.Path -eq $shell) { Stop-Process -Id $orphan -Force -ErrorAction SilentlyContinue }
+    }
+}
 Assert-Check ($script:LiveStreams.Count -eq 0) 'no stream is left registered'
 
 Use-Scratch {

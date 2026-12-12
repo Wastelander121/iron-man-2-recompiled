@@ -4,9 +4,9 @@
 #
 #   tools/package-linux.sh [--build-dir DIR] [--out-dir DIR] [--work-dir DIR]
 #
-# The build comes first and is not done here: cmake --preset linux-amd64-release and the iron_man_2 target, with the patched
-# ReXGlue runtime libraries (the modular v0.13.1 modules, the Vulkan GPU plugin among them) from
-# tools/build-patched-rexruntime.sh staged next to the program. This script puts the
+# The build comes first and is not done here: tools/build.sh release, which stages the patched ReXGlue runtime libraries
+# (the modular v0.13.1 modules, the Vulkan GPU plugin among them) from tools/build-patched-rexruntime.sh next to the
+# program. This script puts the
 # build into an AppDir, applies the release policy (tools/check-appdir.sh), builds the pinned AppImage runtime
 # (tools/build-appimage-runtime.sh) and writes the AppImage and its .sha256. The game's files are never packaged.
 # The icon files named below must exist: packaging/icons/app-icon-256.png.
@@ -114,6 +114,7 @@ done
 CXX_COPYRIGHT=/usr/share/doc/libstdc++6/copyright
 [ -f "$CXX_COPYRIGHT" ] || fail "missing $CXX_COPYRIGHT (the license of the bundled C++ runtime)"
 cp "$CXX_COPYRIGHT" "$DOC/libstdc++-copyright.txt"
+sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/linux/README.txt" > "$DOC/README.txt"
 cp "$ROOT/packaging/linux/AppRun" "$ROOT/packaging/linux/$APP_ID.desktop" "$APPDIR/"
 ICON="$ROOT/packaging/icons/app-icon-256.png"
 [ -f "$ICON" ] || fail "missing $ICON: the .desktop file names an icon that has to be in the AppDir root"

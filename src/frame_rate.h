@@ -85,10 +85,6 @@ inline const char* FramePacingMode(int fps) {
   return "immediate flip with host limiter";
 }
 
-// sub_823B5318 stores time_scale / measured frame time here each frame; every update step is their quotient.
-inline constexpr uint32_t kGuestMeasuredFps = 0x8288D9F4;
-inline constexpr uint32_t kGuestTimeScale = 0x8287AED0;
-
 struct GuestWord {
   uint32_t address;
   uint32_t value;

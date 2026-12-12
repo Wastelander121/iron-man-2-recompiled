@@ -8,13 +8,6 @@ endfunction()
 
 function(rexglue_setup_target target_name)
     rexglue_configure_target(${target_name} ${ARGN})
-    if(NOT WIN32)
-        if(IM2_REQUIRE_GUEST)
-            message(FATAL_ERROR "The verified guest build currently requires the Windows codegen workflow.")
-        endif()
-        return()
-    endif()
-
     set(_stamp "${PROJECT_SOURCE_DIR}/generated/codegen-inputs.stamp")
     file(GLOB _present CONFIGURE_DEPENDS "${_stamp}")
     if(NOT _present)
@@ -27,9 +20,15 @@ function(rexglue_setup_target target_name)
 
     set(_sdk_stamp "${IM2_REXGLUE_SDK_DIR}/rexruntime-patch.txt")
     set(_guest_dir "${PROJECT_SOURCE_DIR}/generated/default")
-    set(_check "${CMAKE_COMMAND}" -E env --unset=PSModulePath
-        "${_im2_powershell}" -NoProfile -ExecutionPolicy Bypass -File
-        "${PROJECT_SOURCE_DIR}/tools/codegen.ps1" -Check -SdkDir "${IM2_REXGLUE_SDK_DIR}")
+    if(WIN32)
+        set(_check "${CMAKE_COMMAND}" -E env --unset=PSModulePath
+            "${_im2_powershell}" -NoProfile -ExecutionPolicy Bypass -File
+            "${PROJECT_SOURCE_DIR}/tools/codegen.ps1" -Check -SdkDir "${IM2_REXGLUE_SDK_DIR}")
+        set(_check_scripts "${PROJECT_SOURCE_DIR}/tools/codegen.ps1" "${PROJECT_SOURCE_DIR}/tools/codegen-inputs.ps1")
+    else()
+        set(_check "${_im2_bash}" "${PROJECT_SOURCE_DIR}/tools/check-guest-code.sh" "${PROJECT_SOURCE_DIR}")
+        set(_check_scripts "${PROJECT_SOURCE_DIR}/tools/check-guest-code.sh" "${PROJECT_SOURCE_DIR}/tools/rexglue-stack.sh")
+    endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_stamp}" "${_sdk_stamp}")
     file(STRINGS "${_sdk_stamp}" _fingerprint REGEX "^inputs_sha256=[0-9a-f]+$")
     string(REPLACE "inputs_sha256=" "" _fingerprint "${_fingerprint}")
@@ -41,7 +40,7 @@ function(rexglue_setup_target target_name)
         string(REGEX REPLACE "^[0-9a-f]+  " "" _file "${_record}")
         if(_file MATCHES "^(iron_man_2_(init|register|pch|funcs|recomp)[.].*|sources[.]cmake|codegen[.](partition[.]json|mmio[.]json|stamp|build[.]stamp))$")
             list(APPEND _guest_inputs "${_guest_dir}/${_file}")
-        else()
+        elseif(WIN32 OR EXISTS "${PROJECT_SOURCE_DIR}/${_file}")
             list(APPEND _guest_inputs "${PROJECT_SOURCE_DIR}/${_file}")
         endif()
     endforeach()
@@ -51,7 +50,7 @@ function(rexglue_setup_target target_name)
         COMMAND "${CMAKE_COMMAND}" -E touch "${_guest_verified}"
         DEPENDS "${_stamp}" "${_sdk_stamp}" ${_guest_inputs} ${_runtime_inputs}
             "${PROJECT_SOURCE_DIR}/src/game_manifest.h"
-            "${PROJECT_SOURCE_DIR}/tools/codegen.ps1" "${PROJECT_SOURCE_DIR}/tools/codegen-inputs.ps1"
+            ${_check_scripts}
         VERBATIM)
     add_custom_target(${target_name}_guest_check DEPENDS "${_guest_verified}")
     im2_add_guest_objects(${target_name}_recomp "${_guest_dir}" ${GENERATED_SOURCES})

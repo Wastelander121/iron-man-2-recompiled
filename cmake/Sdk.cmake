@@ -22,6 +22,10 @@ foreach(_im2_module IN LISTS _im2_modules)
 endforeach()
 string(SUBSTRING "${IM2_SDK_COMMIT}" 0 12 _im2_commit_short)
 set(IM2_SDK_SOURCE_DIR "${PROJECT_SOURCE_DIR}/out/rexglue-sdk-${IM2_SDK_VERSION}-${_im2_commit_short}")
+set(IM2_SDK_SOURCE_DIR_OVERRIDE "" CACHE PATH "A Windows-patched ReXGlue source tree for the tests, when this checkout's own is the Linux-patched one")
+if(IM2_SDK_SOURCE_DIR_OVERRIDE)
+    set(IM2_SDK_SOURCE_DIR "${IM2_SDK_SOURCE_DIR_OVERRIDE}")
+endif()
 
 if(WIN32)
     set(IM2_SDK_DIR "${PROJECT_SOURCE_DIR}/tools/rexglue/win-amd64")
@@ -55,7 +59,11 @@ function(im2_add_sdk_import name)
             IMPORTED_LOCATION_RELWITHDEBINFO "${IM2_SDK_DIR}/bin/rex${name}rd.dll"
             IMPORTED_LOCATION_DEBUG "${IM2_SDK_DIR}/bin/rex${name}d.dll")
     else()
-        set_target_properties(im2::rex${name} PROPERTIES IMPORTED_LOCATION "${IM2_SDK_DIR}/lib/librex${name}.so")
+        set_target_properties(im2::rex${name} PROPERTIES
+            IMPORTED_CONFIGURATIONS "RELEASE;RELWITHDEBINFO;DEBUG"
+            IMPORTED_LOCATION_RELEASE "${IM2_SDK_DIR}/lib/librex${name}.so"
+            IMPORTED_LOCATION_RELWITHDEBINFO "${IM2_SDK_DIR}/lib/librex${name}rd.so"
+            IMPORTED_LOCATION_DEBUG "${IM2_SDK_DIR}/lib/librex${name}d.so")
     endif()
 endfunction()
 im2_add_sdk_import(hid)

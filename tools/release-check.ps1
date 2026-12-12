@@ -90,6 +90,7 @@ function Get-ReleaseFolderProblems([string]$Dir, [string[]]$LeakPaths = @(Get-Le
                 if ($text.IndexOf($leak, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $problems.Add("local path in file: $relative"); break }
             }
             if ($text.IndexOf('DEBUG_SAULO', [StringComparison]::Ordinal) -ge 0) { $problems.Add("DEBUG_SAULO marker in file: $relative") }
+            if ($text.IndexOf('Updater test mode', [StringComparison]::Ordinal) -ge 0) { $problems.Add("updater test overrides in file: $relative") }
             if ($bytes.Length -ge 4 -and ($script:ReleaseForbiddenMagic -contains $text.Substring(0, 4))) { $problems.Add("Xbox 360 package or executable: $relative") }
             if ($parts.Count -eq 1 -and $script:ReleasePeFiles -contains $item.Name -and ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A)) {
                 $problems.Add("not a Windows executable: $relative")
@@ -245,6 +246,52 @@ function Publish-ReleaseFiles($Pairs, [scriptblock]$OnStep = $null) {
     }
 }
 
+# The sources of the CMake trg-updater target, so the released helper is built from the same files.
+function Get-UpdaterHelperSources([string]$Root = $script:ReleaseRoot) {
+    $cmake = [IO.File]::ReadAllText((Join-Path $Root 'cmake\Launcher.cmake'))
+    if ($cmake -notmatch '(?s)set\(IM2_UPDATER_HELPER_SOURCES\s+([^)]*)\)') { throw 'IM2_UPDATER_HELPER_SOURCES not found in cmake\Launcher.cmake' }
+    return @($Matches[1] -split '\s+' | Where-Object { $_ })
+}
+
+# The MSYS2 CLANG64 tools that build and check the released helper (tools\build-updater.ps1).
+function Get-Clang64Bin {
+    foreach ($msys in @($env:MSYS2_ROOT, 'C:\msys64', 'D:\msys64') | Where-Object { $_ }) {
+        $bin = Join-Path $msys 'clang64\bin'
+        if (Test-Path -LiteralPath (Join-Path $bin 'clang++.exe') -PathType Leaf) { return $bin }
+    }
+    throw 'MSYS2 CLANG64 not found (pacman -S mingw-w64-clang-x86_64-toolchain)'
+}
+
+# trg-updater.exe is copied to a temporary folder and run from there, so it may load nothing but Windows itself.
+$script:UpdaterHelperSystemDlls = @('kernel32.dll', 'shell32.dll', 'user32.dll', 'advapi32.dll', 'ntdll.dll', 'shlwapi.dll', 'ole32.dll', 'bcrypt.dll')
+
+# Why $Path is not the tools\build-updater.ps1 helper; empty when it is.
+function Get-UpdaterHelperProblems([string]$Path, [string]$Objdump = (Join-Path (Get-Clang64Bin) 'llvm-objdump.exe')) {
+    $leaf = Split-Path -Leaf $Path
+    $imports = @(& $Objdump -p $Path | ForEach-Object { if ($_ -match 'DLL Name:\s*(\S+)') { $Matches[1] } })
+    if ($LASTEXITCODE -ne 0 -or -not $imports.Count) { "$leaf`: no imports could be read"; return }
+    foreach ($name in $imports) {
+        if ($script:UpdaterHelperSystemDlls -notcontains $name.ToLowerInvariant() -and $name -notmatch '^api-ms-win-') { "$leaf imports $name, which is not part of Windows" }
+    }
+    $sections = @(& $Objdump -h $Path | ForEach-Object { if ($_ -match '^\s*\d+\s+(\S+)') { $Matches[1] } })
+    if ($sections -match '^\.z?debug_') { "$leaf holds debug sections" }
+    if ($sections -notcontains '.gnu_debuglink') { "$leaf is not the tools\build-updater.ps1 build (no .gnu_debuglink)" }
+}
+
+# Problems of a program that ships: an x64 executable with ASLR and DEP. An empty list means it may be packaged.
+function Get-ProgramHardeningProblems([string]$Path) {
+    $leaf = Split-Path -Leaf $Path
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $header = if ($bytes.Length -ge 64 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) { [BitConverter]::ToInt32($bytes, 0x3C) } else { -1 }
+    if ($header -lt 64 -or $header -gt $bytes.Length - 96 -or [BitConverter]::ToUInt32($bytes, $header) -ne 0x4550 -or
+        [BitConverter]::ToUInt16($bytes, $header + 4) -ne 0x8664 -or [BitConverter]::ToUInt16($bytes, $header + 24) -ne 0x20B) {
+        "$leaf is not an x64 Windows executable"
+        return
+    }
+    # DYNAMIC_BASE, HIGH_ENTROPY_VA and NX_COMPAT in the optional header's DllCharacteristics.
+    if (([BitConverter]::ToUInt16($bytes, $header + 94) -band 0x160) -ne 0x160) { "$leaf lacks ASLR or DEP" }
+}
+
 # True only for a folder this tooling may delete: below $AllowedParent, a release name and a plain folder.
 function Assert-RemovableReleaseFolder([string]$Folder, [string]$AllowedParent) {
     if (-not $Folder -or -not $AllowedParent) { throw 'Refusing to delete an empty path.' }
@@ -252,7 +299,10 @@ function Assert-RemovableReleaseFolder([string]$Folder, [string]$AllowedParent) 
     $parent = Get-NormalizedPath $AllowedParent
     $repo = Get-NormalizedPath $script:ReleaseRoot
     if ($full -eq $parent -or $full -eq $repo -or (Test-PathUnder $repo $full)) { throw "Refusing to delete $full." }
-    if ((Split-Path -Leaf $full) -notmatch "^$($script:ReleaseProduct)-v\d+\.\d+\.\d+-windows-x64(-symbols)?$") { throw "Not a release staging folder name: $full" }
+    if ((Split-Path -Leaf $full) -notmatch "^$($script:ReleaseProduct)-v\d+\.\d+\.\d+-windows-x64(-clean|-symbols)?$") { throw "Not a release staging folder name: $full" }
+    foreach ($leaf in 'user_data', 'game', 'logs', 'settings.toml') {
+        if (Test-Path -LiteralPath (Join-Path $full $leaf)) { throw "Refusing to delete $full, which holds $leaf. The program was run there; move its files out first." }
+    }
     return $full
 }
 

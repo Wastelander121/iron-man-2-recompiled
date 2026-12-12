@@ -579,19 +579,6 @@ GameplayQoLPackage PatchCoreGameCodePackage(std::span<const uint8_t> package, st
       result.error = error;
       return result;
     }
-#ifdef IM2_DEV_QOL_DIAGNOSTICS
-    const uint32_t directory_count = ReadU32(package, dir_entry + 12);
-    const std::string final_name(
-        text.substr(records[final_index].name, records[final_index].name_end - records[final_index].name - 1));
-    const std::string front_name(
-        text.substr(records[front_index].name, records[front_index].name_end - records[front_index].name - 1));
-    REXLOG_INFO("[DEBUG_SAULO][QoL] package prepared: {} Lua records and {} directory entries validated, {} of {} "
-                "compressed",
-                records.size(), directory_count, packed_size, capacity);
-    REXLOG_INFO("[DEBUG_SAULO][QoL] modified Lua records {} at {} (+{} bytes) and {} at {} (+{} bytes)",
-                final_name, Hex32(records[final_index].header), growth.final_pause, front_name,
-                Hex32(records[front_index].header), growth.front_end);
-#endif
     result.compressed = packed_size;
     result.capacity = capacity;
     return result;
@@ -635,10 +622,6 @@ GameplayQoLLink LinkGameplayQoLPackage(rex::filesystem::IFileSystem& file_system
       return link;
     }
   }
-#ifdef IM2_DEV_QOL_DIAGNOSTICS
-  REXLOG_INFO("[DEBUG_SAULO][QoL] patched package {} bytes, script directory updated, {} of {} compressed",
-              patched.package.size(), patched.compressed, patched.capacity);
-#endif
   rex::filesystem::MountEntry mount;
   mount.path = kCoreMountPath;  mount.type = rex::filesystem::ProviderType::kHostDirectory;
   mount.source = cache_dir;
@@ -662,10 +645,6 @@ GameplayQoLLink LinkGameplayQoLPackage(rex::filesystem::IFileSystem& file_system
   }
   link.active = true;
   g_exit_overlay_active = true;
-#ifdef IM2_DEV_QOL_DIAGNOSTICS
-  REXLOG_INFO("[DEBUG_SAULO][QoL] package installed: VFS readback matches the patched package");
-  REXLOG_INFO("[DEBUG_SAULO][QoL] Exit Game overlay active: postEvent selection hook and menus enabled");
-#endif
   link.summary = "Lua menus extended, " + std::to_string(patched.compressed) + " of " +
                  std::to_string(patched.capacity) + " bytes";
   return link;
@@ -679,19 +658,6 @@ GameplayQoLMenu GameplayQoLExitEventMenu(std::string_view event_name) {
   if (event_name == kExitGameHeadquartersEvent) return GameplayQoLMenu::kHeadquarters;
   return GameplayQoLMenu::kNone;
 }
-
-namespace {
-
-const char* MenuName(GameplayQoLMenu menu) {
-  switch (menu) {
-    case GameplayQoLMenu::kTitle: return "title";
-    case GameplayQoLMenu::kPause: return "in-game pause";
-    case GameplayQoLMenu::kHeadquarters: return "headquarters";
-    default: return "unknown";
-  }
-}
-
-}  // namespace
 
 bool ReserveGameplayQoLExitRequest() { return !g_exit_requested.exchange(true); }
 
@@ -743,8 +709,6 @@ bool GameplayQoLHandleSelection(std::string_view event_name, bool hook_verified)
     }
     return true;
   }
-  REXLOG_INFO("[DEBUG_SAULO][QoL] Exit Game menu recognized: {}; row selected; Fire action received",
-              MenuName(menu));
   RequestGameplayQoLExit();
   return true;
 }
@@ -757,7 +721,6 @@ void RequestGameplayQoLExit() {
   if (!ReserveGameplayQoLExitRequest()) {
     return;
   }
-  REXLOG_INFO("[DEBUG_SAULO][QoL] Exit Game handler executing; requesting the host exit");
   RequestExit(ExitClassification::kInGameQuit);
   const GameplayQoLHostExit host = g_exit_host.load();
   if (host != nullptr) {
@@ -781,12 +744,6 @@ bool EntityPostEventMatches(const uint8_t* base) {
   static const bool matches = MatchesFingerprint(iron_man_2::kEntityPostEventFingerprint, [base](uint32_t address) {
     return rex::memory::load_and_swap<uint32_t>(const_cast<uint8_t*>(base) + address);
   });
-  static std::atomic<bool> logged{false};
-  if (matches && !logged.exchange(true)) {
-#ifdef IM2_DEV_QOL_DIAGNOSTICS
-    REXLOG_INFO("[DEBUG_SAULO][QoL] Exit Game postEvent hook verified");
-#endif
-  }
   return matches;
 }
 

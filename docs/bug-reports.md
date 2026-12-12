@@ -1,6 +1,6 @@
 # Bug Report
 
-This document describes the launcher's Bug Report page, report tracking (My reports), fix confirmation, the optional crash report upload, the Worker and the private dashboard. The launcher is compiled with the address `wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports`. No Worker has been published yet: until the manual deployment described below, sending says the service cannot be reached, and Play is unaffected. No other game's address is used as a fallback.
+This document describes the launcher's Bug Report page, report tracking (My reports), fix confirmation, the optional crash report upload, the Worker and the private dashboard. The launcher is compiled with the address `wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports`. The production Worker is deployed at that address. If it cannot be reached, sending says so and Play is unaffected. No other game's address is used as a fallback.
 
 ## Launcher
 
@@ -36,7 +36,7 @@ With the status Awaiting player test, the screen asks "Did this fix the issue?" 
 
 ## Worker and dashboard
 
-Code in `server/iron-man-2-bug-reports`: SQLite Durable Object `IronMan2Reports` (binding `REPORTS`), WebSocket `/reports`, dashboard and API on administrative routes. Once deployed, the Worker answers at `https://iron-man-2-bug-reports.saulobenigno.workers.dev` (`workers_dev = true`; no account, route or secret is kept in the repository). `/health` answers with `service`, `protocol` and `build`, so a running deployment can be identified before the dashboard is opened. Schema changes are additive, without resetting the Durable Object, and work both ways with old and new launchers.
+Code in `server/iron-man-2-bug-reports`: SQLite Durable Object `IronMan2Reports` (binding `REPORTS`), WebSocket `/reports`, dashboard and API on administrative routes. The Worker answers at `https://iron-man-2-bug-reports.saulobenigno.workers.dev` (`workers_dev = true`; no account, route or secret is kept in the repository). `/health` answers with `service`, `protocol` and `build`, so a running deployment can be identified before the dashboard is opened. Schema changes are additive, without resetting the Durable Object, and work both ways with old and new launchers.
 
 Compatibility: the `hello` response carries `capabilities` (`report_schema`, `incident_feedback`, `incident_dump`, `incident_idempotent`, sizes). The launcher only sends what the service announced. Against an old service, the new fields (Title ID, Media ID, build, XEX SHA-256), `request_id` and the dump are left out of the request **and of the preview**: when the preview opens, the launcher asks the service what it accepts (`hello`, without sending a report), and the preview shows only what would be sent; with a crash report checked and a service without support, the preview says it will not be sent. If the service changes between the preview and the send, nothing is sent and the page asks for a new preview. If the service cannot be queried when the preview opens, the preview shows everything this launcher can send, and the send checks again. The technical data stays in the log, and "What was sent" shows what the service stored.
 
@@ -82,7 +82,7 @@ npx wrangler login                       # once, manual
 
 `.\tools\worker.ps1` validates the Worker folder, `wrangler.toml` (identity `iron-man-2-bug-reports`, entry point and imports, `package.json` without dependencies, `REPORTS`/`IronMan2Reports`, the v1 migration, the `WS_UPGRADE_LIMITER` namespace, `workers_dev` and the absence of placeholders, accounts, routes and secrets), then runs `npx --no-install wrangler deploy`. If `IM2_DASHBOARD_TOKEN` does not exist, it asks for a password of 16 characters or more, masked and typed twice, and sends it to `wrangler secret put` through standard input. An existing secret is preserved. It then checks `/health` (service identity, protocol and Worker build) and that `/admin/api/incidents` answers 401 without a token, and prints the dashboard address. Wrangler's exit code is preserved; 2 means the password was not accepted, 4 means the service check failed. `-DryRun` does not ask for a password or touch a secret. Without Wrangler, the script stops before any deployment and installs nothing.
 
-After the manual deployment, the dashboard is `https://iron-man-2-bug-reports.saulobenigno.workers.dev/admin`. The launcher address is the single value in `cmake/Launcher.cmake` (`IM2_BUG_REPORT_URL`), `wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports`; CMake and the launcher accept only `wss://.../reports` or `ws://localhost|127.0.0.1:<port>/reports`. No Worker is published until the maintainer runs the commands above.
+The dashboard is `https://iron-man-2-bug-reports.saulobenigno.workers.dev/admin`. The launcher address is the single value in `cmake/Launcher.cmake` (`IM2_BUG_REPORT_URL`), `wss://iron-man-2-bug-reports.saulobenigno.workers.dev/reports`; CMake and the launcher accept only `wss://.../reports` or `ws://localhost|127.0.0.1:<port>/reports`. Later deployments are run by the maintainer with the commands above.
 
 ## Tests
 

@@ -1,6 +1,7 @@
 // WebSocket client on WinHTTP: system proxy settings and certificate store, TLS by Windows.
 #include "online/websocket.h"
 
+#include <algorithm>
 #include <mutex>
 #include <vector>
 
@@ -174,15 +175,31 @@ bool http_get(const std::string& ws_url, const std::string& path, int timeout_ms
               WinHttpReceiveResponse(request, nullptr) &&
               WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                   WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-  const DWORD failure = ok ? 0 : GetLastError();
+  DWORD failure = ok ? 0 : GetLastError();
   if (ok) {
+    constexpr size_t kMost = 16 * 1024;
     out.status = int(status);
     out.body.clear();
     char buffer[2048];
-    DWORD read = 0;
-    while (out.body.size() < 16 * 1024 && WinHttpReadData(request, buffer, sizeof(buffer), &read) && read) {
-      out.body.append(buffer, read);
+    while (ok && out.body.size() < kMost) {
+      DWORD read = 0;
+      if (!WinHttpReadData(request, buffer, sizeof(buffer), &read)) {
+        ok = false;
+        failure = GetLastError();
+      }
+      if (!ok || !read) break;
+      out.body.append(buffer, std::min<size_t>(read, kMost - out.body.size()));
     }
+    // WinHTTP reports a connection closed short of Content-Length as a normal end.
+    DWORD declared = 0;
+    size = sizeof(declared);
+    if (ok && WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                  WINHTTP_HEADER_NAME_BY_INDEX, &declared, &size, WINHTTP_NO_HEADER_INDEX) &&
+        out.body.size() < std::min<size_t>(declared, kMost)) {
+      ok = false;
+      failure = ERROR_WINHTTP_CONNECTION_ERROR;
+    }
+    if (!ok) out.body.clear();
   }
   if (request) WinHttpCloseHandle(request);
   if (connection) WinHttpCloseHandle(connection);

@@ -14,6 +14,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <rex/bit.h>
@@ -248,8 +249,8 @@ void TestPatchInventory() {
   EXPECT(Has(ReadText(std::filesystem::path(IM2_PATCH_DIR) / "0052-gpu-plugin-thinlto.windows.patch"), "lldlto"));
 }
 
-// Log 039: DEVICE_HUNG with the guest-word wake (0233) and the blocking GPU waits it served; both were removed. The
-// temporary profile spans of 0234 to 0237 stay.
+// Log 039: DEVICE_HUNG with the guest-word wake (0233) and the blocking GPU waits it served; both were removed, and the
+// temporary frame profile spans of 0234 to 0237 went with the rest of the development diagnostics.
 void TestNoGuestWordWake() {
   const std::filesystem::path patches(IM2_PATCH_DIR);
   const std::string inventory = ReadText(patches / "patches.txt");
@@ -257,13 +258,39 @@ void TestNoGuestWordWake() {
   for (const char* name : {"0234-gpu-frame-profile-transfers.patch", "0235-d3d12-gpu-frame-profile-transfers.windows.patch",
                            "0236-vulkan-gpu-frame-profile-transfers.windows.patch",
                            "0237-vulkan-gpu-frame-profile-transfers.linux.patch"}) {
-    EXPECT(Has(inventory, name) && std::filesystem::exists(patches / name));
+    EXPECT(!Has(inventory, name) && !std::filesystem::exists(patches / name));
   }
   const std::string processor = ReadText(Sdk() / "src/gpu/xenos/command_processor.cpp");
   const std::string store = Between(processor, "void StoreReleaseHost(", "\n}");
   EXPECT(Has(store, "memory.StoreRelease32(physical, value)") && !Has(processor, "WakeGuestWordWaiters"));
   EXPECT(!std::filesystem::exists(Sdk() / "src/gpu/xenos/guest_wake.cpp"));
   EXPECT(!Has(ReadText(Sdk() / "src/gpu/xenos/CMakeLists.txt"), "guest_wake.cpp"));
+}
+
+// The final series and the host carry no temporary development diagnostics or their build switches.
+void TestNoTemporaryDiagnostics() {
+  const std::string marker_text = std::string("DEBUG_") + "SAULO";
+  const char* marker = marker_text.c_str();
+  const std::filesystem::path patches(IM2_PATCH_DIR);
+  for (const auto& entry : std::filesystem::directory_iterator(patches)) {
+    const std::string text = ReadText(entry.path());
+    EXPECT(!Has(text, marker) && !Has(text, "REX_DEV_DIAGNOSTICS"));
+    if (Has(text, marker) || Has(text, "REX_DEV_DIAGNOSTICS")) {
+      std::printf("  %s keeps a temporary diagnostic\n", entry.path().filename().string().c_str());
+    }
+  }
+  EXPECT(!Has(ReadText(Sdk() / "CMakeLists.txt"), "REX_DEV_DIAGNOSTICS"));
+  for (const char* file : {"src/kernel/process.cpp", "src/kernel/xma/decoder.cpp", "src/gpu/xenos/pipeline/texture/cache.cpp"}) {
+    const std::string text = ReadText(Sdk() / file);
+    EXPECT(!text.empty() && !Has(text, marker) && !Has(text, "REX_DEV_DIAGNOSTICS"));
+  }
+  const std::filesystem::path root(IM2_REPO_ROOT);
+  for (const char* file : {"src/gameplay_qol.cpp", "src/subtitles.cpp", "src/launcher_host.cpp", "src/window_host.cpp",
+                           "src/log_policy.h", "CMakeLists.txt", "cmake/Launcher.cmake"}) {
+    const std::string text = ReadText(root / file);
+    EXPECT(!text.empty() && !Has(text, marker) && !Has(text, "IM2_DEV_QOL_DIAGNOSTICS") &&
+           !Has(text, "IM2_DEV_GPU_DIAGNOSTICS"));
+  }
 }
 
 }  // namespace
@@ -283,7 +310,8 @@ int main() {
                           {"per-draw vertex residency", TestVertexResidency},
                           {"configuration defaults and aliases", TestConfiguration},
                           {"patch inventory", TestPatchInventory},
-                          {"no guest-word wake in the command processor", TestNoGuestWordWake}};
+                          {"no guest-word wake in the command processor", TestNoGuestWordWake},
+                          {"no temporary development diagnostics remain", TestNoTemporaryDiagnostics}};
   for (const Group& group : groups) {
     const int failures_before = g_failures;
     const int checks_before = g_checks;

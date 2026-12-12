@@ -41,7 +41,6 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "controller_db.h"
 #include "diagnostics.h"
 #include "display_configuration.h"
-#include "flight_telemetry.h"
 #include "frame_counter.h"
 #include "game_files.h"
 #include "game_manifest.h"
@@ -56,7 +55,6 @@ extern const rex::ppc::PPCImage kPPCImageConfig;
 #include "localization/achievement_text.h"
 #include "localization/game_text.h"
 #include "log_filter.h"
-#include "dev_gpu_diagnostics.h"
 #include "log_path.h"
 #include "modal_dialog.h"
 #include "platform.h"
@@ -237,8 +235,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
       MigrateSettingNamesInFile(shipped_config_);
       (void)registry.Load(shipped_config_, rex::SettingLayer::kTitle);
     }
-    // DEBUG_SAULO: temporary automatic GPU diagnostics in non-Release builds.
-    ApplyDevGpuDiagnostics(registry);
     EnterStartupPhase(StartupPhase::kSettingsLoad);
     LoadPlayerSettings(player_file);
     ConfigureHidMappingsFile(user_root, port_folder);
@@ -248,7 +244,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
 
     ApplyDetailedLogging();
     AttachLog(user_root);
-    ApplyDevGpuCaptureDirectory(registry, ActiveLogFile());
     InstallCrashReports();
     BeginSession();
     ApplyDerivedSettings();
@@ -331,7 +326,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     listener_guard_ = ui.AddEventListener(*this);
     LoadLauncherFonts(&ui.GetFonts(), WindowContentScale(ui));
     AttachWindowHost(ui, GetInput(), [this] { ToggleWindowMode(); });
-    SetFrameTelemetryGraphics(&GetGraphics());
     ModalDialog::AttachEscapeKey(ui);
     CreateFrameCounter(ui);
     const auto display = MonitorForSetting(ui.GetSettings().monitor.Get());
@@ -347,7 +341,8 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     startup.controller = ControllerSummary();
     LogStartupDiagnostics(settings_, display, ui.GetSettings().monitor.Get(), GameRoot(), startup);
     CheckWindowDisplay(handle, ui.GetSettings().monitor.Get());
-    StartHangWatchdog(handle, RuntimeFingerprint());
+    StartHangWatchdog(handle, RuntimeFingerprint(),
+                      [] { return HangWindowState{LocalInputAccepted(), WindowMinimized()}; });
     EnterStartupPhase(StartupPhase::kRunning);
     return rex::Ok();
   }
@@ -359,7 +354,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     LogSkipIntroState();
     LogSubtitlesState();
     ApplyAchievementToastSettings(Settings().achievement_notifications.Get());
-    LogFlightTelemetryState();
     LogUltrawideDiagnosticsState();
     EnterStartupPhase(StartupPhase::kGuestExecution);
     achievements_key_ =
@@ -399,9 +393,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
         LinkGameplayQoLPackage(title.GetFileSystem(), cache, Settings().language.Get());
     if (link.active) {
       REXLOG_INFO("Gameplay QoL: {}", link.summary);
-#ifdef IM2_DEV_QOL_DIAGNOSTICS
-      REXLOG_INFO("[DEBUG_SAULO][QoL] core package mounted and linked");
-#endif
     } else {
       REXLOG_WARN("Gameplay QoL: Exit Game not added, {}", link.summary);
     }
@@ -418,7 +409,6 @@ class LauncherHost final : public rex::app::TitleApp, private rex::ui::IUIEventL
     GraphicsAdapters().Shutdown();
     StopDisplayConfigurationWatch();
     ModalDialog::DetachEscapeKey();
-    SetFrameTelemetryGraphics(nullptr);
     DetachWindowHost();
     launcher_guard_ = {};
     listener_guard_ = {};

@@ -5,9 +5,11 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -403,6 +405,43 @@ std::unique_ptr<WebSocket> WebSocket::connect(const std::string& url, int timeou
   return socket;
 }
 
+namespace {
+
+// False for a reply that is cut short or badly framed. `head` is lower case and ends with the last header's CRLF.
+bool ReadBody(std::string_view head, std::string_view data, size_t most, std::string& body) {
+  body.clear();
+  if (const size_t coding = head.find("\r\ntransfer-encoding:"); coding != std::string_view::npos) {
+    if (head.substr(coding + 2, head.find("\r\n", coding + 2) - coding - 2).find("chunked") == std::string_view::npos)
+      return false;
+    for (size_t at = 0;;) {
+      const size_t line = data.find("\r\n", at);
+      if (line == std::string_view::npos) return false;
+      size_t size = 0;
+      const auto parsed = std::from_chars(data.data() + at, data.data() + line, size, 16);
+      if (parsed.ec != std::errc() || (parsed.ptr != data.data() + line && *parsed.ptr != ';') || size > 0xFFFFFF)
+        return false;
+      if (size == 0) return data.find("\r\n\r\n", line) != std::string_view::npos;
+      at = line + 2;
+      body.append(data.substr(at, std::min(size, most - body.size())));
+      if (body.size() == most) return true;
+      if (data.size() - at < size + 2 || data.substr(at + size, 2) != "\r\n") return false;
+      at += size + 2;
+    }
+  }
+  if (const size_t field = head.find("\r\ncontent-length:"); field != std::string_view::npos) {
+    size_t value = head.find(':', field) + 1;
+    while (value < head.size() && head[value] == ' ') ++value;
+    size_t length = 0;
+    if (std::from_chars(head.data() + value, head.data() + head.size(), length).ec != std::errc()) return false;
+    body = data.substr(0, std::min(length, most));
+    return body.size() == std::min(length, most);
+  }
+  body = data.substr(0, most);
+  return true;
+}
+
+}  // namespace
+
 bool http_get(const std::string& ws_url, const std::string& path, int timeout_ms, HttpResult& out, std::string* error) {
   WsUrl parts;
   if (!parse_ws_url(ws_url, parts, error)) return false;
@@ -417,7 +456,7 @@ bool http_get(const std::string& ws_url, const std::string& path, int timeout_ms
   std::string response;
   uint8_t chunk[2048];
   size_t got = 0;
-  while (response.size() < 20 * 1024 && socket->Read(chunk, sizeof(chunk), got, timeout_ms)) {
+  while (response.size() < 64 * 1024 && socket->Read(chunk, sizeof(chunk), got, timeout_ms)) {
     response.append(reinterpret_cast<char*>(chunk), got);
   }
   const size_t head_end = response.find("\r\n\r\n");
@@ -426,7 +465,13 @@ bool http_get(const std::string& ws_url, const std::string& path, int timeout_ms
     return false;
   }
   out.status = std::atoi(response.c_str() + 9);
-  out.body = response.substr(head_end + 4, 16 * 1024);
+  std::string head = response.substr(0, head_end + 2);
+  for (char& c : head) c = char(std::tolower(static_cast<unsigned char>(c)));
+  if (!ReadBody(head, std::string_view(response).substr(head_end + 4), 16 * 1024, out.body)) {
+    out.body.clear();
+    if (error) *error = "the online service's answer is incomplete or invalid";
+    return false;
+  }
   return true;
 }
 

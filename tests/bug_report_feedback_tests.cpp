@@ -3,6 +3,8 @@
 // tools/test.ps1 starts the Worker's own protocol code under Node for them and sets IM2_TEST_REPORT_SERVICE.
 // Run: iron_man_2_bug_report_feedback_tests
 
+#include "test_loopback.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -12,6 +14,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -379,6 +382,51 @@ void TestDumpChecks() {
   CHECK(FindCrashDump(log).problem == DumpProblem::kWrongSession);
 }
 
+// A file link the test removes itself, on every way out: the isolated folder's cleanup refuses to run over a link.
+class ScopedLink {
+ public:
+  ScopedLink(const fs::path& target, fs::path link) : link_(std::move(link)) {
+    std::error_code ec;
+    fs::create_symlink(target, link_, ec);
+    created_ = !ec;
+  }
+  ~ScopedLink() {
+    std::error_code ec;
+    if (created_ && fs::is_symlink(fs::symlink_status(link_, ec))) fs::remove(link_, ec);
+  }
+  ScopedLink(const ScopedLink&) = delete;
+  ScopedLink& operator=(const ScopedLink&) = delete;
+  bool created() const { return created_; }
+
+ private:
+  fs::path link_;
+  bool created_ = false;
+};
+
+void TestLinkFixtureLeavesNothing() {
+  std::printf("dump: the link fixture removes its link and leaves the target\n");
+  test_isolation::IsolatedTempDir dir("im2_br_link_fixture");
+  CHECK(dir.ok());
+  if (!dir.ok()) return;
+  const fs::path target = dir.path() / "target.bin";
+  const fs::path link = dir.path() / "link.dmp";
+  CHECK(test_isolation::WriteText(dir, target, "kept"));
+  std::error_code ec;
+  bool linked = false;
+  try {
+    const ScopedLink scoped(target, link);
+    linked = scoped.created();
+    throw std::runtime_error("a failure while the link exists");
+  } catch (const std::runtime_error&) {
+  }
+  if (!linked) std::printf("  (symbolic links are not available to this user; link case skipped)\n");
+  CHECK(!fs::exists(fs::symlink_status(link, ec)));
+  CHECK(ReadAll(target) == "kept");
+  const fs::path root = dir.path();
+  CHECK(dir.Cleanup());
+  CHECK(!fs::exists(fs::symlink_status(root, ec)));
+}
+
 void TestDumpMustBeRegularFile() {
   std::printf("dump: a directory or a link is not a dump\n");
   const fs::path dir = TempDir("im2_br_dump_regular");
@@ -390,8 +438,8 @@ void TestDumpMustBeRegularFile() {
 
   const fs::path target = dir / "elsewhere.bin";
   Put(target, SyntheticDump(kSession));
-  fs::create_symlink(target, dir / "iron_man_2_003.dmp", ec);
-  if (!ec) {
+  const ScopedLink link(target, dir / "iron_man_2_003.dmp");
+  if (link.created()) {
     CHECK(FindCrashDump(log).problem == DumpProblem::kNotRegular);
   } else {
     std::printf("  (symbolic links are not available to this user; link case skipped)\n");
@@ -1082,6 +1130,90 @@ void TestServiceFeedback(const std::string& url) {
   CHECK(fixed.has_value() && fixed->fixed_version == "0.14.1");
 }
 
+// Answers one request with the given pieces, a moment apart, then closes the connection unless told to hold it.
+class RawReply {
+ public:
+  explicit RawReply(std::vector<std::string> pieces, bool hold = false)
+      : thread_([this, pieces = std::move(pieces), hold] { Run(pieces, hold); }) {}
+  ~RawReply() {
+    stop_ = true;
+    thread_.join();
+  }
+  std::string url() const { return "ws://127.0.0.1:" + std::to_string(listener_.port()) + "/reports"; }
+
+ private:
+  void Run(const std::vector<std::string>& pieces, bool hold) {
+    using namespace test_loopback;
+    for (int i = 0; i < 100 && !stop_ && !Readable(listener_.socket_handle(), 50); ++i) {
+    }
+    if (stop_ || !Readable(listener_.socket_handle(), 0)) return;
+    const Socket client = accept(listener_.socket_handle(), nullptr, nullptr);
+    if (client == kNoSocket) return;
+    std::string request;
+    char buffer[1024];
+    while (request.find("\r\n\r\n") == std::string::npos && Readable(client, 2000)) {
+      const int count = recv(client, buffer, sizeof(buffer), 0);
+      if (count <= 0) break;
+      request.append(buffer, size_t(count));
+    }
+    for (const std::string& piece : pieces) {
+      send(client, piece.data(), int(piece.size()), kNoSignal);
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    for (int i = 0; hold && i < 200 && !stop_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CloseSocket(client);
+  }
+
+  test_loopback::Listener listener_;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+struct Got {
+  bool ok = false;
+  online::HttpResult result;
+};
+
+Got Get(std::vector<std::string> pieces, bool hold = false) {
+  RawReply server(std::move(pieces), hold);
+  Got got;
+  std::string error;
+  got.ok = online::http_get(server.url(), "/__test/stats", hold ? 400 : 3000, got.result, &error);
+  return got;
+}
+
+void TestHttpGetFraming() {
+  std::printf("http: fragmented, chunked, cut short, oversized and invalid answers\n");
+  const std::string ok = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+  const std::string sized = ok + "Content-Length: 10\r\n\r\n";
+  const std::string chunked = ok + "Transfer-Encoding: chunked\r\n\r\n";
+  for (const std::vector<std::string>& pieces :
+       {std::vector<std::string>{"HTTP/1.1 200 OK\r\nConte", "nt-Length: 10\r\n\r", "\nhel", "loworld"},
+        std::vector<std::string>{chunked, "5\r", "\nhello\r\n", "5;name=x\r\nwor", "ld\r\n0\r\nTrailer: 1\r\n\r\n"},
+        std::vector<std::string>{ok + "\r\nhello", "world"}}) {
+    const Got got = Get(pieces);
+    CHECK(got.ok && got.result.status == 200 && got.result.body == "helloworld");
+  }
+  const Got missing = Get({"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\ngone"});
+  CHECK(missing.ok && missing.result.status == 404 && missing.result.body == "gone");
+
+  const std::string large(40000, 'x');
+  const Got long_body = Get({ok + "Content-Length: 40000\r\n\r\n" + large});
+  CHECK(long_body.ok && long_body.result.body == large.substr(0, 16 * 1024));
+  const Got long_chunk = Get({chunked + "9c40\r\n" + large + "\r\n0\r\n\r\n"});
+  CHECK(long_chunk.ok && long_chunk.result.body == large.substr(0, 16 * 1024));
+
+  CHECK(!Get({}).ok);
+  CHECK(!Get({"HTTP/1.1 200 OK\r\nContent-Len"}).ok);
+  CHECK(!Get({sized + "hello"}).ok);
+  CHECK(!Get({chunked + "a\r\nhello"}).ok);
+  CHECK(!Get({chunked + "5\r\nhello\r\n"}).ok);
+  CHECK(!Get({chunked + "zz\r\nhello\r\n0\r\n\r\n"}).ok);
+  CHECK(!Get({chunked + "5\r\nhelloworld\r\n0\r\n\r\n"}).ok);
+  CHECK(!Get({chunked + "ffffffffffffffffffff\r\nhello\r\n0\r\n\r\n"}).ok);
+  CHECK(!Get({sized + "hello"}, true).ok);
+}
+
 void TestServiceUnreachable() {
   std::printf("service: an unreachable service is reported, nothing is lost\n");
   Remote remote = MakeRemote("ws://127.0.0.1:1/reports", "im2_br_net_user_f");
@@ -1576,6 +1708,7 @@ int main() {
   TestDumpIsOfThisSession();
   TestDumpChecks();
   TestDumpMustBeRegularFile();
+  TestLinkFixtureLeavesNothing();
   TestDumpRecheck();
   TestDumpIsOffUnlessAsked();
   TestChangedDumpIsNotSent();
@@ -1595,6 +1728,7 @@ int main() {
   TestTaskDestructorJoins();
   TestCancelRunsTheInterrupt();
   TestServiceUnreachable();
+  TestHttpGetFraming();
   TestPreviewShowsOnlyWhatTheServiceAccepts();
   TestUnknownBuildDiagnosticWithoutInstall();
   TestPendingStoreRoundTrip();

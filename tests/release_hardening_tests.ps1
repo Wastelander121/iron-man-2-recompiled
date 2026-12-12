@@ -62,6 +62,58 @@ foreach ($bad in '', 'x.zip', '..\IronMan2Recompiled-v0.0.1-windows-x64.zip', 'I
 Assert-Throws { Get-ReleaseNames '1.2' 'windows' } 'Not a release version' 'a malformed version is refused'
 Assert-Throws { Get-ReleaseNames $version 'macos' } 'Unsupported' 'an unknown platform is refused'
 
+# ---- updater test overrides exist only in development configurations, and no package carries them
+$launcherCmake = [IO.File]::ReadAllText((Join-Path $script:Root 'cmake\Launcher.cmake'))
+Assert-Check ($launcherCmake.Contains('$<$<NOT:$<CONFIG:Release>>:IM2_UPDATE_TEST_OVERRIDES>')) 'the launcher defines the overrides outside Release only'
+Assert-Check ($config.IndexOf('#if defined(IM2_UPDATE_TEST_OVERRIDES)') -lt $config.IndexOf('Environment("IM2_UPDATE_TEST")') -and
+    ($config -split '#if defined\(IM2_UPDATE_TEST_OVERRIDES\)').Count -eq 3) 'every override is compiled conditionally'
+Assert-Check ([IO.File]::ReadAllText((Join-Path $script:Tools 'check-appdir.sh')).Contains("-e 'Updater test mode'")) 'the AppDir check refuses a program with test overrides'
+
+# ---- the programs keep stack protection and identify themselves
+$topCmake = [IO.File]::ReadAllText((Join-Path $script:Root 'CMakeLists.txt'))
+Assert-Check ($topCmake.Contains('-fstack-protector-strong') -and $topCmake.IndexOf('-fstack-protector-strong') -lt $topCmake.IndexOf('add_library(')) 'every host target is built with the stack protector'
+$hostCmake = [IO.File]::ReadAllText((Join-Path $script:Root 'cmake\LauncherHost.cmake'))
+$versionResource = [IO.File]::ReadAllText((Join-Path $script:Root 'packaging\windows\iron_man_2_version.rc.in'))
+Assert-Check ($hostCmake.Contains('im2_add_version_resource(iron_man_2 ') -and $launcherCmake.Contains('im2_add_version_resource(trg-updater ')) 'both programs link a version resource'
+Assert-Check ($versionResource.Contains('FILEVERSION @IM2_VERSION_COMMA@') -and $versionResource.Contains('"ProductVersion", "@PROJECT_VERSION@"') -and
+    $versionResource.Contains('"OriginalFilename", "@IM2_INTERNAL_NAME@.exe"') -and -not $versionResource.Contains($version) -and
+    $versionResource -notmatch 'CompanyName|LegalCopyright') 'the version resource takes the project version and claims no company or copyright'
+
+Use-Scratch {
+    param($scratch)
+    function New-Program([int]$Characteristics) {
+        $bytes = New-Object byte[] 256
+        $bytes[0] = 0x4D; $bytes[1] = 0x5A
+        [BitConverter]::GetBytes([int]128).CopyTo($bytes, 0x3C)
+        [BitConverter]::GetBytes([uint32]0x4550).CopyTo($bytes, 128)
+        [BitConverter]::GetBytes([uint16]0x8664).CopyTo($bytes, 132)
+        [BitConverter]::GetBytes([uint16]0x20B).CopyTo($bytes, 152)
+        [BitConverter]::GetBytes([uint16]$Characteristics).CopyTo($bytes, 222)
+        $path = Join-Path $scratch 'iron_man_2.exe'
+        Write-TestBytes $path $bytes
+        return @(Get-ProgramHardeningProblems $path)
+    }
+    Assert-Check (@(New-Program 0x8160).Count -eq 0) 'a program with ASLR and DEP is accepted'
+    Assert-Check (((New-Program 0x8100) -join ';') -match 'ASLR or DEP') 'a program without ASLR is refused'
+    Assert-Check (((New-Program 0x8060) -join ';') -match 'ASLR or DEP') 'a program without DEP is refused'
+    Write-TestFile (Join-Path $scratch 'text.exe') ('not a program ' * 20)
+    Assert-Check (((Get-ProgramHardeningProblems (Join-Path $scratch 'text.exe')) -join ';') -match 'not an x64') 'a file that is not an x64 executable is refused'
+}
+
+# ---- packaging stages outside dist and never touches a folder the program was run from
+Assert-Check ($packageScript.Contains('$Stage = Join-Path $Scratch $Names.Folder') -and $packageScript -notmatch 'Join-Path \$Dist \$Names\.Folder') 'packaging stages in its own temporary folder'
+Assert-Check ($packageScript.Contains('$Clean = Join-Path $Dist "$($Names.Folder)-clean"') -and $packageScript.Contains('Get-ProgramHardeningProblems')) 'the inspection folder is separate and the programs are checked'
+
+# ---- the released helper is the tools\build-updater.ps1 build of the CMake target's own sources
+$helperSources = @(Get-UpdaterHelperSources $script:Root)
+Assert-Check ($helperSources -contains 'src/updater/helper_main.cpp' -and $helperSources -contains 'src/updater/install_transaction.cpp' -and
+    $launcherCmake.Contains('add_executable(trg-updater WIN32 EXCLUDE_FROM_ALL ${IM2_UPDATER_HELPER_SOURCES})')) "the helper build and the CMake target share one source list: $($helperSources -join ', ')"
+$updaterScript = [IO.File]::ReadAllText((Join-Path $script:Tools 'build-updater.ps1'))
+Assert-Check ($updaterScript.Contains('Get-UpdaterHelperSources') -and $updaterScript.Contains("'-fstack-protector-strong'") -and $updaterScript.Contains("'-static'") -and
+    $updaterScript.Contains("'--strip-all'") -and $updaterScript.Contains('trg-updater.manifest') -and $updaterScript -notmatch 'Remove-Item') 'the helper build reads that list, keeps the stack protector, the manifest and a static runtime, strips symbols and deletes no folder itself'
+Assert-Check ($packageScript.Contains("'out\build\trg-updater-clang64'") -and $packageScript.Contains('Get-UpdaterHelperProblems') -and
+    $packageScript -notmatch "BuildFiles = @\('iron_man_2\.exe', 'trg-updater\.exe'") 'packaging ships the tools\build-updater.ps1 helper, never the CMake target'
+
 # ---- license notices for the runtime that ships
 $thirdParty = [IO.File]::ReadAllText((Join-Path $script:Root 'packaging\licenses\THIRD-PARTY-LICENSES.txt'))
 $thirdPartyLinux = [IO.File]::ReadAllText((Join-Path $script:Root 'packaging\licenses\THIRD-PARTY-LICENSES-LINUX.txt'))
@@ -223,6 +275,7 @@ Test-Rejected 'a local path in ASCII' { param($f) Write-TestFile (Join-Path $f '
 Test-Rejected 'a local path in UTF-16' { param($f) [IO.File]::WriteAllBytes((Join-Path $f 'iron_man_2.exe'), [byte[]](0x4D, 0x5A, 0, 0) + [Text.Encoding]::Unicode.GetBytes('x C:\Fixture\Secret\ y')) } 'local path in file: iron_man_2.exe'
 Test-Rejected 'a local path with forward slashes' { param($f) Write-TestFile (Join-Path $f 'README.txt') 'C:/fixture/secret/x' } 'local path in file: README.txt'
 Test-Rejected 'a temporary debug marker' { param($f) Write-TestFile (Join-Path $f 'README.txt') 'x DEBUG_SAULO y' } 'DEBUG_SAULO marker in file: README.txt'
+Test-Rejected 'a program built with updater test overrides' { param($f) Write-TestFile (Join-Path $f 'iron_man_2.exe') 'MZ Updater test mode: reporting version 9.9.9 and more bytes to pass the header size check' } 'updater test overrides in file: iron_man_2.exe'
 foreach ($magic in 'XEX2', 'LIVE', 'PIRS', 'CON ') {
     Test-Rejected "an Xbox 360 file ($magic)" { param($f) Write-TestFile (Join-Path $f 'assets\launcher\x.txt') "${magic}0000" } 'Xbox 360 package or executable'
 }
@@ -402,6 +455,12 @@ Use-Scratch {
         Assert-Throws { Assert-RemovableReleaseFolder $unsafe $dist } '.' "deleting is refused for $shown"
     }
     Assert-Throws { Assert-RemovableReleaseFolder $staging '' } 'empty path' 'an empty allowed parent refuses deletion'
+    foreach ($leaf in 'user_data', 'game', 'logs', 'settings.toml') {
+        $played = Join-Path $staging $leaf
+        [IO.Directory]::CreateDirectory($played) | Out-Null
+        Assert-Throws { Assert-RemovableReleaseFolder $staging $dist } "holds $([regex]::Escape($leaf))" "a folder the program was run from is kept: $leaf"
+        [IO.Directory]::Delete($played)
+    }
 }
 
 # ---- the scripts as a user runs them

@@ -30,7 +30,6 @@ inline constexpr std::string_view kNormalLogPrefixes[] = {
     "Internal render resolution:",
     "Ultrawide diagnostics:",
     "Render target diagnostics:",
-    "Frame profile:",  // DEBUG_SAULO: temporary, remove with gpu.xenos.frame_profile
     "DXGI adapter:",
     "Vulkan device:",
     "Vulkan instance API version",

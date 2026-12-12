@@ -17,6 +17,7 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -171,9 +172,49 @@ bool ReadManifest(const UpdateJob& job, const InstallOptions& options, std::vect
   return true;
 }
 
+// A rename can reach the disk before the data it names, so a power cut could leave the new name empty.
+bool FlushToDisk(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  for (int attempt = 0;; ++attempt) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+      const bool flushed = FlushFileBuffers(file) != 0;
+      CloseHandle(file);
+      return flushed;
+    }
+    const DWORD error = GetLastError();
+    if (attempt == 20 || (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION)) {
+      return false;
+    }
+    Sleep(100);
+  }
+#else
+  const int file = open(path.c_str(), O_RDONLY);
+  if (file < 0) {
+    return false;
+  }
+  const bool flushed = fsync(file) == 0;
+  close(file);
+  return flushed;
+#endif
+}
+
 bool ReplaceFile(const std::filesystem::path& from, const std::filesystem::path& to) {
 #if defined(_WIN32)
-  return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  // Another process can hold a file for a moment; only those errors are retried, for up to two seconds.
+  for (int attempt = 0;; ++attempt) {
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+      return true;
+    }
+    const DWORD error = GetLastError();
+    if (attempt == 20 ||
+        (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION && error != ERROR_ACCESS_DENIED)) {
+      return false;
+    }
+    Sleep(100);
+  }
 #else
   return rename(from.c_str(), to.c_str()) == 0;
 #endif
@@ -195,17 +236,26 @@ bool FreeTemporaryName(const std::filesystem::path& folder, const std::string& s
   return false;
 }
 
+// A copy keeps its source's read-only attribute, which libc++ does not clear before deleting the file.
+void RemoveTemporary(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+#endif
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
 // The copy is written beside the target first, so the target is only ever swapped whole.
 bool CopyInto(const std::filesystem::path& from, const std::filesystem::path& to, const std::string& stem,
-              const InstallOptions& options) {
+              const InstallOptions& options, bool require_flush) {
   std::filesystem::path temporary;
   if (!FreeTemporaryName(to.parent_path(), stem, temporary)) {
     return false;
   }
   std::error_code ec;
   std::filesystem::copy_file(from, temporary, std::filesystem::copy_options::overwrite_existing, ec);
-  if (ec || !ReplaceFileOr(temporary, to, options)) {
-    std::filesystem::remove(temporary, ec);
+  if (ec || (!FlushToDisk(temporary) && require_flush) || !ReplaceFileOr(temporary, to, options)) {
+    RemoveTemporary(temporary);
     return false;
   }
   return true;
@@ -290,7 +340,8 @@ bool MakeBackup(const std::vector<ManifestEntry>& entries, const InstallOptions&
     }
     std::filesystem::copy_file(entry.target, entry.backup, std::filesystem::copy_options::overwrite_existing, ec);
     std::string hash_error;
-    if (ec || Sha256FileHex(entry.backup, hash_error) != Sha256FileHex(entry.target, hash_error)) {
+    if (ec || !FlushToDisk(entry.backup) ||
+        Sha256FileHex(entry.backup, hash_error) != Sha256FileHex(entry.target, hash_error)) {
       error = "Cannot back up " + entry.relative + ".";
       return false;
     }
@@ -339,7 +390,9 @@ bool Restore(const UpdateJob& job, const std::vector<JournalEntry>& changed) {
       continue;
     }
     InstallOptions plain;
-    if (!CopyInto(backup, target, ".trg-update-rollback-", plain) || Sha256FileHex(target, hash_error) != expected) {
+    // Restoring matters more than a failed flush.
+    if (!CopyInto(backup, target, ".trg-update-rollback-", plain, false) ||
+        Sha256FileHex(target, hash_error) != expected) {
       ok = false;
     }
   }
@@ -492,7 +545,7 @@ InstallOutcome InstallFiles(const UpdateJob& job, const InstallOptions& options,
       break;
     }
     changed.push_back({entry.relative, entry.existed});
-    if (!CopyInto(entry.source, entry.target, ".trg-update-", options)) {
+    if (!CopyInto(entry.source, entry.target, ".trg-update-", options, true)) {
       failure = "Cannot replace " + entry.relative + ".";
       break;
     }

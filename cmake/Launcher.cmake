@@ -156,12 +156,9 @@ target_compile_definitions(iron_man_2_launcher PRIVATE
     "IM2_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
     "IM2_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
     "IM2_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
-    "IM2_TRG_VERSION=\"${_trg_version}\"")
-# DEBUG_SAULO: temporary automatic GPU diagnostics in non-Release builds.
-target_compile_definitions(iron_man_2_launcher PUBLIC
-    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_GPU_DIAGNOSTICS=1>)
-target_compile_definitions(iron_man_2_launcher PUBLIC
-    $<$<NOT:$<CONFIG:Release>>:IM2_DEV_QOL_DIAGNOSTICS=1>)
+    "IM2_TRG_VERSION=\"${_trg_version}\""
+    # IM2_UPDATE_TEST* overrides for manual updater testing; release packages are built as Release.
+    $<$<NOT:$<CONFIG:Release>>:IM2_UPDATE_TEST_OVERRIDES>)
 
 if(IM2_BUG_REPORT_URL)
     string(TOLOWER "${IM2_BUG_REPORT_URL}" _incident_url)
@@ -178,7 +175,18 @@ endif()
 if(WIN32)
     target_sources(iron_man_2_launcher PRIVATE src/clipboard_win32.cpp src/online/websocket_win.cpp)
     target_link_libraries(iron_man_2_launcher PRIVATE shcore synchronization dxgi shell32 winhttp ws2_32 bcrypt)
-    add_executable(trg-updater WIN32 EXCLUDE_FROM_ALL
+    # Identifies a shipped executable in its file properties.
+    function(im2_add_version_resource target description)
+        set(IM2_INTERNAL_NAME "${target}")
+        set(IM2_FILE_DESCRIPTION "${description}")
+        set(IM2_VERSION_COMMA "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
+        set(_resource "${CMAKE_CURRENT_BINARY_DIR}/${target}_version.rc")
+        configure_file("${PROJECT_SOURCE_DIR}/packaging/windows/iron_man_2_version.rc.in" "${_resource}" @ONLY)
+        add_library(${target}_version_info OBJECT EXCLUDE_FROM_ALL "${_resource}")
+        target_link_libraries(${target} PRIVATE ${target}_version_info)
+    endfunction()
+    # Release packages ship tools\build-updater.ps1's build of these sources instead of this target.
+    set(IM2_UPDATER_HELPER_SOURCES
         src/updater/helper_main.cpp
         src/updater/install_transaction.cpp
         src/updater/sha256.cpp
@@ -186,10 +194,12 @@ if(WIN32)
         src/updater/update_journal.cpp
         src/updater/update_paths.cpp
         src/updater/update_platform.cpp)
+    add_executable(trg-updater WIN32 EXCLUDE_FROM_ALL ${IM2_UPDATER_HELPER_SOURCES})
     target_include_directories(trg-updater PRIVATE src)
     target_compile_definitions(trg-updater PRIVATE IM2_UPDATER_HELPER_BUILD=1)
     target_link_libraries(trg-updater PRIVATE shell32)
     set_target_properties(trg-updater PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    im2_add_version_resource(trg-updater "Iron Man 2 Recompiled Updater")
 else()
     target_sources(iron_man_2_launcher PRIVATE src/clipboard_sdl.cpp src/online/websocket_posix.cpp)
     target_link_libraries(iron_man_2_launcher PRIVATE ${CMAKE_DL_LIBS})

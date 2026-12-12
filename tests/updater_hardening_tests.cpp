@@ -579,6 +579,122 @@ void TestInstallRollback() {
   CHECK(ReadJournalState(install.workspace) == JournalState::kRolledBack);
 }
 
+#if defined(_WIN32)
+void TestTransientLock() {
+  std::printf("install transaction: a file held for a moment is retried\n");
+  Install install = MakeInstall("transient");
+  HANDLE held = INVALID_HANDLE_VALUE;
+  std::thread releaser;
+  InstallOptions options;
+  // After preflight, so the replacement itself meets the lock.
+  options.log = [&](std::string_view line) {
+    if (!line.starts_with("replacing ")) {
+      return;
+    }
+    held = CreateFileW((install.install / "rexruntime.dll").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    releaser = std::thread([&held] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      CloseHandle(held);
+    });
+  };
+  const InstallOutcome outcome = InstallFiles(install.job, options, false);
+  if (releaser.joinable()) {
+    releaser.join();
+  }
+  CHECK(held != INVALID_HANDLE_VALUE);
+  CHECK(outcome.status == InstallStatus::kSuccess);
+  CHECK(ReadFile(install.install / "rexruntime.dll") == "new runtime");
+  CHECK(NoTemporaries(install.install));
+}
+
+void TestPermanentLock() {
+  std::printf("install transaction: a file that stays held rolls back after bounded retries\n");
+  Install install = MakeInstall("permanent");
+  HANDLE held = INVALID_HANDLE_VALUE;
+  InstallOptions options;
+  options.log = [&](std::string_view line) {
+    if (line.starts_with("replacing ")) {
+      held = CreateFileW((install.install / "rexruntime.dll").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+  };
+  const auto start = std::chrono::steady_clock::now();
+  const InstallOutcome outcome = InstallFiles(install.job, options, false);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(held != INVALID_HANDLE_VALUE);
+  CloseHandle(held);
+  CHECK(outcome.status == InstallStatus::kInstallFailedRolledBack);
+  CHECK(elapsed >= std::chrono::milliseconds(1900) && elapsed < std::chrono::seconds(20));
+  CHECK(OldVersion(install) && ProtectedIntact(install));
+  CHECK(NoTemporaries(install.install));
+  CHECK(ReadJournalState(install.workspace) == JournalState::kRolledBack);
+}
+
+// A read-only file cannot be opened for writing, so flushing it fails.
+void SetReadOnly(const std::filesystem::path& path, bool read_only) {
+  CHECK(SetFileAttributesW(path.c_str(), read_only ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL) != 0);
+}
+
+void TestFlushFailure() {
+  std::printf("install transaction: a file that cannot be flushed is never swapped in\n");
+  Install staged = MakeInstall("flush-staged");
+  SetReadOnly(staged.job.staging_dir / "rexruntime.dll", true);
+  InstallOutcome outcome = InstallFiles(staged.job, {}, false);
+  CHECK(outcome.status == InstallStatus::kInstallFailedRolledBack);
+  CHECK(outcome.error.find("rexruntime.dll") != std::string::npos);
+  CHECK(OldVersion(staged) && ProtectedIntact(staged));
+  CHECK(NoTemporaries(staged.install));
+
+  Install backup = MakeInstall("flush-backup");
+  InstallOptions after_preflight;
+  after_preflight.free_space = [&](const std::filesystem::path&) {
+    SetReadOnly(backup.install / "rexruntime.dll", true);
+    return std::optional<std::uintmax_t>(1ull << 40);
+  };
+  outcome = InstallFiles(backup.job, after_preflight, false);
+  SetReadOnly(backup.install / "rexruntime.dll", false);
+  CHECK(outcome.status == InstallStatus::kBackupFailed);
+  CHECK(outcome.error.find("Cannot back up rexruntime.dll") != std::string::npos);
+  CHECK(OldVersion(backup) && ProtectedIntact(backup));
+  CHECK(ReadJournalState(backup.workspace) == JournalState::kNone);
+}
+
+void TestRestoreWithoutFlush() {
+  std::printf("rollback and recovery restore even when the flush fails\n");
+  Install rolled = MakeInstall("flush-rollback");
+  int replacements = 0;
+  InstallOptions fail;
+  fail.log = [&](std::string_view line) {
+    if (line.starts_with("replacing ")) {
+      SetReadOnly(rolled.job.backup_dir / "rexruntime.dll", true);
+    }
+  };
+  fail.replace = [&replacements](const std::filesystem::path& from, const std::filesystem::path& to) {
+    if (++replacements == 3) {
+      return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    return !ec;
+  };
+  CHECK(InstallFiles(rolled.job, fail, false).status == InstallStatus::kInstallFailedRolledBack);
+  CHECK(OldVersion(rolled) && ProtectedIntact(rolled));
+  CHECK(NoTemporaries(rolled.install));
+  SetReadOnly(rolled.install / "rexruntime.dll", false);
+
+  Install recovered = MakeInstall("flush-recovery");
+  InstallOptions stop;
+  stop.interrupt = [](std::string_view at) { return at == "verified"; };
+  CHECK(InstallFiles(recovered.job, stop, false).status == InstallStatus::kInterrupted);
+  SetReadOnly(recovered.job.backup_dir / "rexruntime.dll", true);
+  CHECK(RecoverInstall(recovered.job, {}).status == InstallStatus::kRecovered);
+  CHECK(OldVersion(recovered) && ProtectedIntact(recovered));
+  CHECK(NoTemporaries(recovered.install));
+  SetReadOnly(recovered.install / "rexruntime.dll", false);
+}
+#endif
+
 void TestPreflight() {
   std::printf("install transaction: preflight refuses before touching anything\n");
   Install tampered = MakeInstall("tampered");
@@ -977,6 +1093,12 @@ int main() {
   TestJournalStates();
   TestInstallSuccess();
   TestInstallRollback();
+#if defined(_WIN32)
+  TestTransientLock();
+  TestPermanentLock();
+  TestFlushFailure();
+  TestRestoreWithoutFlush();
+#endif
   TestPreflight();
   TestInvalidJobs();
   TestRecovery();

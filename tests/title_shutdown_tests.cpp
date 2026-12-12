@@ -313,21 +313,19 @@ void TestEveryShutdownPathSharesTheStopSequence() {
   CHECK(Has(inventory, "0227-graphics-interrupts-during-title-stop.patch"));
 }
 
-// Log 034: ThreadRender overran the stop timeout while spinning in guest code. The overrun warning names the guest
-// loop through lr, and only logs: the thread is never forced to stop.
-void TestOverrunningThreadLogsGuestRegisters() {
-  std::printf("[shutdown] a guest thread that overruns the stop timeout is logged with its guest registers (0232)\n");
+// A guest thread that overruns the stop timeout is warned about and closes the interrupt gate; it is never forced to
+// stop from the warning, and the temporary register dump of the investigation is gone.
+void TestOverrunningThreadIsOnlyWarned() {
+  std::printf("[shutdown] a guest thread that overruns the stop timeout is warned about, not forced\n");
   const std::string process = ReadText(std::string(IM2_SDK_SOURCE_DIR) + "/src/kernel/process.cpp");
   const size_t warning = process.find("REXSYS_WARN(\"Guest thread {:08X} '{}' entry {:08X} still running after {} ms\"");
   CHECK(warning != std::string::npos);
   const size_t lambda_end = process.find("\n  });", warning);
   CHECK(lambda_end != std::string::npos);
   const std::string overrun = process.substr(warning, lambda_end - warning);
-  CHECK(Has(overrun, "thread->GetThreadState()") && Has(overrun, "GetContext()"));
-  CHECK(Has(overrun, "lr={:08X} ctr={:08X} r1={:08X}"));
-  CHECK(!Has(overrun, "Terminate") && !Has(overrun, "Suspend"));
+  CHECK(!Has(overrun, "Terminate") && !Has(overrun, "Suspend") && !Has(overrun, "lr={:08X}"));
   const std::string inventory = ReadText(std::string(IM2_PATCH_DIR) + "/patches.txt");
-  CHECK(Has(inventory, "0232-shutdown-overrun-guest-registers.patch"));
+  CHECK(!Has(inventory, "0232-shutdown-overrun-guest-registers.patch"));
 }
 
 void TestPacketOutcome() {
@@ -350,7 +348,7 @@ int main() {
   TestClosedGateLeavesGuestWaitBlocked();
   TestConcurrentTerminateReleasesOnce();
   TestEveryShutdownPathSharesTheStopSequence();
-  TestOverrunningThreadLogsGuestRegisters();
+  TestOverrunningThreadIsOnlyWarned();
   g_failures += title_harness::g_harness_failures;
   std::printf("%d checks, %d failures\n%s\n", g_checks, g_failures, g_failures ? "FAIL" : "PASS");
   return g_failures ? 1 : 0;

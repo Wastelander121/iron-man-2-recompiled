@@ -6,10 +6,10 @@ memory address or register, the last value read, the mask, the comparison, the r
 guest writer that stopped can be identified. The wait semantics and the stop itself are unchanged. Shared.
 
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index 03a8f37..bc21058 100644
+index 1a385b2..04614ec 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
-@@ -1020,6 +1020,8 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1018,6 +1018,8 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
  
    bool matched = false;
    u32 attempts = 0;
@@ -18,7 +18,7 @@ index 03a8f37..bc21058 100644
    const auto back_off = [&attempts] {
      constexpr u32 kYields = 16;
      constexpr u32 kLongestSleepMicroseconds = 1000;
-@@ -1033,7 +1035,6 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1031,7 +1033,6 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
      ++attempts;
    };
    do {
@@ -26,17 +26,17 @@ index 03a8f37..bc21058 100644
      if (is_memory) {
        value = LoadAcquire(physical_memory_, poll_reg_addr & ~static_cast<u32>(0x3));
        value = xenos::GPUSwap(value, static_cast<xenos::Endian>(poll_reg_addr & 0x3));
-@@ -1075,6 +1076,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+@@ -1073,6 +1074,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
          break;
      }
      if (!matched) {
 +      if (!attempts) {
 +        wait_start = std::chrono::steady_clock::now();
 +      }
-       const ProfileScope guest_wait(ProfileTime::kGuestWait);
        PollBackgroundWork();
        PrepareForWait(is_memory, poll_reg_addr, attempts);
-@@ -1088,6 +1092,16 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
+       if (wait >= 0x100 && attempts >= 16 && graphics_system_->IsVSyncEnabled()) {
+@@ -1085,6 +1089,16 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
        }
        ReturnFromWait(is_memory, poll_reg_addr, attempts);
        if (!worker_running_) {

@@ -779,7 +779,7 @@ index 365c226..a1ed662 100644
  long long Seconds(int milliseconds) {
    if (milliseconds <= 0) {
      return 0;
-@@ -297,109 +618,370 @@ long long Seconds(int milliseconds) {
+@@ -297,109 +618,419 @@ long long Seconds(int milliseconds) {
    return std::max<long long>(1, (static_cast<long long>(milliseconds) + 999) / 1000);
  }
  
@@ -891,8 +891,46 @@ index 365c226..a1ed662 100644
 -    return "curl is needed to download. Install it with your package manager.";
 +constexpr const char* kResultMarker = "DCPHTTP ";
 +constexpr size_t kHoldBytes = size_t(64) << 10;
++constexpr size_t kHoldLimit = size_t(1) << 20;
 +
 +constexpr const char* kRetryMarker = "IM2RETRY ";
++
++// The Retry-After of the header dump curl wrote ahead of the result line, for curl without %header{} (before 7.84).
++long long DumpedRetryAfter(const std::string& dump) {
++  long long seconds = -1;
++  size_t line_start = 0;
++  while (line_start < dump.size()) {
++    size_t line_end = dump.find('\n', line_start);
++    if (line_end == std::string::npos) {
++      line_end = dump.size();
++    }
++    constexpr std::string_view kName = "retry-after:";
++    if (line_end - line_start >= kName.size()) {
++      bool match = true;
++      for (size_t i = 0; i < kName.size() && match; ++i) {
++        match = std::tolower(static_cast<unsigned char>(dump[line_start + i])) == kName[i];
++      }
++      if (match) {
++        seconds = ParseRetryAfter(dump.substr(line_start + kName.size(), line_end - line_start - kName.size()));
++      }
++    }
++    line_start = line_end + 1;
++  }
++  return seconds;
++}
++
++// The status of the last complete status line in the header dump, 0 while none has arrived.
++int DumpedStatus(const std::string& dump) {
++  int status = 0;
++  for (size_t at = dump.find("HTTP/"); at != std::string::npos; at = dump.find("HTTP/", at + 1)) {
++    const size_t space = dump.find(' ', at);
++    const size_t line_end = dump.find('\n', at);
++    if ((at == 0 || dump[at - 1] == '\n') && line_end != std::string::npos && space < line_end) {
++      status = std::atoi(dump.c_str() + space + 1);
++    }
++  }
++  return status;
++}
 +
 +struct CurlResult {
 +  int status = 0;
@@ -913,17 +951,20 @@ index 365c226..a1ed662 100644
 +  if (const size_t space = line.find(' '); space != std::string::npos) {
 +    result.redirect = line.substr(space + 1);
 +  }
-+  // curl before 7.84 has no %header{}: the line then holds the literal text and the value stays unknown.
 +  if (const size_t retry = text.rfind(kRetryMarker); retry != std::string::npos && retry > at) {
 +    const size_t value = retry + std::char_traits<char>::length(kRetryMarker);
 +    const size_t end = text.find('\n', value);
 +    result.retry_after_ms = ParseRetryAfter(text.substr(value, end == std::string::npos ? std::string::npos : end - value));
 +  }
++  // curl before 7.84 has no %header{}: that line holds the literal text, so the header dump supplies the value.
++  if (result.retry_after_ms < 0) {
++    result.retry_after_ms = DumpedRetryAfter(text.substr(0, at));
++  }
 +  return result;
 +}
 +
-+// One request without curl's own redirect handling. A response body is held back until curl exits or enough has
-+// arrived that it cannot be a redirect page, so a redirect's body never reaches the caller's sink.
++// One request without curl's own redirect handling. A response body is held back until curl exits or the header
++// dump shows a 200, so a redirect or error page never reaches the caller's sink.
 +Hop FetchHop(const std::string& url, const ParsedUrl& target, bool send_headers, Clock::time_point started,
 +             const HttpOptions& options, const Sink& sink, Task* task, HttpReport& report, std::string& error,
 +             std::string& location) {
@@ -934,9 +975,9 @@ index 365c226..a1ed662 100644
 +
 +  // -q must stay first: it keeps a user's .curlrc from turning off certificate checks or following redirects.
 +  std::vector<std::string> arguments = {
-+      "-q", "-sS", "-f", "-N", "--proto", target.Secure() ? "=https" : "=http", "--connect-timeout",
++      "-q", "-sS", "-N", "--proto", target.Secure() ? "=https" : "=http", "--connect-timeout",
 +      std::to_string(Seconds(options.connect_timeout_ms)), "--speed-limit", "1", "--speed-time",
-+      std::to_string(Seconds(options.receive_timeout_ms)), "-A", options.user_agent, "-w",
++      std::to_string(Seconds(options.receive_timeout_ms)), "-A", options.user_agent, "-D", "/dev/stderr", "-w",
 +      "%{stderr}" + std::string(kResultMarker) + "%{http_code} %{redirect_url}\\n" + kRetryMarker +
 +          "%header{retry-after}\\n"};
 +  if (options.total_timeout_ms > 0) {
@@ -971,6 +1012,7 @@ index 365c226..a1ed662 100644
 +  std::string diagnostics;
 +  std::string held;
 +  bool releasing = false;
++  bool discarding = false;
 +  bool receiving = false;
 +  bool out_open = true;
 +  bool err_open = true;
@@ -1032,9 +1074,14 @@ index 365c226..a1ed662 100644
 +          if (!deliver(buffer.data(), size_t(count))) {
 +            return Hop::kFailed;
 +          }
-+        } else {
++        } else if (!discarding) {
 +          held.append(buffer.data(), size_t(count));
-+          if (held.size() > kHoldBytes) {
++          // curl dumps the headers before the body, so only a 200 body is released early; an error page is dropped.
++          const int status = held.size() > kHoldBytes ? DumpedStatus(diagnostics) : 0;
++          if (status != 0 && status != 200) {
++            discarding = true;
++            held.clear();
++          } else if (status == 200 || held.size() > kHoldLimit) {
 +            releasing = true;
 +            if (!deliver(held.data(), held.size())) {
 +              return Hop::kFailed;
@@ -1101,10 +1148,12 @@ index 365c226..a1ed662 100644
 -    out.clear();
 -    redirect = space == std::string::npos ? std::string() : status_line.substr(space + 1);
 -    return redirect.empty() ? "The server sent an invalid redirect." : "";
++  // Judged here, not by -f: with it curl 7.68 quits before dumping the headers that carry Retry-After.
++  if (report.status >= 400) {
++    error = StatusError(report);
++    return Hop::kFailed;
++  }
 +  switch (exit_code) {
-+    case 22:
-+      error = StatusError(report);
-+      break;
 +    case 28:
 +      report.timed_out = true;
 +      report.transient = true;

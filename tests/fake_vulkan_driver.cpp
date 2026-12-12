@@ -118,7 +118,7 @@ void VKAPI_CALL GetPhysicalDeviceMemoryProperties(VkPhysicalDevice handle, VkPhy
 }
 
 VkResult VKAPI_CALL EnumerateInstanceVersion(uint32_t* version) {
-  *version = VK_API_VERSION_1_3;
+  *version = VK_MAKE_VERSION(1, 3, 0);
   return VK_SUCCESS;
 }
 

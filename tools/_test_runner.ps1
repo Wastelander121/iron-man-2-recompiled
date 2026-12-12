@@ -22,6 +22,239 @@ function Stop-ProcessTree([System.Diagnostics.Process]$Process) {
     try { [void]$Process.WaitForExit(5000) } catch { $null = $_ }
 }
 
+function Initialize-OwnedProcessType {
+    if ('Im2OwnedProcess' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class Im2OwnedProcess : IDisposable {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute;
+        public uint dwFlags; public short wShowWindow; public short cbReserved2; public IntPtr lpReserved2;
+        public IntPtr hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BASIC_LIMIT {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
+        public UIntPtr Affinity; public uint PriorityClass, SchedulingClass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS { public ulong Reads, Writes, Others, ReadBytes, WriteBytes, OtherBytes; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct EXTENDED_LIMIT {
+        public BASIC_LIMIT Basic; public IO_COUNTERS Io;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BASIC_ACCOUNTING {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref EXTENDED_LIMIT info, int length);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out BASIC_ACCOUNTING info, int length, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, ref SECURITY_ATTRIBUTES sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes,
+                                      bool inheritHandles, uint flags, IntPtr environment, string directory, ref STARTUPINFO startup,
+                                      out PROCESS_INFORMATION info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+
+    IntPtr job, process;
+    public int Id { get; private set; }
+
+    static IntPtr OpenStandardHandle(string path, bool write, ref SECURITY_ATTRIBUTES inheritable) {
+        // GENERIC_READ or GENERIC_WRITE; shared read, write and delete; OPEN_EXISTING or CREATE_ALWAYS.
+        IntPtr handle = CreateFileW(path, write ? 0x40000000u : 0x80000000u, 7, ref inheritable, write ? 2u : 3u, 0, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot open " + path);
+        return handle;
+    }
+
+    // Started suspended and placed in a kill-on-close job before it runs, so no descendant can be created outside the job.
+    public static Im2OwnedProcess Start(string file, string arguments, string directory, string stdoutPath, string stderrPath) {
+        var owned = new Im2OwnedProcess();
+        IntPtr input = IntPtr.Zero, output = IntPtr.Zero, error = IntPtr.Zero;
+        try {
+            owned.job = CreateJobObjectW(IntPtr.Zero, null);
+            if (owned.job == IntPtr.Zero) throw new Win32Exception();
+            var limits = new EXTENDED_LIMIT();
+            limits.Basic.LimitFlags = 0x2000;  // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if (!SetInformationJobObject(owned.job, 9, ref limits, Marshal.SizeOf(typeof(EXTENDED_LIMIT)))) throw new Win32Exception();
+            var inheritable = new SECURITY_ATTRIBUTES();
+            inheritable.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+            inheritable.bInheritHandle = 1;
+            input = OpenStandardHandle("NUL", false, ref inheritable);
+            output = OpenStandardHandle(stdoutPath, true, ref inheritable);
+            error = OpenStandardHandle(stderrPath, true, ref inheritable);
+            var startup = new STARTUPINFO();
+            startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            startup.dwFlags = 0x100;  // STARTF_USESTDHANDLES
+            startup.hStdInput = input; startup.hStdOutput = output; startup.hStdError = error;
+            var command = new StringBuilder("\"" + file + "\" " + arguments);
+            PROCESS_INFORMATION info;
+            // CREATE_SUSPENDED | CREATE_NO_WINDOW
+            if (!CreateProcessW(file, command, IntPtr.Zero, IntPtr.Zero, true, 0x08000004, IntPtr.Zero, directory, ref startup, out info)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot start " + file);
+            }
+            owned.process = info.hProcess;
+            owned.Id = info.dwProcessId;
+            if (!AssignProcessToJobObject(owned.job, info.hProcess)) {
+                var failure = new Win32Exception();
+                TerminateProcess(info.hProcess, 1);
+                CloseHandle(info.hThread);
+                throw failure;
+            }
+            ResumeThread(info.hThread);
+            CloseHandle(info.hThread);
+            return owned;
+        } catch {
+            owned.Dispose();
+            throw;
+        } finally {
+            foreach (IntPtr handle in new[] { input, output, error }) { if (handle != IntPtr.Zero) CloseHandle(handle); }
+        }
+    }
+
+    public bool HasExited { get { return WaitForSingleObject(process, 0) == 0; } }
+    public bool WaitForExit(int milliseconds) { return WaitForSingleObject(process, (uint)Math.Max(0, milliseconds)) == 0; }
+    public int ExitCode {
+        get {
+            uint code;
+            if (!GetExitCodeProcess(process, out code)) throw new Win32Exception();
+            return unchecked((int)code);
+        }
+    }
+    public int ActiveProcesses {
+        get {
+            BASIC_ACCOUNTING info;
+            if (!QueryInformationJobObject(job, 1, out info, Marshal.SizeOf(typeof(BASIC_ACCOUNTING)), IntPtr.Zero)) throw new Win32Exception();
+            return (int)info.ActiveProcesses;
+        }
+    }
+    public int[] ProcessIds() {
+        const int capacity = 1024;
+        int size = 8 + IntPtr.Size * capacity;
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try {
+            if (!QueryInformationJobObject(job, 3, buffer, size, IntPtr.Zero)) throw new Win32Exception();
+            int count = Math.Min(capacity, Marshal.ReadInt32(buffer, 4));
+            var ids = new int[count];
+            for (int i = 0; i < count; ++i) ids[i] = (int)Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64();
+            return ids;
+        } finally {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    // Ends every process of the job and waits at most the limit; the IDs still alive are returned. A process leaves the
+    // job's count before its handles, its current directory among them, are closed: only its signaled object says they are.
+    public int[] Stop(int milliseconds) {
+        var clock = Stopwatch.StartNew();
+        var members = new Dictionary<int, IntPtr>();
+        try {
+            foreach (int id in ProcessIds()) {
+                IntPtr handle = OpenProcess(0x00100000, false, id);  // SYNCHRONIZE
+                if (handle != IntPtr.Zero) members[id] = handle;
+                else if (Marshal.GetLastWin32Error() != 87) throw new Win32Exception();  // 87: already gone
+            }
+            if (ActiveProcesses > 0) TerminateJobObject(job, 1);
+            while (ActiveProcesses > 0 && clock.ElapsedMilliseconds < milliseconds) Thread.Sleep(50);
+            var alive = new List<int>(ActiveProcesses > 0 ? ProcessIds() : new int[0]);
+            foreach (var member in members) {
+                int remaining = (int)Math.Max(0, milliseconds - clock.ElapsedMilliseconds);
+                if (WaitForSingleObject(member.Value, (uint)remaining) != 0 && !alive.Contains(member.Key)) alive.Add(member.Key);
+            }
+            if (!WaitForExit((int)Math.Max(0, milliseconds - clock.ElapsedMilliseconds)) && !alive.Contains(Id)) alive.Add(Id);
+            return alive.ToArray();
+        } finally {
+            foreach (IntPtr handle in members.Values) CloseHandle(handle);
+        }
+    }
+
+    public void Dispose() {
+        if (process != IntPtr.Zero) { CloseHandle(process); process = IntPtr.Zero; }
+        if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+    }
+}
+'@ -ErrorAction Stop
+}
+
+# A program and every process it starts, owned by this run, with standard input closed and the output in two files. On
+# Windows they share a job object: taskkill /T follows parent IDs, which misses what Git's msys bash forks once a parent ended.
+function Start-OwnedProcess([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string]$StdoutPath, [string]$StderrPath) {
+    $argumentText = ConvertTo-ArgumentString $Arguments
+    if ($env:OS -eq 'Windows_NT') {
+        Initialize-OwnedProcessType
+        return [pscustomobject]@{ Job = [Im2OwnedProcess]::Start($File, $argumentText, $WorkingDirectory, $StdoutPath, $StderrPath); Process = $null }
+    }
+    $process = Start-Process -FilePath $File -ArgumentList $argumentText -WorkingDirectory $WorkingDirectory -PassThru `
+        -RedirectStandardInput '/dev/null' -RedirectStandardOutput $StdoutPath -RedirectStandardError $StderrPath
+    $null = $process.Handle
+    return [pscustomobject]@{ Job = $null; Process = $process }
+}
+
+function Test-OwnedProcessExited($Owned) {
+    if ($Owned.Job) { return $Owned.Job.HasExited }
+    return $Owned.Process.HasExited
+}
+
+function Get-OwnedProcessExitCode($Owned) {
+    if ($Owned.Job) { return $Owned.Job.ExitCode }
+    return $Owned.Process.ExitCode
+}
+
+# Stops whatever is left of the program and its descendants, waits at most $Seconds and releases the handles. Returns the
+# process IDs still alive, so the caller can fail on them.
+function Stop-OwnedProcess($Owned, [int]$Seconds = 10) {
+    if (-not $Owned) { return @() }
+    if ($Owned.Job) {
+        try { return @($Owned.Job.Stop($Seconds * 1000)) } finally { $Owned.Job.Dispose() }
+    }
+    $process = $Owned.Process
+    try {
+        if (-not $process.HasExited) { try { $process.Kill($true) } catch { $null = $_ } }
+        if ($process.WaitForExit($Seconds * 1000)) { return @() }
+        return @($process.Id)
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Stop-LiveStreams {
     foreach ($stream in $script:LiveStreams.ToArray()) { Stop-ProcessTree $stream.Process }
     $script:LiveStreams.Clear()
