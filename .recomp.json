@@ -1,0 +1,76 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Iron Man 2",
+  "system": "Xbox 360",
+  "type": "recomp",
+  "original": [
+    {
+      "region": "USA",
+      "revision": "0.0.0.1",
+      "serial": "53450836"
+    },
+    {
+      "region": "Europe",
+      "revision": "0.0.0.1",
+      "serial": "53450836"
+    }
+  ],
+  "project": "Iron Man 2 Recompiled",
+  "status": "released",
+  "targets": [
+    "Windows x64",
+    "Linux x86-64",
+    "Steam Deck"
+  ],
+  "toolchain": "ReXGlue SDK 0.13.1",
+  "approach": "Native static recompilation of the original Xbox 360 game code to x86-64 with ReXGlue, using Direct3D 12 on Windows and Vulkan on Linux",
+  "maintainers": [
+    {
+      "name": "saulob",
+      "link": "https://github.com/saulob"
+    }
+  ],
+  "links": [
+    {
+      "label": "Latest release",
+      "url": "https://github.com/saulob/iron-man-2-recompiled/releases/latest"
+    },
+    {
+      "label": "Release v0.1.0",
+      "url": "https://github.com/saulob/iron-man-2-recompiled/releases/tag/v0.1.0"
+    },
+    {
+      "label": "Reddit announcement (r/recomps)",
+      "url": "https://www.reddit.com/r/recomps/comments/1yjjdkr/iron_man_2_2010_recompiled_for_pc_native_windows/"
+    },
+    {
+      "label": "Reddit announcement (r/ironman)",
+      "url": "https://www.reddit.com/r/ironman/comments/1yjjfre/iron_man_2_2010_recompiled_for_pc_native_windows/"
+    }
+  ],
+  "tags": [
+    "launcher",
+    "Native Xbox 360 static recompilation",
+    "Direct3D 12",
+    "Vulkan",
+    "Brazilian Portuguese",
+    "Original English voices",
+    "Achievements",
+    "Controller support",
+    "Keyboard remapping",
+    "FXAA",
+    "MSAA",
+    "Anisotropic filtering",
+    "Skip Intro",
+    "Subtitles",
+    "4x resolution",
+    "240 FPS",
+    "TRG launcher",
+    "Automatic updates",
+    "Bug reporting",
+    "Linux",
+    "Steam Deck",
+    "ReXGlue SDK 0.13.1"
+  ],
+  "notes": "Public native release v0.1.0, the first release, for Windows x64 with Direct3D 12, the primary platform. Experimental native Linux x86-64 AppImage with Vulkan and experimental Steam Deck support, not Proton or Wine; neither has been tested in gameplay on a Linux desktop or a Steam Deck. The game is statically recompiled from the original Xbox 360 code (Title ID 53450836, version 0.0.0.1, region free for USA and Europe). Features: an exclusive Brazilian Portuguese translation with 1,415 distinct game texts, the launcher, and the names and descriptions of all 50 achievements, with the original English voices; render resolution up to 4x the original 1280x720 (5120x2880); 30, 60 (recommended), 90, 120, 144, 165 and 240 FPS, with higher rates experimental and no frame interpolation or frame generation; 50 offline achievements (1000G); Xbox and PlayStation controllers through SDL and keyboard remapping; FXAA, MSAA (2x or 4x) and anisotropic filtering; Skip Intro and Subtitles; the TRG launcher, which installs the game from your own disc image or extracted folder; automatic updates verified by SHA-256; and a launcher Bug Report page. You need your own Iron Man 2 Xbox 360 disc image or extracted folder. No game files are included."
+}
