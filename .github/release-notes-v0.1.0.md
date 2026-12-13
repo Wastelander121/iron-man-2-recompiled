@@ -1,5 +1,3 @@
-# Iron Man 2 Recompiled v0.1.0
-
 ## First Official Release
 
 The first release of an unofficial native PC port of *Iron Man 2* for Xbox 360. The game's own Xbox 360 code is statically recompiled to native PC code with the ReXGlue SDK, so this is a native program and not an emulator. It runs on Windows x64, and experimentally on Linux and Steam Deck as an x86_64 AppImage.
@@ -8,18 +6,26 @@ The first release of an unofficial native PC port of *Iron Man 2* for Xbox 360. 
 
 ## Highlights
 
+- **Exclusive Brazilian Portuguese translation**: menus, objectives, subtitles, on-screen text, achievements and launcher, in a language the original game does not offer.
 - **Native Xbox 360 recompilation**: the game's own code, not an emulator.
 - **Windows x64** with **Direct3D 12**, and a **Linux x86_64 AppImage** with **Vulkan** for Linux and Steam Deck (**experimental**).
 - **Resolution scaling** up to 4x the original 1280×720.
 - **Up to 240 FPS**: 60 FPS is the recommended default, and the rates above it are experimental.
-- **Brazilian Portuguese translation** and **offline achievements**.
+- **Offline achievements**: the game's 50 achievements.
 - **Quality of life**: Subtitles, Skip intro, Exit Game in the game's menus and a frame counter.
 - **TRG Launcher** that installs the game from your own disc.
 - **Automatic updates** and a **Bug Report** page in the launcher.
 
-## Security Notice
+## Exclusive Brazilian Portuguese Translation
 
-The main Windows program of this release, `iron_man_2.exe`, has received a security detection that has not been resolved yet. It has not been established whether the detection is correct or a false positive.
+Iron Man 2 never included Brazilian Portuguese on Xbox 360. This option does not exist in the original game: the translation was made for this port.
+
+- **1,415 distinct game texts**: menus, objectives, subtitles and other on-screen text.
+- The **launcher** and the names and descriptions of all **50 achievements**.
+- Available on **Windows** and on the experimental **Linux** AppImage.
+- Select **Português (Brasil)** directly in the launcher. No external patch is needed, and your original game files are never modified.
+
+The voices stay in the original English; there is no dubbing. Text drawn inside textures or videos stays in English.
 
 ## Downloads
 
@@ -66,7 +72,7 @@ The main Windows program of this release, `iron_man_2.exe`, has received a secur
 
 Choose the language in the launcher: **English**, **Português (Brasil)**, **French**, **German**, **Italian** or **Spanish**.
 
-Português (Brasil) is this port's own translation of the game's text, subtitles, achievements and launcher, applied when the game starts. The voices stay in English and your game files are never modified. The other languages are the game's own.
+Português (Brasil) is this port's exclusive translation, described above, applied when the game starts. The other languages are the game's own.
 
 ## Supported Game Versions
 
@@ -109,6 +115,7 @@ FUSE is not required: without it the AppImage extracts itself for that run.
 
 ## Known Limitations
 
+- The Windows executable is unsigned and has an unresolved antivirus detection.
 - **Linux and Steam Deck are experimental**: the AppImage is built and checked headlessly, but gameplay has not been tested on a real Linux PC or a Steam Deck. Linux writes no minidump, and its freeze report has no thread stacks.
 - Frame rates above 60 FPS are experimental; animations, physics, effects and cutscenes may behave differently.
 - The picture is 16:9.

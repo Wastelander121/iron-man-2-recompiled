@@ -2,15 +2,11 @@
 
 # Iron Man 2 Recompiled
 
-### The Xbox 360 Iron Man 2, natively recompiled for PC, with up to 4x resolution, up to 240 FPS and the TRG launcher
+### The Xbox 360 version of Iron Man 2, running natively on Windows and experimentally on Linux and Steam Deck, with an exclusive Brazilian Portuguese translation, up to 4x resolution, up to 240 FPS and the TRG launcher
 
-[![Latest release](https://img.shields.io/github/v/release/saulob/iron-man-2-recompiled?style=for-the-badge&label=release&color=c8102e&labelColor=07101f&include_prereleases)](https://github.com/saulob/iron-man-2-recompiled/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/saulob/iron-man-2-recompiled/total?style=for-the-badge&color=c8102e&labelColor=07101f)](https://github.com/saulob/iron-man-2-recompiled/releases)
+[![Latest release](https://img.shields.io/github/v/release/saulob/iron-man-2-recompiled?style=for-the-badge&label=release&color=c8102e&labelColor=07101f&include_prereleases&cacheSeconds=300)](https://github.com/saulob/iron-man-2-recompiled/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/saulob/iron-man-2-recompiled/total?style=for-the-badge&color=c8102e&labelColor=07101f&cacheSeconds=300)](https://github.com/saulob/iron-man-2-recompiled/releases)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20experimental%20%7C%20Steam%20Deck%20experimental-d4a017?style=for-the-badge&labelColor=07101f)
-[![Download for Windows](https://img.shields.io/badge/download-Windows%20x64-c8102e?style=for-the-badge&labelColor=07101f)](https://github.com/saulob/iron-man-2-recompiled/releases/latest)
-[![Download for Linux](https://img.shields.io/badge/download-Linux%20AppImage%20%28experimental%29-d4a017?style=for-the-badge&logo=linux&logoColor=white&labelColor=07101f)](https://github.com/saulob/iron-man-2-recompiled/releases/latest)
-[![License](https://img.shields.io/github/license/saulob/iron-man-2-recompiled?style=for-the-badge&color=d4a017&labelColor=07101f)](LICENSE)
-[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/saulob)
 
 <sub>The original Xbox 360 game code, statically recompiled to native PC code with the <a href="https://github.com/rexglue/rexglue-sdk">ReXGlue SDK</a>. <b>No game files included</b>: bring your own Iron Man 2 Xbox 360 disc.</sub>
 
@@ -30,6 +26,7 @@ This is a native PC port, not an emulator: the game's own PowerPC code is transl
 
 ## Features
 
+- **Exclusive Brazilian Portuguese translation**: Iron Man 2 never included Brazilian Portuguese on Xbox 360. This PC port introduces its own translation of the game's menus, objectives, subtitles, on-screen text, achievements and launcher. See [the translation](#exclusive-brazilian-portuguese-translation).
 - **Native Xbox 360 recompilation**: the game's own code is statically recompiled to x86-64.
 - **Windows x64** with **Direct3D 12**, and an experimental **Linux x86_64 AppImage** with **Vulkan**.
 - **TRG launcher** that installs the game from your own disc image or extracted folder, with drag and drop.
@@ -40,11 +37,29 @@ This is a native PC port, not an emulator: the game's own PowerPC code is transl
 - **Controllers and keyboard**: Xbox and PlayStation controllers through SDL, with no DS4Windows or Steam Input, and keyboard remapping.
 - **Offline achievements**: the game's 50 achievements (1000G) on a single local profile, with notifications and an in-game list on **F7**.
 - **Quality of life**: Subtitles, Skip intro, Exit Game in the title and pause menus, frame counter and window title information.
-- **Languages**: English, French, German, Italian and Spanish from the game, plus this port's own **Brazilian Portuguese translation**.
+- **Languages**: English, French, German, Italian and Spanish from the game, in addition to Português (Brasil).
 - **Automatic updates** from this repository's releases, verified by SHA-256, with rollback on Windows.
 - **Bug reporting** with a preview of exactly what is sent, and **crash reporting** in the session log, with minidumps on Windows.
 - **Portable user data**: settings, saves, achievements and logs stay next to the program.
 - **Cheats**: none in this version.
+
+## Exclusive Brazilian Portuguese Translation
+
+The original Xbox 360 game has no Brazilian Portuguese. This translation was made for this port, and it is available on Windows and on the experimental Linux AppImage, including Steam Deck.
+
+To use it, choose **Português (Brasil)** as **Language** in the launcher. No external patch is needed, and the original game files are never modified.
+
+What is translated:
+
+- **1,415 distinct game texts**: menus, objectives, subtitles and other on-screen text.
+- The **launcher**.
+- The names and descriptions of all **50 achievements**, in the launcher, the notifications and the **F7** list. Their IDs, points, icons and progress do not change.
+
+The voices stay in the original English; there is no dubbing. Text drawn inside textures or videos stays in English, and some longer texts may not fit their original space.
+
+The game runs in English and its text table is replaced by the translation when the game starts. The translation is applied in memory and in a cache file under `user_data`: the installed game, `default.xex`, saves and profiles are never modified, and choosing another language undoes it on the next start. If the installed text table differs from the supported version, the affected texts stay in English.
+
+The other languages (English, French, German, Italian and Spanish) are the game's own, with the launcher in English.
 
 ## System requirements
 
@@ -149,7 +164,7 @@ The pages are **Play**, **Display**, **Graphics**, **Gameplay**, **Controls**, *
 
 ### Gameplay
 
-- **Language**: English (the default), Português (Brasil), French, German, Italian or Spanish, for both the launcher and the game. The launcher switches as soon as it is chosen; the game uses it from the next start. See [Languages](#language-support).
+- **Language**: English (the default), Português (Brasil), French, German, Italian or Spanish, for both the launcher and the game. The launcher switches as soon as it is chosen; the game uses it from the next start. See [the translation](#exclusive-brazilian-portuguese-translation).
 - **Subtitles** (on by default): shows the game's own subtitles during dialogue and cutscenes. It is applied to the game's native `ShowSubtitles` preference after the profile loads; changing the in-game option writes the choice back to the launcher, so neither side overwrites the other. The game's own Subtitle Options menus keep working.
 - **Skip intro** (off by default): skips only the startup logos (SEGA, CRIWARE, Havok and Marvel). Cutscenes, menus and gameplay videos still play.
 - **Frame rate in title** (on by default) and **Render resolution in title** (off by default) show the game's measured FPS and the render resolution in the window title.
@@ -196,18 +211,6 @@ This version has no cheats.
 ## Achievements
 
 The game uses a single local profile, already signed in, for player 1. There is no Xbox Live, online leaderboards or Marketplace. Achievements come from the game's own data (50 achievements, 1000G) and are stored in `user_data/achievements`. The **Achievements** page shows each icon, name, description, points, state and the progress (count and percentage), with names and descriptions in Brazilian Portuguese when **Language** is Português (Brasil); a secret achievement's description stays hidden until it unlocks. **F7** opens the achievement list in game (**B**, **Esc** or **F7** closes it; the game receives no input while it is open).
-
-## Language support
-
-**Português (Brasil)** is this port's own Brazilian Portuguese translation; the disc has no Portuguese. With it selected:
-
-- the launcher is in Portuguese;
-- the game runs in English and its text table (menus, objectives, subtitles and other on-screen text: 1,415 distinct texts) is replaced by the translation when the game starts. The voices stay in the original English; there is no dubbing;
-- the names and descriptions of the 50 achievements are translated in the launcher, the notifications and the **F7** list. Their IDs, points, icons and progress do not change.
-
-The translation is applied in memory and in a cache file under `user_data`: the installed game, `default.xex`, saves and profiles are never modified, and choosing another language undoes it on the next start. If the installed text table differs from the supported version, the affected texts stay in English.
-
-The other languages are the game's own (English, French, German, Italian and Spanish), with the launcher in English.
 
 ## Updates
 
