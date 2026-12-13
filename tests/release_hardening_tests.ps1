@@ -19,6 +19,18 @@ $literals = @(Get-ChildItem -LiteralPath (Join-Path $script:Root 'src') -Recurse
     Select-String -Pattern ([regex]::Escape($version) -replace '^', '(?<![\d.])' -replace '$', '(?![\d.])') | Select-Object -First 3)
 Assert-Check ($literals.Count -eq 0) "no source file repeats the version $version"
 
+$notes = @(Get-ChildItem -LiteralPath (Join-Path $script:Root '.github') -File -Filter 'release-notes-*.md' | ForEach-Object Name)
+Assert-Check ($notes.Count -eq 1 -and $notes[0] -ceq "release-notes-v$version.md") "the only release notes are those of v$version ($($notes -join ', '))"
+$stale = @(foreach ($relative in 'README.md', 'docs\building.md', 'docs\release.md', 'tools\package-release.ps1', 'tools\release-check.ps1', ".github\release-notes-v$version.md") {
+    $path = Join-Path $script:Root $relative
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { "$relative is missing"; continue }
+    $text = [IO.File]::ReadAllText($path)
+    foreach ($match in [regex]::Matches($text, '(?:IronMan2Recompiled-v|release-notes-v|releases/download/v|releases/tag/v|Recompiled v|packages of v|The v|\*\*v)(\d+\.\d+\.\d+)')) {
+        if ($match.Groups[1].Value -ne $version) { "$relative`: $($match.Value)" }
+    }
+})
+Assert-Check ($stale.Count -eq 0) "documents and examples name v$version only $($stale -join '; ')"
+
 $win = Get-ReleaseNames $version 'windows'
 $lin = Get-ReleaseNames $version 'linux'
 Assert-Check ($win.Asset -ceq "IronMan2Recompiled-v$version-windows-x64.zip" -and $win.Sidecar -ceq "$($win.Asset).sha256") 'Windows asset and sidecar names'
@@ -128,6 +140,9 @@ foreach ($component in 'ExCrypt', 'SHA-2 by Brian Gladman', 'TLSF', 'Dear ImGui 
 foreach ($gone in 'o1heap', 'utfcpp', 'disruptorplus', 'TinySHA1', 'cppDES', 'aes_128', 'Stephan Brumme', 'librexruntime.so', 'librexgpu-xenos.so') {
     Assert-Check (-not $thirdParty.Contains($gone) -and -not $thirdPartyLinux.Contains($gone)) "the notices drop $gone, which the runtime no longer contains"
 }
+$minizLicense = [IO.File]::ReadAllText((Join-Path $script:Root 'src\updater\third_party\miniz\LICENSE')).Replace("`r`n", "`n").Trim()
+Assert-Check ($thirdPartyLinux.Replace("`r`n", "`n").Contains($minizLicense)) 'the Linux notices carry the miniz license of the vendored copy'
+Assert-Check (@(Get-ReleaseNoticeProblems (Join-Path $script:Root 'packaging\licenses\THIRD-PARTY-LICENSES.txt')).Count -eq 0) 'the Windows notices carry the miniz license and the MinGW-w64 runtime notices'
 $sdkLicense = Join-Path $script:Root 'tools\rexglue\win-amd64\licenses\LICENSE'
 if (Test-Path -LiteralPath $sdkLicense -PathType Leaf) {
     $shipped = [IO.File]::ReadAllText((Join-Path $script:Root 'packaging\licenses\ReXGlue-LICENSE.txt')).Replace("`r`n", "`n").TrimEnd()
@@ -173,8 +188,19 @@ function New-GoodFolder([string]$Folder) {
     Write-FixtureStamp $Folder
     Write-TestFile (Join-Path $Folder 'README.txt') "Readme`r`n"
     Write-TestFile (Join-Path $Folder 'LICENSE') 'license'
-    foreach ($leaf in $script:ReleaseLicenseFiles) { Write-TestFile (Join-Path $Folder "licenses\$leaf") 'notice' }
+    Write-FixtureNotices $Folder
     Write-TestFile (Join-Path $Folder 'assets\launcher\header.png') 'png'
+}
+
+function Write-FixtureNotices([string]$Folder) {
+    foreach ($leaf in $script:ReleaseLicenseFiles) {
+        Write-TestFile (Join-Path $Folder "licenses\$leaf") ([IO.File]::ReadAllText((Join-Path $script:Root "packaging\licenses\$leaf")))
+    }
+}
+
+function Remove-FixtureNotice([string]$Folder, [string]$Line) {
+    $path = Join-Path $Folder 'licenses\THIRD-PARTY-LICENSES.txt'
+    Write-TestFile $path ([IO.File]::ReadAllText($path).Replace($Line, ''))
 }
 
 function Get-Problems([string]$Folder) { return @(Get-ReleaseFolderProblems $Folder @(Get-LeakPaths 'C:\Fixture\Secret\')) }
@@ -235,7 +261,7 @@ Use-Scratch {
     foreach ($leaf in @('iron_man_2.exe', $RuntimeStampName) + $modules) { Copy-Item -LiteralPath (Join-Path $build $leaf) -Destination $package }
     New-Pe (Join-Path $package 'trg-updater.exe') 'update helper'
     Write-TestFile (Join-Path $package 'README.txt') "Readme`r`n"
-    foreach ($leaf in $script:ReleaseLicenseFiles) { Write-TestFile (Join-Path $package "licenses\$leaf") 'notice' }
+    Write-FixtureNotices $package
     Assert-Check ((Get-Problems $package).Count -eq 0) "a package made from the staged build is clean: $((Get-Problems $package) -join '|')"
 }
 
@@ -269,6 +295,9 @@ Test-Rejected 'a stock module' { param($f) New-Pe (Join-Path $f 'rexkernel.dll')
 Test-Rejected 'a module the stamp does not record' { param($f) $s = Join-Path $f $RuntimeStampName; Write-TestFile $s (([IO.File]::ReadAllText($s)) -replace '(?m)^.*  bin/rexxam\.dll\n', '') } 'does not record rexxam.dll'
 Test-Rejected 'an incompatible runtime' { param($f) Write-FixtureStamp $f (Get-TextSha256 'other runtime inputs') } 'iron_man_2.exe was not built against the runtime'
 Test-Rejected 'a missing license' { param($f) Remove-Item -LiteralPath (Join-Path $f 'licenses\ReXGlue-LICENSE.txt') } 'missing: licenses\\ReXGlue-LICENSE.txt'
+Test-Rejected 'notices without the miniz license' { param($f) Remove-FixtureNotice $f 'Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC' } 'lacks the miniz license'
+Test-Rejected 'notices without the MinGW-w64 notice' { param($f) Remove-FixtureNotice $f 'Copyright (c) 2009, 2010, 2011, 2012, 2013 by the mingw-w64 project' } 'lacks the MinGW-w64 runtime notices'
+Test-Rejected 'notices without the gdtoa notice' { param($f) Remove-FixtureNotice $f 'The author of this software is David M. Gay.' } 'lacks the MinGW-w64 runtime notices'
 Test-Rejected 'an empty module' { param($f) Write-TestBytes (Join-Path $f 'rexgpu-xenos-d3d12.dll') ([byte[]]@()) } 'empty: rexgpu-xenos-d3d12.dll'
 Test-Rejected 'a module that is not a Windows executable' { param($f) Write-TestFile (Join-Path $f 'rexbase.dll') ('text ' * 30) } 'not a Windows executable: rexbase.dll'
 Test-Rejected 'a local path in ASCII' { param($f) Write-TestFile (Join-Path $f 'README.txt') 'built at C:\Fixture\Secret\build' } 'local path in file: README.txt'

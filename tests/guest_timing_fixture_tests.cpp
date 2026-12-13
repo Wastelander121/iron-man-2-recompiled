@@ -570,8 +570,8 @@ void TestUltrawideDiagnostics(GuestMemory& memory) {
   EXPECT(kCanvasSizeOffset == 48);
 }
 
-// Log 036: ThreadRender spun in sub_82416DD8, the guest wait on the GPU's read pointer, for the whole stop timeout. A
-// wait whose pointer never advances keeps returning 1; the title's stop request has to end it.
+// sub_82416DD8, the guest wait on the GPU's read pointer, keeps returning 1 while the pointer does not advance; the
+// title's stop request has to end it.
 constexpr u32 kPollDevice = kHeap + 0xA000;
 constexpr u32 kPollObject = kHeap + 0xD000;
 constexpr u32 kPollFence = kHeap + 0xD100;
@@ -618,7 +618,7 @@ void TestGpuPollStop(GuestMemory& memory) {
   memory.base[kPollDevice + 10941] = 0;
 
   // A stopped thread leaves the wait at its next poll, from the recompiled caller's loop; the unhooked body keeps
-  // returning 1, which is the stall the log shows.
+  // returning 1.
   const auto spin = [&](bool through_hook, int limit_ms) {
     PPCContext spinning = PollContext(memory, &stop);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
@@ -649,8 +649,8 @@ void TestGpuPollStop(GuestMemory& memory) {
   stop = false;
 }
 
-// Log 039: the GPU hung (DEVICE_HUNG) while the ring and fence waits blocked between polls; that blocking was removed.
-// At each call site of the poll, an unchanged word must cost a poll, never a sleep.
+// At each call site of the poll, an unchanged word must cost a poll, never a sleep: blocking ring and fence waits can
+// hang the GPU.
 void TestGpuPollNeverBlocks(GuestMemory& memory) {
   std::atomic<bool> stop{false};
   for (const u32 return_address : {0x8241C604u, 0x8241CC40u, 0x8241D6B8u, 0x8241EEACu, 0x82422024u, 0x82422A34u}) {

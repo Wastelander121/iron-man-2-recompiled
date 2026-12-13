@@ -249,8 +249,7 @@ void TestPatchInventory() {
   EXPECT(Has(ReadText(std::filesystem::path(IM2_PATCH_DIR) / "0052-gpu-plugin-thinlto.windows.patch"), "lldlto"));
 }
 
-// Log 039: DEVICE_HUNG with the guest-word wake (0233) and the blocking GPU waits it served; both were removed, and the
-// temporary frame profile spans of 0234 to 0237 went with the rest of the development diagnostics.
+// The guest-word wake (0233) and its blocking GPU waits can hang the GPU, so neither may return to the series.
 void TestNoGuestWordWake() {
   const std::filesystem::path patches(IM2_PATCH_DIR);
   const std::string inventory = ReadText(patches / "patches.txt");

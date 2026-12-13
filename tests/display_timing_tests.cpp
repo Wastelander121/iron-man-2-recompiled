@@ -830,8 +830,7 @@ void TestFrameRatePolicy() {
   const std::string launcher_cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "cmake/Launcher.cmake");
   const std::string cmake = ReadText(std::filesystem::path(IM2_REPO_ROOT) / "CMakeLists.txt");
   EXPECT(Has(cmake, "add_library(iron_man_2_frame_rate STATIC src/frame_rate.cpp)"));
-  // Log 039: the GPU hung (DEVICE_HUNG) with the D3D GPU waits blocking between polls, an optimization without a
-  // measured gain that was removed. The poll hook only delivers the stop request.
+  // The poll hook only delivers the stop request: D3D GPU waits that block between polls can hang the GPU.
   const size_t poll_hook = rate.find("REX_HOOK_RAW(sub_82416DD8) {");
   const std::string poll_body = rate.substr(poll_hook, rate.find("\n}", poll_hook) - poll_hook);
   EXPECT(poll_hook != std::string::npos && Count(poll_body, ";") == 2 && Has(poll_body, "__imp__sub_82416DD8(ctx, base);"));

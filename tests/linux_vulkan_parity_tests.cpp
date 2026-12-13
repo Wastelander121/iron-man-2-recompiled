@@ -822,7 +822,7 @@ class FixtureWriter {
     for (const char* license : {"ReXGlue-LICENSE.txt", "THIRD-PARTY-LICENSES.txt", "THIRD-PARTY-LICENSES-LINUX.txt", "LICENSE"}) {
       Write(appdir / "usr/share/doc/iron_man_2" / license, "license text\n");
     }
-    Write(appdir / "usr/share/doc/iron_man_2/README.txt", "Iron Man 2 Recompiled 0.0.1\n");
+    Write(appdir / "usr/share/doc/iron_man_2/README.txt", "Iron Man 2 Recompiled 0.1.0\n");
     return appdir;
   }
 
@@ -1080,7 +1080,7 @@ void TestVulkanLayerPolicy() {
 void TestRelaunchCommand() {
   using iron_man_2::MakeRelaunchCommand;
   const std::string mounted = "/tmp/.mount_IronMa1x2y3/usr/bin/iron_man_2";
-  const std::string image = "/home/player/Games/IronMan2Recompiled-v1.0.0-x86_64.AppImage";
+  const std::string image = "/home/player/Games/IronMan2Recompiled-v0.1.0-x86_64.AppImage";
   const std::vector<std::string> args = {mounted, "--user_data_root=/home/player/dados \xC3\xA9", "--fullscreen"};
 
   const auto inside = MakeRelaunchCommand(args, image.c_str(), mounted, "--restarted");

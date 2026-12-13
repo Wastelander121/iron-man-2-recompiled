@@ -313,8 +313,8 @@ void TestEveryShutdownPathSharesTheStopSequence() {
   CHECK(Has(inventory, "0227-graphics-interrupts-during-title-stop.patch"));
 }
 
-// A guest thread that overruns the stop timeout is warned about and closes the interrupt gate; it is never forced to
-// stop from the warning, and the temporary register dump of the investigation is gone.
+// A guest thread that overruns the stop timeout is warned about and closes the interrupt gate; the warning never forces
+// it to stop and dumps no registers.
 void TestOverrunningThreadIsOnlyWarned() {
   std::printf("[shutdown] a guest thread that overruns the stop timeout is warned about, not forced\n");
   const std::string process = ReadText(std::string(IM2_SDK_SOURCE_DIR) + "/src/kernel/process.cpp");

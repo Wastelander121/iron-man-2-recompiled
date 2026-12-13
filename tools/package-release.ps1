@@ -13,7 +13,7 @@
 .EXAMPLE
   .\tools\build-updater.ps1
   .\tools\package-release.ps1 -BuildDir out\build\win-amd64-release
-  .\tools\package-release.ps1 -VerifyOnly dist\IronMan2Recompiled-v0.0.1-windows-x64.zip
+  .\tools\package-release.ps1 -VerifyOnly dist\IronMan2Recompiled-v0.1.0-windows-x64.zip
 #>
 param(
     [string]$BuildDir = 'out\build\win-amd64-release',

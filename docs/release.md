@@ -13,7 +13,7 @@ The version is the `project(iron_man_2 VERSION x.y.z)` line in `CMakeLists.txt`.
 
 - stages in a temporary folder of its own, never in `dist`;
 - ships `iron_man_2.exe`, `trg-updater.exe`, the runtime stamp `rexruntime-patch.txt` and every Release module of the active ReXGlue stack, each the file installed in `tools\rexglue\win-amd64`;
-- refuses game files, saves, logs, dumps, symbols, caches, development DLLs, local paths and a program built with updater test overrides;
+- refuses game files, saves, logs, dumps, symbols, caches, development DLLs, local paths, a program built with updater test overrides and notices that lack the miniz license or the MinGW-w64 runtime notices;
 - requires `iron_man_2.exe` and `trg-updater.exe` to have ASLR and DEP and to carry the product name, file description, original file name and the project version in their version information. Neither program is code-signed;
 - verifies the extracted ZIP;
 - swaps the ZIP and its hash in together;
@@ -74,6 +74,6 @@ The pin is `f6a411db17a61755fac2a3048e3a429e499f640796241ff753ac8ec56b862cad` (r
 
 ## Status
 
-The v0.0.1 packages are built from complete Release builds through the scripts above. The AppImage is built on Ubuntu 20.04 (glibc 2.31) from the 100-patch Linux series, passes `tools/check-appdir.sh` and carries the pinned runtime; its programs and libraries need at most `GLIBC_2.30`, `GLIBCXX_3.4.32` and `CXXABI_1.3.13`, and the bundled libstdc++ is used only on systems with an older one.
+The v0.1.0 packages are built from complete Release builds through the scripts above. The AppImage is built on Ubuntu 20.04 (glibc 2.31) from the 100-patch Linux series, passes `tools/check-appdir.sh` and carries the pinned runtime; its programs and libraries need at most `GLIBC_2.30`, `GLIBCXX_3.4.32` and `CXXABI_1.3.13`, and the bundled libstdc++ is used only on systems with an older one.
 
-The SHA-256 of each current package is listed in `.github/release-notes-v0.0.1.md`. Both packages are checked headlessly only: the game has not been played from the AppImage, and nothing has been run on a Steam Deck. The modular package rules, the update from a v0.10 layout and its rollback are tested on synthetic packages and installs only (`-Group UpdaterHardening`, `-Group BuildTestReleaseHardening`).
+The SHA-256 of each current package is listed in `.github/release-notes-v0.1.0.md`. Both packages are checked headlessly only: the game has not been played from the AppImage, and nothing has been run on a Steam Deck. The modular package rules, the update from a v0.10 layout and its rollback are tested on synthetic packages and installs only (`-Group UpdaterHardening`, `-Group BuildTestReleaseHardening`).

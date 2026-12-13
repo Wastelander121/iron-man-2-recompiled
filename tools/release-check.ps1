@@ -3,7 +3,7 @@
   Release naming, content scanner, ZIP and SHA-256 checks and the transactional publish of release files.
   Dot-source it for the functions; run it with -Path to check a staged folder or a release ZIP. Local only.
 .EXAMPLE
-  .\tools\release-check.ps1 -ReleasePath dist\IronMan2Recompiled-v0.0.1-windows-x64.zip
+  .\tools\release-check.ps1 -ReleasePath dist\IronMan2Recompiled-v0.1.0-windows-x64.zip
 #>
 param([string]$ReleasePath)
 $ErrorActionPreference = 'Stop'
@@ -70,7 +70,18 @@ function Get-LeakPaths([string[]]$Extra = @()) {
     }
 }
 
-function Get-ReleaseFolderProblems([string]$Dir, [string[]]$LeakPaths = @(Get-LeakPaths), [string[]]$RequiredRootFiles = $script:ReleaseRootFiles) {
+# Statically linked code whose license requires its notice in the Windows package: miniz (iron_man_2.exe) and the
+# MinGW-w64 runtime (trg-updater.exe).
+function Get-ReleaseNoticeProblems([string]$Notices) {
+    $text = [IO.File]::ReadAllText($Notices).Replace("`r`n", "`n")
+    $miniz = [IO.File]::ReadAllText((Join-Path $script:ReleaseRoot 'src\updater\third_party\miniz\LICENSE')).Replace("`r`n", "`n").Trim()
+    if (-not $text.Contains($miniz)) { 'licenses\THIRD-PARTY-LICENSES.txt lacks the miniz license' }
+    if (-not $text.Contains('Copyright (c) 2009, 2010, 2011, 2012, 2013 by the mingw-w64 project') -or -not $text.Contains('The author of this software is David M. Gay.')) {
+        'licenses\THIRD-PARTY-LICENSES.txt lacks the MinGW-w64 runtime notices'
+    }
+}
+
+function Get-ReleaseFolderProblems([string]$Dir,[string[]]$LeakPaths = @(Get-LeakPaths), [string[]]$RequiredRootFiles = $script:ReleaseRootFiles) {
     $problems = New-Object System.Collections.Generic.List[string]
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { throw "Not a folder: $Dir" }
     $base = (Resolve-Path -LiteralPath $Dir).ProviderPath.TrimEnd('\')
@@ -114,6 +125,10 @@ function Get-ReleaseFolderProblems([string]$Dir, [string[]]$LeakPaths = @(Get-Le
     }
     foreach ($leaf in $script:ReleaseLicenseFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $base "licenses\$leaf") -PathType Leaf)) { $problems.Add("missing: licenses\$leaf") }
+    }
+    $notices = Join-Path $base 'licenses\THIRD-PARTY-LICENSES.txt'
+    if (Test-Path -LiteralPath $notices -PathType Leaf) {
+        foreach ($problem in @(Get-ReleaseNoticeProblems $notices)) { $problems.Add($problem) }
     }
     if ($RequiredRootFiles -contains $RuntimeStampName) {
         foreach ($problem in @(Get-ReleaseRuntimeProblems $base)) { $problems.Add($problem) }
