@@ -12,7 +12,7 @@
 
 </div>
 
-<p align="center"><img src="assets/launcher/header-art.png" alt="Iron Man 2 Recompiled launcher header art" width="100%"></p>
+<img width="1272" height="756" alt="2026-12-12_22-35" src="https://github.com/user-attachments/assets/9a852bb8-8349-4ad6-8b0c-5a9f1b137f32" />
 
 This is a native PC port, not an emulator: the game's own PowerPC code is translated into C++ and compiled for your PC.
 
@@ -60,6 +60,11 @@ The voices stay in the original English; there is no dubbing. Text drawn inside 
 The game runs in English and its text table is replaced by the translation when the game starts. The translation is applied in memory and in a cache file under `user_data`: the installed game, `default.xex`, saves and profiles are never modified, and choosing another language undoes it on the next start. If the installed text table differs from the supported version, the affected texts stay in English.
 
 The other languages (English, French, German, Italian and Spanish) are the game's own, with the launcher in English.
+
+<img width="1275" height="747" alt="2026-12-12_22-36" src="https://github.com/user-attachments/assets/ced2b1bc-680f-4ca6-a599-84206d53f610" />
+
+<img width="1275" height="750" alt="2026-12-12_22-37" src="https://github.com/user-attachments/assets/6a491a65-b095-4566-8fd4-c38f2f562f70" />
+
 
 ## System requirements
 
