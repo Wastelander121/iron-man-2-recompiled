@@ -66,58 +66,11 @@ English, Brazilian Portuguese, French, German, Italian and Spanish.
 
 ## Mark V XF
 
-Mark V XF (`IronManMark5Walmart`) was a retailer pre-order suit on the Xbox 360. The disc already holds its package,
-`DVD_IronManMark5Walmart.pkg`, and the HQ suit list already names it. Every place in `HQMenu` that shows, selects or
-pages to the suit reads the gameplay parameter `WalmartSuitUnlocked`. `HQFrontEndMenuFlow` sets that parameter once, in
-its `WalmartSuitCheckEnter` state, from `platformFeatures.isWalMartSuitUnlocked`, a console DLC check that never
-succeeds on this port, so the suit stays hidden.
+The Mark V XF suit was a retailer pre-order DLC. The suit is entirely on the disc and is now unlocked by default.
 
-- The same patcher that adds Exit Game rewrites that one function to set `WalmartSuitUnlocked` to true and post
-  `WalmartSuitCheckDone`, which continues the menu flow as before. The DLC check and its corrupt-content popup are not
-  called.
-- The new function is padded with spaces to the original length, so no Lua record, header or script directory offset
-  moves, and the Exit Game record arithmetic is unchanged. The code is in `src/mark_v_xf.h`.
-- The rewrite runs only when the function header is found once and its body still holds the DLC check and
-  `WalmartSuitCheckDone`. A different build keeps the original check, the suit stays locked and the link summary in the
-  log says so. Exit Game is not affected either way.
-- A package that already holds the rewritten check is recognised and left as it is.
-- The suit uses the game's own Mark V player package, as on the console. Saves and profiles are not edited; a save
-  that selected Mark V XF goes back to the first suit if the patch is ever removed, through the game's own fallback.
+## Mark V suitcase suit
 
-## Mark 5 suitcase suit
-
-The Mark 5 suitcase suit (`M5IronManMark5`, player package `DVD_IronManMK5Player.pkg`) is the last entry of the HQ
-suit list and has its own loadout in the profile template, and `FeOptions` loads it like any other suit. The shipped
-`HQMenu` keeps it out of selection in five places: `isSuitUnlocked` always answers false, `getSuitNumber` never
-returns its slot, the paging and previous/next handlers step over it, and `updateSuitSelectionIconSidecarTextures`
-never lights its icon.
-
-- The same patcher lifts those five blocks. `getCurrentSuitLoadOut` is left alone, so the suit keeps its own weapon
-  slot locks (repulsor only, slots 2 and 4 locked), as in its mission.
-- The suit's own body, `M5IronManMark5Body`, carries `M5IronManMark5Holster`, which is built for mission 5. Picked for
-  any other mission it leaves the loading screen spinning forever. So `Mission:CreateHeroStep1` is rewritten as well:
-  outside the suitcase suit level it creates `IronManMark5WalmartCharacter` (same player package, standard
-  `IMHolster_Classic`) and gives its body the suitcase suit's mesh, `ironmanMK5_WEIGHTED_MESH`, from the suit's own
-  hero package, which holds the same weapon meshes as the Mark V XF one. In mission 5 the shipped character and holster
-  are created as before. The rewritten function is shorter than the shipped one, keeps its other steps in the same
-  order, and is padded with spaces.
-- The suit's own loadout fills only weapon slots 3 and 4. In mission 5 `MainCharacterMind:Init` arms slot 4 for the
-  suitcase suit, but in any other mission it arms slot 2, which is empty, and the level never finishes loading. So
-  `FeOptions:FigureOutHeroStuff` gives the suit the Mark V XF loadout (all four slots, the same melees) in the branch
-  it takes when the suit is picked outside mission 5. Mission 5 takes an earlier branch and keeps the suit's own
-  loadout. Outside mission 5 the suit therefore uses the Mark V XF loadout.
-- The HQ loadout screen reads and saves that same Mark V XF loadout when the suitcase suit is selected
-  (`HQMenu:getCurrentSuitLoadOut` and the save in `HQMenu:printCurrentState`), so it shows all four slots with the
-  usual Iron Man repulsor lock. Editing the suit's own two-slot loadout crashed the screen. The two suits share that
-  loadout: a change made on either one shows on both.
-- Each replacement is padded to the length of the text it replaces, so no Lua record or offset moves. The code is in
-  `src/mark_5_suitcase.h`.
-- The rewrite is all or nothing: it runs only when all five places, the hero creation function, the loadout branch and
-  the two HQ loadout functions are found exactly as shipped. Otherwise the suit
-  stays locked and the link summary in the log says so. Exit Game and Mark V XF are not affected either way.
-- A package that already holds the rewritten text is recognised and left as it is.
-- The developers disabled this suit for selection on purpose, so it has had less testing outside its mission than
-  the other suits. Saves are not edited; a save that selected it goes back to the first suit if the patch is removed.
+Previously locked to Mission 5, the suitcase suit has now been unlocked to work in all missions where other suits are usable. To prevent crashes and bugs when used outside of Mission 5, it shares a loadout slot with the Mark V XF suit. When playing Mission 5, it will use Mission 5's limited loadout as intended by the developers.
 
 ## Frame rate
 
