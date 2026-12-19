@@ -14,6 +14,7 @@
 #include "gameplay_qol.h"
 #include "lifecycle.h"
 #include "localization/qol_text.h"
+#include "mark_5_suitcase.h"
 #include "mark_v_xf.h"
 #include "session_lifecycle.h"
 #include "settings_fixture.h"
@@ -208,7 +209,7 @@ void TestMarkVXF() {
   CHECK(text.find(iron_man_2::kMarkVXFDoneLine) != std::string::npos);
   CHECK(text.find("function HQFrontEndMenuFlow:OnHQFrontEndMenuFlow_Other( event )") ==
         original.find("function HQFrontEndMenuFlow:OnHQFrontEndMenuFlow_Other( event )"));
-  CHECK(text.substr(text.size() - 60) == original.substr(original.size() - 60));
+  CHECK(text.substr(text.size() - 48) == original.substr(original.size() - 48));
   const std::string once = text;
   CHECK(iron_man_2::UnlockMarkVXF(text) == MarkVXFResult::kAlreadyUnlocked);
   CHECK(text == once);
@@ -235,6 +236,119 @@ void TestMarkVXF() {
   CHECK(!iron_man_2::BuildGameplayQoLLua(SyntheticBundle(), iron_man_2::GameplayQoLStringsFor("en"), error, &plain)
              .empty());
   CHECK(!plain.mark_v_xf);
+}
+
+// A stand-in for the HQMenu record: the five places that keep the Mark 5 suitcase suit out of selection.
+std::string SyntheticMark5SuitcaseRecord() {
+  std::string text;
+  text.append("\0\0\0\4\0\0\0\4\0\0\0\0\0\0\0\0", 16);
+  const std::string step =
+      "\tif (self.suitNames[self.suitSelectionBookMark + self.currentSuit] ) == \"M5IronManMark5\" then\r\n"
+      "\t\tself.currentSuit = self.currentSuit + 1\r\n"
+      "\tend\r\n";
+  text +=
+      "local HQMenu = { }; HQMenu.__index = HQMenu\r\n"
+      "function HQMenu:isSuitUnlocked( suit )\r\n"
+      "\tif suit == \"IronManMark4\" then\r\n"
+      "\t\treturn true\r\n"
+      "\telseif suit == \"M5IronManMark5\" then\r\n"
+      "\t\treturn false -- we do not allow usage of mark 5 for selection\r\n"
+      "\tend\r\n"
+      "end\r\n"
+      "function HQMenu:getSuitNumber( suitName )\r\n"
+      "\tfor i=1,#self.suitNames,1 do\r\n"
+      "\t\tif self.suitNames[i] == suitName  and suitName ~= \"M5IronManMark5\" then\r\n"
+      "\t\t\treturn i\r\n"
+      "\t\tend\r\n"
+      "\tend\r\n"
+      "\treturn 1\r\n"
+      "end\r\n"
+      "function HQMenu:pageSuitIcons()\r\n" + step + "end\r\n"
+      "function HQMenu:selectPreviousSuit()\r\n" + step + "end\r\n"
+      "function HQMenu:selectNextSuit()\r\n" + step + "end\r\n"
+      "function HQMenu:updateIcons( i )\r\n"
+      "\tif (self.suitNames[self.suitSelectionBookMark + i + 1] ) == \"M5IronManMark5\" then\r\n"
+      "\t\treturn\r\n"
+      "\tend\r\n"
+      "end\r\n"
+      "\r\nreturn HQMenu\r\n"
+      "Script\\Game\\UI\\Menus\\HQ\\HQMenu.lua";
+  text.push_back('\0');
+  // The shipped Mission:CreateHeroStep1, in a record of its own.
+  text.append("\0\0\0\4\0\0\0\4\0\0\0\0\0\0\0\0", 16);
+  text += "local Mission = { }; Mission.__index = Mission\r\n";
+  text += iron_man_2::mark_5_suitcase_detail::Original(iron_man_2::mark_5_suitcase_detail::kRewrites[4]);
+  text += "function FeOptions:FigureOutHeroStuff()\r\n";
+  text += iron_man_2::mark_5_suitcase_detail::Original(iron_man_2::mark_5_suitcase_detail::kRewrites[5]);
+  text += "\tend\r\nend\r\n";
+  text += iron_man_2::mark_5_suitcase_detail::Original(iron_man_2::mark_5_suitcase_detail::kRewrites[6]);
+  text += "function HQMenu:printCurrentState()\r\n";
+  text += iron_man_2::mark_5_suitcase_detail::Original(iron_man_2::mark_5_suitcase_detail::kRewrites[7]);
+  text += "\t\r\nend\r\n";
+  text += "\r\nreturn Mission\r\nScript\\Game\\Gameflow\\Mission.lua";
+  text.push_back('\0');
+  return text;
+}
+
+void TestMark5Suitcase() {
+  using iron_man_2::Mark5SuitcaseResult;
+  const std::string original = SyntheticMark5SuitcaseRecord();
+  std::string text = original;
+  CHECK(iron_man_2::UnlockMark5Suitcase(text) == Mark5SuitcaseResult::kUnlocked);
+  CHECK(text.size() == original.size());
+  CHECK(text.find("M5IronManMark5\" then\r\n\t\treturn true -- Mark 5 suitcase suit selectable") != std::string::npos);
+  CHECK(text.find("return false -- we do not allow") == std::string::npos);
+  CHECK(text.find("~= \"M5IronManMark5\"") == std::string::npos);
+  CHECK(text.find(") == \"M5IronManMark5\"") == std::string::npos);
+  // Outside mission 5 the hero is the Mark V XF character with the suitcase suit's mesh; in mission 5 it is not.
+  CHECK(text.find("_createEntity( newHeroType .. \"Character\"") == std::string::npos);
+  CHECK(text.find("local m=t==\"M5IronManMark5\" and not _G.director.self:IsSuitcaseSuitLevel()") != std::string::npos);
+  CHECK(text.find("if m then t=\"IronManMark5Walmart\" end") != std::string::npos);
+  CHECK(text.find("renderResource=resource.getResource(\"ironmanMK5_WEIGHTED_MESH\")") != std::string::npos);
+  // Outside mission 5 it takes the Mark V XF loadout, whose four weapon slots are all filled.
+  CHECK(text.find("then\r\n\t\tentityTypeSuitEnum = regSuitEnum\r\n\t\tsuitLoadoutKeyNameEnum = suitEnum.IronManMark5Walmart") !=
+        std::string::npos);
+  CHECK(text.find("this one's fine, like normal") == std::string::npos);
+  // The HQ loadout screen reads and saves that Mark V XF loadout for the suitcase suit.
+  CHECK(text.find("local k=\"SuitLoadouts\\\\\"..(n==\"M5IronManMark5\" and \"IronManMark5Walmart\" or n)") !=
+        std::string::npos);
+  CHECK(text.find("if n==\"M5IronManMark5\" then n=\"IronManMark5Walmart\" end") != std::string::npos);
+  CHECK(text.find("self:lockSlot(2,true)") == std::string::npos);
+  CHECK(text.find("Script\\Game\\Gameflow\\Mission.lua") == original.find("Script\\Game\\Gameflow\\Mission.lua"));
+  CHECK(text.find("function HQMenu:updateIcons( i )") == original.find("function HQMenu:updateIcons( i )"));
+  CHECK(text.substr(text.size() - 48) == original.substr(original.size() - 48));
+  const std::string once = text;
+  CHECK(iron_man_2::UnlockMark5Suitcase(text) == Mark5SuitcaseResult::kAlreadyUnlocked);
+  CHECK(text == once);
+
+  // A bundle missing any one of the five places is left exactly as it was.
+  std::string partial = original;
+  partial.replace(partial.find("and suitName ~="), 3, "AND");
+  const std::string partial_before = partial;
+  CHECK(iron_man_2::UnlockMark5Suitcase(partial) == Mark5SuitcaseResult::kMissing);
+  CHECK(partial == partial_before);
+
+  // So is one whose hero creation differs: the suit is never made selectable without the holster fix.
+  std::string other_hero = original;
+  other_hero.replace(other_hero.find("\tlocal newHeroType\r\n"), 6, "\tLOCAL");
+  const std::string other_hero_before = other_hero;
+  CHECK(iron_man_2::UnlockMark5Suitcase(other_hero) == Mark5SuitcaseResult::kMissing);
+  CHECK(other_hero == other_hero_before);
+
+  std::string error;
+  iron_man_2::GameplayQoLLuaGrowth growth;
+  const std::string bundle = SyntheticBundle() + SyntheticMarkVXFRecord() + original;
+  const std::string patched =
+      iron_man_2::BuildGameplayQoLLua(bundle, iron_man_2::GameplayQoLStringsFor("en"), error, &growth);
+  CHECK(!patched.empty());
+  CHECK(growth.mark_v_xf);
+  CHECK(growth.mark_5_suitcase);
+  CHECK(patched.size() == bundle.size() + growth.final_pause + growth.front_end);
+
+  iron_man_2::GameplayQoLLuaGrowth plain;
+  CHECK(!iron_man_2::BuildGameplayQoLLua(SyntheticBundle(), iron_man_2::GameplayQoLStringsFor("en"), error, &plain)
+             .empty());
+  CHECK(!plain.mark_5_suitcase);
 }
 
 void TestAllLanguages() {
@@ -672,6 +786,8 @@ void TestRealPackage(const std::filesystem::path& root) {
   CHECK(patched.error.empty());
   CHECK(english.mark_v_xf);
   CHECK(patched.mark_v_xf);
+  CHECK(english.mark_5_suitcase);
+  CHECK(patched.mark_5_suitcase);
   CHECK(patched.package.size() == package.size());
   CHECK(patched.compressed > 0 && patched.compressed <= patched.capacity);
   if (patched.error.empty()) {
@@ -973,6 +1089,7 @@ int main() {
   TestLuaPatch();
   TestLuaPatchMissingAnchor();
   TestMarkVXF();
+  TestMark5Suitcase();
   TestAllLanguages();
   TestLuaArgumentReader();
   TestSelectionAction();

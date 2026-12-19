@@ -1,6 +1,6 @@
 # Gameplay quality-of-life features
 
-This port adds a Subtitles setting, Exit Game entries, the Mark V XF suit, a Frame rate setting without a
+This port adds a Subtitles setting, Exit Game entries, the Mark V XF and Mark 5 suitcase suits, a Frame rate setting without a
 parallel menu, overlay or modified game files. The installed game, `default.xex`, saves and profiles are never written.
 
 ## Subtitles
@@ -84,6 +84,41 @@ succeeds on this port, so the suit stays hidden.
 - The suit uses the game's own Mark V player package, as on the console. Saves and profiles are not edited; a save
   that selected Mark V XF goes back to the first suit if the patch is ever removed, through the game's own fallback.
 
+## Mark 5 suitcase suit
+
+The Mark 5 suitcase suit (`M5IronManMark5`, player package `DVD_IronManMK5Player.pkg`) is the last entry of the HQ
+suit list and has its own loadout in the profile template, and `FeOptions` loads it like any other suit. The shipped
+`HQMenu` keeps it out of selection in five places: `isSuitUnlocked` always answers false, `getSuitNumber` never
+returns its slot, the paging and previous/next handlers step over it, and `updateSuitSelectionIconSidecarTextures`
+never lights its icon.
+
+- The same patcher lifts those five blocks. `getCurrentSuitLoadOut` is left alone, so the suit keeps its own weapon
+  slot locks (repulsor only, slots 2 and 4 locked), as in its mission.
+- The suit's own body, `M5IronManMark5Body`, carries `M5IronManMark5Holster`, which is built for mission 5. Picked for
+  any other mission it leaves the loading screen spinning forever. So `Mission:CreateHeroStep1` is rewritten as well:
+  outside the suitcase suit level it creates `IronManMark5WalmartCharacter` (same player package, standard
+  `IMHolster_Classic`) and gives its body the suitcase suit's mesh, `ironmanMK5_WEIGHTED_MESH`, from the suit's own
+  hero package, which holds the same weapon meshes as the Mark V XF one. In mission 5 the shipped character and holster
+  are created as before. The rewritten function is shorter than the shipped one, keeps its other steps in the same
+  order, and is padded with spaces.
+- The suit's own loadout fills only weapon slots 3 and 4. In mission 5 `MainCharacterMind:Init` arms slot 4 for the
+  suitcase suit, but in any other mission it arms slot 2, which is empty, and the level never finishes loading. So
+  `FeOptions:FigureOutHeroStuff` gives the suit the Mark V XF loadout (all four slots, the same melees) in the branch
+  it takes when the suit is picked outside mission 5. Mission 5 takes an earlier branch and keeps the suit's own
+  loadout. Outside mission 5 the suit therefore uses the Mark V XF loadout.
+- The HQ loadout screen reads and saves that same Mark V XF loadout when the suitcase suit is selected
+  (`HQMenu:getCurrentSuitLoadOut` and the save in `HQMenu:printCurrentState`), so it shows all four slots with the
+  usual Iron Man repulsor lock. Editing the suit's own two-slot loadout crashed the screen. The two suits share that
+  loadout: a change made on either one shows on both.
+- Each replacement is padded to the length of the text it replaces, so no Lua record or offset moves. The code is in
+  `src/mark_5_suitcase.h`.
+- The rewrite is all or nothing: it runs only when all five places, the hero creation function, the loadout branch and
+  the two HQ loadout functions are found exactly as shipped. Otherwise the suit
+  stays locked and the link summary in the log says so. Exit Game and Mark V XF are not affected either way.
+- A package that already holds the rewritten text is recognised and left as it is.
+- The developers disabled this suit for selection on purpose, so it has had less testing outside its mission than
+  the other suits. Saves are not edited; a save that selected it goes back to the first suit if the patch is removed.
+
 ## Frame rate
 
 The game already runs a variable step: its frame timer measures each frame with the performance counter and every
@@ -120,7 +155,8 @@ letters are in the game's supported set.
 `tools/test.ps1 -Group GameplayQoL` builds and runs the headless tests. They cover the absence of the removed Modern button prompts setting, code and assets (an old saved
 value is dropped by the settings migration and the game keeps its original icons), the Subtitles default-on setting, persistence,
 the first-read apply and later synchronize rules, the six labels through the real patcher, missing-anchor rollback,
-the Mark V XF rewrite (same length, idempotent, untouched when the check differs, and on the real core package),
+the Mark V and Mark V XF suitcase rewrites (same length, idempotent, untouched when the text differs, and on the
+real core package),
 the real core package and its script directory, the selection wiring of the three Exit Game rows, the Lua string
 argument reader, the per-menu selection action and host request, the single-request gate, the `kInGameQuit`
 classification and the fingerprints in the supported image. `Localization`, `LauncherParity`, `InputController`,
@@ -131,6 +167,7 @@ behavior.
 rate, the limiter's drift over 60 seconds at 90 to 240 FPS, its re-arm after a rate change, the pacing statistics and
 the game's real frame timer at rates from 30 to 1000 FPS and with mixed intervals.
 
-The three menu rows and the frame rates have not been validated on screen yet. The first manual run should check the subtitle text during a
+The three menu rows and the frame rates have not been validated on screen yet. For the Mark V and Mark V XF, check that
+the suits appear on the HQ suit select page, can be equipped and loads into a mission. The first manual run should check the subtitle text during a
 cutscene, the title and pause row orders, that Exit Game closes directly on the first press with a clean exit log and no
 minidump, and that keyboard and controller navigation still match the original menus.
