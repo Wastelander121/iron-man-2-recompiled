@@ -79,9 +79,11 @@ void ConfigureGameplayQoLExitForTest(bool active, GameplayQoLHostExit host_exit)
 struct GameplayQoLLuaGrowth {
   size_t final_pause = 0;
   size_t front_end = 0;
+  // True when the Mark V XF start-up check was rewritten (see mark_v_xf.h). A missing check never stops the menus.
+  bool mark_v_xf = false;
 };
 
-// The Lua bundle with the two menus extended. `error` names the missing anchor when the build differs.
+// The Lua bundle with the two menus extended and Mark V XF unlocked. `error` names the missing anchor when the build differs.
 std::string BuildGameplayQoLLua(std::string_view lua, const GameplayQoLStrings& strings, std::string& error,
                                 GameplayQoLLuaGrowth* growth = nullptr);
 
@@ -89,6 +91,7 @@ struct GameplayQoLPackage {
   std::vector<uint8_t> package;
   size_t compressed = 0;
   size_t capacity = 0;
+  bool mark_v_xf = false;
   std::string error;
 };
 

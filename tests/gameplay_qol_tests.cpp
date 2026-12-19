@@ -14,6 +14,7 @@
 #include "gameplay_qol.h"
 #include "lifecycle.h"
 #include "localization/qol_text.h"
+#include "mark_v_xf.h"
 #include "session_lifecycle.h"
 #include "settings_fixture.h"
 #include "subtitles.h"
@@ -164,6 +165,76 @@ void TestLuaPatchMissingAnchor() {
       iron_man_2::BuildGameplayQoLLua(broken, iron_man_2::GameplayQoLStringsFor("en"), error);
   CHECK(patched.empty());
   CHECK(!error.empty());
+}
+
+// A stand-in for the HQFrontEndMenuFlow record: the start-up DLC check that sets WalmartSuitUnlocked.
+std::string SyntheticMarkVXFRecord() {
+  std::string text;
+  text.append("\0\0\0\4\0\0\0\4\0\0\0\0\0\0\0\0", 16);
+  text +=
+      "local HQFrontEndMenuFlow = { }; HQFrontEndMenuFlow.__index = HQFrontEndMenuFlow\r\n"
+      "function HQFrontEndMenuFlow:OnHQFrontEndMenuFlow_WalmartSuitCheckEnter( event )\r\n"
+      "\tlocal port = inputDevice.getLockedController()\r\n"
+      "\tif -1 ~= port then\r\n"
+      "\t\tlocal result = platformFeatures.isWalMartSuitUnlocked( port )\r\n"
+      "\t\tlocal tree = debugTool.getGameplayParametersRegTree()\r\n"
+      "\t\ttree:getChild( \"WalmartSuitUnlocked\" ):setValue( result == 0 )\r\n"
+      "\t\tif result == -2 then\r\n"
+      "\t\t\t_G.MenuManager.self:createButtonPopUp( \"\", \"s360_LOAD_DLC_CORRUPT\", {} )\r\n"
+      "\t\t\treturn\r\n"
+      "\t\tend\r\n"
+      "\tend\r\n"
+      "\t\r\n"
+      "\t_G.director:postEvent( \"WalmartSuitCheckDone\" )\r\n"
+      "end\r\n"
+      "\r\n"
+      "function HQFrontEndMenuFlow:OnHQFrontEndMenuFlow_Other( event )\r\n"
+      "end\r\n"
+      "\r\nreturn HQFrontEndMenuFlow\r\n"
+      "Script\\Game\\UI\\Menus\\HQFrontEnd\\HQFrontEndMenuFlow.lua";
+  text.push_back('\0');
+  return text;
+}
+
+void TestMarkVXF() {
+  using iron_man_2::MarkVXFResult;
+  const std::string original = SyntheticMarkVXFRecord();
+  std::string text = original;
+  CHECK(iron_man_2::UnlockMarkVXF(text) == MarkVXFResult::kUnlocked);
+  CHECK(text.size() == original.size());
+  CHECK(text.find("isWalMartSuitUnlocked") == std::string::npos);
+  CHECK(text.find("s360_LOAD_DLC_CORRUPT") == std::string::npos);
+  CHECK(text.find(iron_man_2::kMarkVXFUnlockLine) != std::string::npos);
+  CHECK(text.find(iron_man_2::kMarkVXFDoneLine) != std::string::npos);
+  CHECK(text.find("function HQFrontEndMenuFlow:OnHQFrontEndMenuFlow_Other( event )") ==
+        original.find("function HQFrontEndMenuFlow:OnHQFrontEndMenuFlow_Other( event )"));
+  CHECK(text.substr(text.size() - 60) == original.substr(original.size() - 60));
+  const std::string once = text;
+  CHECK(iron_man_2::UnlockMarkVXF(text) == MarkVXFResult::kAlreadyUnlocked);
+  CHECK(text == once);
+
+  std::string other = original;
+  other.replace(other.find("isWalMartSuitUnlocked"), 21, "isSomethingElseLocked");
+  const std::string other_before = other;
+  CHECK(iron_man_2::UnlockMarkVXF(other) == MarkVXFResult::kMissing);
+  CHECK(other == other_before);
+
+  std::string error;
+  iron_man_2::GameplayQoLLuaGrowth growth;
+  const std::string bundle = SyntheticBundle() + original;
+  const std::string patched =
+      iron_man_2::BuildGameplayQoLLua(bundle, iron_man_2::GameplayQoLStringsFor("en"), error, &growth);
+  CHECK(!patched.empty());
+  CHECK(growth.mark_v_xf);
+  CHECK(patched.find(iron_man_2::kMarkVXFUnlockLine) != std::string::npos);
+  CHECK(patched.find("isWalMartSuitUnlocked") == std::string::npos);
+  CHECK(patched.size() == bundle.size() + growth.final_pause + growth.front_end);
+
+  // A bundle without the check keeps the Exit Game rows.
+  iron_man_2::GameplayQoLLuaGrowth plain;
+  CHECK(!iron_man_2::BuildGameplayQoLLua(SyntheticBundle(), iron_man_2::GameplayQoLStringsFor("en"), error, &plain)
+             .empty());
+  CHECK(!plain.mark_v_xf);
 }
 
 void TestAllLanguages() {
@@ -599,6 +670,8 @@ void TestRealPackage(const std::filesystem::path& root) {
   if (!patched.error.empty()) std::printf("  PT-BR core package patch error: %s\n", patched.error.c_str());
   CHECK(english.error.empty());
   CHECK(patched.error.empty());
+  CHECK(english.mark_v_xf);
+  CHECK(patched.mark_v_xf);
   CHECK(patched.package.size() == package.size());
   CHECK(patched.compressed > 0 && patched.compressed <= patched.capacity);
   if (patched.error.empty()) {
@@ -899,6 +972,7 @@ int main() {
   TestSubtitlesPreference();
   TestLuaPatch();
   TestLuaPatchMissingAnchor();
+  TestMarkVXF();
   TestAllLanguages();
   TestLuaArgumentReader();
   TestSelectionAction();

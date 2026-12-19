@@ -1,6 +1,6 @@
 # Gameplay quality-of-life features
 
-This port adds a Subtitles setting, Exit Game entries, a Frame rate setting without a
+This port adds a Subtitles setting, Exit Game entries, the Mark V XF suit, a Frame rate setting without a
 parallel menu, overlay or modified game files. The installed game, `default.xex`, saves and profiles are never written.
 
 ## Subtitles
@@ -64,6 +64,26 @@ package keeps the original menus and never forwards an exit request.
 The only new text is the Exit Game label, in `localization/qol/strings.tsv` and `src/localization/qol_text.h`, in
 English, Brazilian Portuguese, French, German, Italian and Spanish.
 
+## Mark V XF
+
+Mark V XF (`IronManMark5Walmart`) was a retailer pre-order suit on the Xbox 360. The disc already holds its package,
+`DVD_IronManMark5Walmart.pkg`, and the HQ suit list already names it. Every place in `HQMenu` that shows, selects or
+pages to the suit reads the gameplay parameter `WalmartSuitUnlocked`. `HQFrontEndMenuFlow` sets that parameter once, in
+its `WalmartSuitCheckEnter` state, from `platformFeatures.isWalMartSuitUnlocked`, a console DLC check that never
+succeeds on this port, so the suit stays hidden.
+
+- The same patcher that adds Exit Game rewrites that one function to set `WalmartSuitUnlocked` to true and post
+  `WalmartSuitCheckDone`, which continues the menu flow as before. The DLC check and its corrupt-content popup are not
+  called.
+- The new function is padded with spaces to the original length, so no Lua record, header or script directory offset
+  moves, and the Exit Game record arithmetic is unchanged. The code is in `src/mark_v_xf.h`.
+- The rewrite runs only when the function header is found once and its body still holds the DLC check and
+  `WalmartSuitCheckDone`. A different build keeps the original check, the suit stays locked and the link summary in the
+  log says so. Exit Game is not affected either way.
+- A package that already holds the rewritten check is recognised and left as it is.
+- The suit uses the game's own Mark V player package, as on the console. Saves and profiles are not edited; a save
+  that selected Mark V XF goes back to the first suit if the patch is ever removed, through the game's own fallback.
+
 ## Frame rate
 
 The game already runs a variable step: its frame timer measures each frame with the performance counter and every
@@ -100,6 +120,7 @@ letters are in the game's supported set.
 `tools/test.ps1 -Group GameplayQoL` builds and runs the headless tests. They cover the absence of the removed Modern button prompts setting, code and assets (an old saved
 value is dropped by the settings migration and the game keeps its original icons), the Subtitles default-on setting, persistence,
 the first-read apply and later synchronize rules, the six labels through the real patcher, missing-anchor rollback,
+the Mark V XF rewrite (same length, idempotent, untouched when the check differs, and on the real core package),
 the real core package and its script directory, the selection wiring of the three Exit Game rows, the Lua string
 argument reader, the per-menu selection action and host request, the single-request gate, the `kInGameQuit`
 classification and the fingerprints in the supported image. `Localization`, `LauncherParity`, `InputController`,
