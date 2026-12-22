@@ -142,3 +142,7 @@
 0237-d3d12-draw-flicker-log.windows.patch                    windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0238-d3d12-precise-vertex-depth.windows.patch                windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0239-d3d12-resolve-copy-texture-regions.windows.patch        windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0240-d3d12-load-texture-regions.windows.patch                windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0241-d3d12-readback-unsampled-resolves.windows.patch         windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0242-d3d12-frame-capture.windows.patch                       windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0243-resolve-fixed16-to-signed-integers.patch                windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared

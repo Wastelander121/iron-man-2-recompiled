@@ -21,8 +21,8 @@
 - **Original inventory**: `158` patches (`133` Windows, `119` Linux).
 - **v0.13.1 inventory at cutover**: `128` patches (`109` Windows, `94` Linux): the `115` carried from v0.10 with their
   original numbers, plus `13` patches added afterwards (see [Added patches](#added-patches)).
-- **Active series today**: `143` patch files (`84` shared, `40` Windows only, `19` Linux only), so `124` patches apply on
-  Windows and `103` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
+- **Active series today**: `147` patch files (`85` shared, `43` Windows only, `19` Linux only), so `128` patches apply on
+  Windows and `104` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
 - **Selector**: `patches/rexglue-sdk-stack.env` (`ACTIVE_SDK_STACK`), read by `tools/rexruntime-patch.ps1`
   (`Get-RexglueStackName`) and by `tools/rexglue-stack.sh`.
 
@@ -239,6 +239,10 @@ ledger test matches patches by name, not by number.
 | `0237-d3d12-draw-flicker-log.windows.patch` | windows | Iron Man 2 | Opt-in `gpu.xenos.draw_flicker_log`: compares the draws of 24 consecutive frames and logs the ones that come and go or keep changing |
 | `0238-d3d12-precise-vertex-depth.windows.patch` | windows | Iron Man 2 | `gpu.xenos.precise_vertex_depth` (on): vertex shaders that end in a matrix transform keep the rounding errors of depth and W, so nearly flush surfaces stop flickering |
 | `0239-d3d12-resolve-copy-texture-regions.windows.patch` | windows | Iron Man 2 | `gpu.xenos.resolve_copy_texture_regions` (on): resolves into a part of a loaded texture are copied into it, and textures that differ only in mips share the base level by a copy, instead of loading whole textures again |
+| `0240-d3d12-load-texture-regions.windows.patch` | windows | Iron Man 2 | With `gpu.xenos.resolve_copy_texture_regions`, parts of a texture that cannot be copied because of the channel order are loaded from the memory alone, and textures with mip levels take parts |
+| `0241-d3d12-readback-unsampled-resolves.windows.patch` | windows | Iron Man 2 | `gpu.xenos.readback_resolve_unsampled` (on): small resolves no texture in use covers are read back a frame late, so the title can measure its exposure |
+| `0242-d3d12-frame-capture.windows.patch` | windows | Iron Man 2 | Opt-in `gpu.xenos.frame_capture`: writes the registers and resolved images of single frames to files for offline analysis |
+| `0243-resolve-fixed16-to-signed-integers.patch` | shared | Iron Man 2 | Resolves of `k_16_16` and `k_16_16_16_16` render targets to signed integers with an exponent bias of 10 keep their bits; the shadow maps lost all negative values and no shadows were visible |
 
 ## Decisions per patch
 

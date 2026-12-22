@@ -30,7 +30,13 @@ The game resets the stencil before every light through a 4x view of the depth bu
 
 The depth of vertices is calculated with extra precision on Direct3D 12 (patch `0238`). The game rounds it in steps that its depth range magnifies with distance, so rubble and other surfaces that nearly touch the ground flickered at their edges while the camera moved. `--gpu.xenos.precise_vertex_depth=false` restores the original rounding for a comparison.
 
-Above 1x, parts of textures the game draws again are updated in place on Direct3D 12 (patch `0239`). This applies to its sheets of distant objects, scene buffers and scene copy, which were loaded as a whole every frame. `--gpu.xenos.resolve_copy_texture_regions=false` loads them again for a comparison.
+Above 1x, parts of textures the game draws again are updated in place on Direct3D 12 (patches `0239` and `0240`). This applies to its sheets of distant objects, scene buffers and scene copy, which were loaded as a whole every frame. `--gpu.xenos.resolve_copy_texture_regions=false` loads them again for a comparison.
+
+The game adapts its exposure to a small copy of the scene that it reads on the CPU. On Direct3D 12 this copy is read back from the GPU (patch `0241`); without it the game saw a black scene and outdoor levels were far too bright. `--gpu.xenos.readback_resolve_unsampled=false` turns this off for a comparison.
+
+The shadow maps of the game hold signed values, which the runtime lost when it copied them, so nothing cast a shadow. They are copied without a conversion now (patch `0243`, Direct3D 12 and Vulkan).
+
+`--gpu.xenos.frame_capture=<path>` writes the registers and resolved images of one frame every six seconds to files, for analysis (patch `0242`, Direct3D 12).
 
 The runtime keeps the internal render scale and spatial upscaling patches (`0178` to `0180`, `0201` to `0204`) at their defaults: the port does not set them, and saved values from earlier versions are removed from the settings file.
 

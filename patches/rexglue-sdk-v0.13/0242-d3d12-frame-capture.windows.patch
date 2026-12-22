@@ -1,0 +1,227 @@
+Direct3D 12: opt-in frame capture for offline analysis (gpu.xenos.frame_capture).
+
+Every six seconds, the registers of all draws of one frame, and the registers and guest memory of its resolves, are written
+to one of four files that start with the path in the setting. Resolves are read back in that frame. Nothing is recorded while
+the setting is empty.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index b1f74b6..68f71b3 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -18,6 +18,7 @@
+ #include <sstream>
+ #include <utility>
+ 
++#include <rex/chrono.h>
+ #include <rex/bit.h>
+ #include <rex/math.h>
+ #include <rex/assert.h>
+@@ -2542,6 +2543,11 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     }
+   }
+ 
++  if (frame_capture_.IsRecording()) {
++    frame_capture_.Draw(vertex_shader->GetUcodeDataHash(),
++                        pixel_shader ? pixel_shader->GetUcodeDataHash() : 0, index_count,
++                        &regs.values[0]);
++  }
+   if (draw_flicker_log_.IsRecording()) {
+     RecordDrawForFlickerLog(*vertex_shader, pixel_shader, index_count, normalized_depth_control);
+   }
+@@ -2937,6 +2943,9 @@ bool D3D12CommandProcessor::IssueCopy() {
+   }
+   ReadbackResolveMode readback_mode =
+       GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
++  if (frame_capture_.IsRecording()) {
++    readback_mode = ReadbackResolveMode::kFull;
++  }
+   render_target_cache_->SetResolveWritebackDeferralAllowed(readback_mode ==
+                                                            ReadbackResolveMode::kDisabled);
+   u32 written_address = 0, written_length = 0;
+@@ -2955,7 +2964,12 @@ bool D3D12CommandProcessor::IssueCopy() {
+     // A frame late, so nothing waits for the GPU.
+     readback_mode = ReadbackResolveMode::kFast;
+   }
+-  return ReadBackResolve(written_address, written_length, readback_mode);
++  const bool read_back = ReadBackResolve(written_address, written_length, readback_mode);
++  if (frame_capture_.IsRecording() && written_length) {
++    frame_capture_.Resolve(written_address, written_length, &register_file_->values[0],
++                           GetPhysicalForRead(physical_memory_, written_address, written_length));
++  }
++  return read_back;
+ }
+ 
+ bool D3D12CommandProcessor::ReadBackResolve(u32 written_address, u32 written_length,
+@@ -3513,6 +3527,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+          draw_flicker_log_.BeginFrame(GetXenosSettings().draw_flicker_log.Get(), frame_current_)) {
+       REXGPU_INFO("Draw flicker: {}", line);
+     }
++    frame_capture_.BeginFrame(GetXenosSettings().frame_capture.Get(),
++                              rex::Clock::QueryHostUptimeMillis());
+ 
+     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
+     std::memset(current_float_constant_map_pixel_, 0, sizeof(current_float_constant_map_pixel_));
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index f648de1..6058b30 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -27,6 +27,7 @@
+ #include <rex/assert.h>
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/draw_flicker_log.h"
++#include "gpu/xenos/frame_capture.h"
+ #include "gpu/xenos/device_loss.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
+@@ -670,6 +671,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+ 
+   GpuPassTimer gpu_pass_timer_;
+   DrawFlickerLog draw_flicker_log_;
++  FrameCapture frame_capture_;
+ 
+   Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> occlusion_query_readback_;
+diff --git a/src/gpu/xenos/frame_capture.h b/src/gpu/xenos/frame_capture.h
+new file mode 100644
+index 0000000..b4af84f
+--- /dev/null
++++ b/src/gpu/xenos/frame_capture.h
+@@ -0,0 +1,123 @@
++#pragma once
++
++#include <cstddef>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++/**
++ * Opt-in capture for offline analysis (frame_capture): every few seconds, the registers of all
++ * draws of one frame, and the registers and guest memory of its resolves, are written to one of a
++ * few files.
++ *
++ * A file is a sequence of records: a u32 kind, u32 values[3], the u32 size of the data in bytes,
++ * and the data. All registers are in host byte order, the memory is as in the guest.
++ */
++class FrameCapture {
++ public:
++  enum class Kind : u32 {
++    kEnd,
++    /** Values: vertex and pixel shader hash (low halves) and index count. Data: both hashes,
++       registers. */
++    kDraw,
++    /** Values: address and length. Data: registers. */
++    kResolve,
++    /** Values: address and length. Data: the memory of the resolve before it. */
++    kMemory,
++  };
++  static constexpr u64 kIntervalMillis = 6000;
++  static constexpr u32 kFiles = 4;
++  /** Fewer draws are a menu or a loading screen. */
++  static constexpr u32 kMinDraws = 300;
++  static constexpr size_t kMaxBytes = size_t(400) << 20;
++  /** The state registers, and the shader constants. */
++  static constexpr u32 kRegisterRanges[2][2] = {{0x2000, 0x2400}, {0x4000, 0x4A00}};
++
++  bool IsRecording() const { return recording_; }
++
++  /** Called when a frame begins. Writes the frame that has just ended if it was recorded. */
++  void BeginFrame(const std::string& path_prefix, u64 now_millis) {
++    if (recording_) {
++      recording_ = false;
++      if (draw_count_ >= kMinDraws) {
++        Append(Kind::kEnd, 0, 0, 0, nullptr, 0);
++        std::ofstream file(path_prefix + std::to_string(file_index_) + ".bin",
++                           std::ios::binary | std::ios::trunc);
++        file.write(reinterpret_cast<const char*>(data_.data()),
++                   static_cast<std::streamsize>(data_.size()));
++        file_index_ = (file_index_ + 1) % kFiles;
++      }
++      data_ = {};
++    }
++    if (path_prefix.empty() || now_millis < next_millis_) {
++      return;
++    }
++    next_millis_ = now_millis + kIntervalMillis;
++    recording_ = true;
++    draw_count_ = 0;
++  }
++
++  void Draw(u64 vertex_shader, u64 pixel_shader, u32 index_count, const u32* registers) {
++    ++draw_count_;
++    const u64 hashes[2] = {vertex_shader, pixel_shader};
++    AppendWithRegisters(Kind::kDraw, static_cast<u32>(vertex_shader),
++                        static_cast<u32>(pixel_shader), index_count, hashes, sizeof(hashes),
++                        registers);
++  }
++
++  /** `memory` may be null. */
++  void Resolve(u32 address, u32 length, const u32* registers, const void* memory) {
++    AppendWithRegisters(Kind::kResolve, address, length, 0, nullptr, 0, registers);
++    if (memory) {
++      Append(Kind::kMemory, address, length, 0, memory, length);
++    }
++  }
++
++ private:
++  void AppendBytes(const void* bytes, size_t size) {
++    if (size) {
++      const size_t offset = data_.size();
++      data_.resize(offset + size);
++      std::memcpy(data_.data() + offset, bytes, size);
++    }
++  }
++
++  void Append(Kind kind, u32 a, u32 b, u32 c, const void* bytes, size_t size) {
++    if (kind != Kind::kEnd && data_.size() + size > kMaxBytes) {
++      return;
++    }
++    const u32 header[5] = {static_cast<u32>(kind), a, b, c, static_cast<u32>(size)};
++    AppendBytes(header, sizeof(header));
++    AppendBytes(bytes, size);
++  }
++
++  void AppendWithRegisters(Kind kind, u32 a, u32 b, u32 c, const void* bytes, size_t size,
++                           const u32* registers) {
++    size_t total = size;
++    for (const auto& range : kRegisterRanges) {
++      total += (range[1] - range[0]) * sizeof(u32);
++    }
++    if (data_.size() + total > kMaxBytes) {
++      return;
++    }
++    const u32 header[5] = {static_cast<u32>(kind), a, b, c, static_cast<u32>(total)};
++    AppendBytes(header, sizeof(header));
++    AppendBytes(bytes, size);
++    for (const auto& range : kRegisterRanges) {
++      AppendBytes(registers + range[0], (range[1] - range[0]) * sizeof(u32));
++    }
++  }
++
++  bool recording_ = false;
++  u32 draw_count_ = 0;
++  u32 file_index_ = 0;
++  u64 next_millis_ = 0;
++  std::vector<u8> data_;
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 7185b3e..2075472 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -151,6 +151,10 @@ class XenosSettings : public SettingOwner {
+       bool, draw_flicker_log, false,
+       "Direct3D 12: every 240 frames, compare the draws of 24 consecutive frames and log the "
+       "ones that come and go or whose vertices, state or constants keep changing");
++  REX_SETTING(
++      std::string, frame_capture, "",
++      "Direct3D 12: every few seconds, write the registers and resolved images of one frame "
++      "to a file that starts with this path, for offline analysis");
+   REX_SETTING(bool, render_target_diagnostics, false,
+               "Log each distinct render target, EDRAM ownership change, binding with its viewport "
+               "and scissor, and resolve once, up to a fixed number of each, for diagnosing "

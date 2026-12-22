@@ -1,0 +1,66 @@
+Copy 16 bit fixed-point render targets to signed integer textures without a conversion.
+
+The title stores the mean and the square of the shadow map depth as -1...1 in k_16_16 render targets, and resolves them as
+signed integers with an exponent bias of 10, which are the bits already in the render target. The full copy shaders ignore
+the number format and write unsigned fractions, so all negative values became 0. Depth in the title's shadow maps is mostly
+near -1, so the maps were empty and nothing cast a shadow in any level.
+
+Such resolves now use the fast copy shaders, on Direct3D 12 and Vulkan.
+
+diff --git a/src/gpu/xenos/draw_state.cpp b/src/gpu/xenos/draw_state.cpp
+index f464320..798df6a 100644
+--- a/src/gpu/xenos/draw_state.cpp
++++ b/src/gpu/xenos/draw_state.cpp
+@@ -920,6 +920,25 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
+   return true;
+ }
+ 
++bool ResolveRequest::IsCopyingFixed16AsIntegers() const {
++  if (IsCopyingDepth() || copy_dest_info.copy_dest_swap ||
++      copy_dest_info.copy_dest_number != xenos::SurfaceNumberFormat::kSignedInteger ||
++      !xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select)) {
++    return false;
++  }
++  // From [-32, 32] to the 16 bit integers with the same bits.
++  constexpr i32 kExpBias = 10;
++  if (copy_dest_info.copy_dest_exp_bias != kExpBias) {
++    return false;
++  }
++  const auto source_format = static_cast<xenos::ColorRenderTargetFormat>(color_edram_info.format);
++  const auto dest_format = static_cast<xenos::ColorFormat>(copy_dest_info.copy_dest_format);
++  return (source_format == xenos::ColorRenderTargetFormat::k_16_16 &&
++          dest_format == xenos::ColorFormat::k_16_16) ||
++         (source_format == xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
++          dest_format == xenos::ColorFormat::k_16_16_16_16);
++}
++
+ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x,
+                                                      u32 draw_resolution_scale_y,
+                                                      ResolveCopyShaderConstants& constants_out,
+@@ -929,7 +948,7 @@ ResolveCopyShaderIndex ResolveRequest::GetCopyShader(u32 draw_resolution_scale_x
+   bool is_depth = IsCopyingDepth();
+   ResolveEDRAMLayout edram_info = is_depth ? depth_edram_info : color_edram_info;
+   bool source_is_64bpp = !is_depth && color_edram_info.format_is_64bpp != 0;
+-  if (is_depth ||
++  if (is_depth || IsCopyingFixed16AsIntegers() ||
+       (!copy_dest_info.copy_dest_exp_bias &&
+        xenos::IsSingleCopySampleSelected(copy_dest_coordinate_info.copy_sample_select) &&
+        xenos::IsColorResolveFormatBitwiseEquivalent(
+diff --git a/src/gpu/xenos/draw_state.h b/src/gpu/xenos/draw_state.h
+index d1495e2..5a2e04b 100644
+--- a/src/gpu/xenos/draw_state.h
++++ b/src/gpu/xenos/draw_state.h
+@@ -525,6 +525,13 @@ struct REX_GPU_XENOS_API ResolveRequest {
+     pitch_out = edram_info.pitch_tiles;
+   }
+ 
++  /**
++   * Whether a fixed-point render target with 16 bits per component is resolved to signed integers
++   * without a change of the bits. The full copy shaders ignore the number format and write unsigned
++   * fractions, which loses all negative values.
++   */
++  bool IsCopyingFixed16AsIntegers() const;
++
+   ResolveCopyShaderIndex GetCopyShader(u32 draw_resolution_scale_x, u32 draw_resolution_scale_y,
+                                        ResolveCopyShaderConstants& constants_out,
+                                        u32& group_count_x_out, u32& group_count_y_out) const;
