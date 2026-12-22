@@ -20,7 +20,15 @@ The game draws fire, explosions, shots, thrusters, smoke and other particles int
 
 The game's two screen swizzle pixel shaders reorder each group of four pixels to match how the console stores those samples. The port keeps a pixel's samples together, so the shaders receive the position of the group's first pixel and the reorder does nothing, at every render resolution (patch `0223`, replacing `0216`). Without it, the effects were scrambled at 1x and read across the groups above 1x, which drew vertical stripes in fire and other screen effects.
 
-The heat haze of thrusters and exhausts shifts the finished picture by whole pixels of the original 1280×720. Above 1x it shifts by whole rendered pixels instead (patch `0230`), so what is behind the haze, including the armor in flight, keeps the render resolution.
+The heat haze of thrusters and exhausts shifts the finished picture by whole pixels of the original 1280×720. Above 1x it shifts by whole rendered pixels instead (patch `0230`), so what is behind the haze, including the armor in flight, keeps the render resolution. It also blends the dithered glass and hair behind it like the rest of the picture (patch `0234`).
+
+The game draws glass, hair and fades by leaving out pixels in a pattern that repeats every two pixels, and jitters its shadows with the same pattern. Above 1x the pattern follows the rendered pixels instead of the original ones (patch `0231`), so it is as fine as the render resolution allows. The transparency itself is still a pattern, as on the console.
+
+`--gpu.xenos.gpu_pass_timing=true` logs, on Direct3D 12, how long the GPU spent in each kind of pass and in the slowest shaders of one frame in 120 (patch `0233`).
+
+The game resets the stencil before every light through a 4x view of the depth buffer. On Direct3D 12 this is drawn without copying the scene to 4x and back (patch `0235`); `--gpu.d3d12.msaa_fill_at_1x=false` restores the copies for a comparison.
+
+The depth of vertices is calculated with extra precision on Direct3D 12 (patch `0238`). The game rounds it in steps that its depth range magnifies with distance, so rubble and other surfaces that nearly touch the ground flickered at their edges while the camera moved. `--gpu.xenos.precise_vertex_depth=false` restores the original rounding for a comparison.
 
 The runtime keeps the internal render scale and spatial upscaling patches (`0178` to `0180`, `0201` to `0204`) at their defaults: the port does not set them, and saved values from earlier versions are removed from the settings file.
 

@@ -1,0 +1,135 @@
+Heat haze blends the title's two pixel transparency pattern like the rest of the scene.
+
+The title draws glass, hair and fades as a checkerboard, and its full screen passes read the scene at the corner between four
+texels, where the bilinear filter averages the pattern away. The haze quads do the same after rounding a displaced position,
+but patch 0230 moved the read to the center of a host pixel: the checkerboard showed raw inside every haze quad, and an odd
+displacement swapped its cells and drew crawling lines. The read is now at a corner of host pixels again, the one the full screen
+passes use, and the displacement is an even number of host pixels. In DXBC and SPIR-V. Shared.
+
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+index 7daf378..90b35d5 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+@@ -178,14 +178,27 @@ void DXBCShaderTranslator::ProcessVectorAluOperation(const ParsedALUInstruction&
+       if (IsPixelShader() && used_result_components == 0b0011 &&
+           (host_scale_quarters_x_ != 4 || host_scale_quarters_y_ != 4) &&
+           RoundsScenePositionToPixel(GetCurrentShader().GetUcodeData())) {
+-        // Round to the center of the host pixel instead of the corner of the guest pixel.
++        // Round to the corner of a host pixel an even number of pixels away from this one, instead
++        // of the corner of the guest pixel, see GetHazeHostPixelCorner.
++        in_position_used_ |= 0b0011;
++        u32 host_pixel_temp = PushSystemTemp();
++        a_.OpRoundNI(dxbc::Dest::R(host_pixel_temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_));
+         const f32 scale_x = static_cast<f32>(host_scale_quarters_x_) * 0.25f;
+         const f32 scale_y = static_cast<f32>(host_scale_quarters_y_) * 0.25f;
+         a_.OpMul(per_component_dest, operands[0], dxbc::Src::LF(scale_x, scale_y, 1.0f, 1.0f));
+         a_.OpAdd(per_component_dest, dxbc::Src::R(system_temp_result_),
+-                 dxbc::Src::LF(kHostPixelRoundingBias));
+-        a_.OpRoundNI(per_component_dest, dxbc::Src::R(system_temp_result_));
+-        a_.OpAdd(per_component_dest, dxbc::Src::R(system_temp_result_), dxbc::Src::LF(0.5f));
++                 -dxbc::Src::R(host_pixel_temp));
++        a_.OpMul(per_component_dest, dxbc::Src::R(system_temp_result_),
++                 dxbc::Src::LF(1.0f / kDitherPeriodHostPixels));
++        a_.OpRoundNE(per_component_dest, dxbc::Src::R(system_temp_result_));
++        a_.OpMul(per_component_dest, dxbc::Src::R(system_temp_result_),
++                 dxbc::Src::LF(kDitherPeriodHostPixels));
++        a_.OpAdd(per_component_dest, dxbc::Src::R(system_temp_result_),
++                 dxbc::Src::R(host_pixel_temp));
++        a_.OpAdd(per_component_dest, dxbc::Src::R(system_temp_result_),
++                 dxbc::Src::LF(GetHazeHostPixelCorner(scale_x), GetHazeHostPixelCorner(scale_y),
++                               0.0f, 0.0f));
++        PopSystemTemp();
+         a_.OpMul(per_component_dest, dxbc::Src::R(system_temp_result_),
+                  dxbc::Src::LF(1.0f / scale_x, 1.0f / scale_y, 1.0f, 1.0f));
+         break;
+diff --git a/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+index 58766cb..6f4739d 100644
+--- a/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
++++ b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+@@ -45,10 +45,6 @@ constexpr bool RoundsScenePositionToPixel(std::span<const u32> ucode_dwords) {
+   return false;
+ }
+ 
+-// PsParamGen is a whole host pixel divided by the scale, so multiplying it back may land just below that
+-// pixel; the bias keeps the rounding from choosing the previous one.
+-inline constexpr f32 kHostPixelRoundingBias = 1.0f / 64.0f;
+-
+ // The title fakes transparency (glass, hair, fades) and jitters shadow lookups with a pattern that
+ // repeats every two pixels: frac(PsParamGen.xy * 0.5). PsParamGen counts guest pixels, so with a
+ // scaled draw resolution every cell of the pattern covered a whole guest pixel. The translators
+@@ -60,5 +56,17 @@ inline constexpr f32 kHostPixelRoundingBias = 1.0f / 64.0f;
+ inline constexpr f32 kDitherPhaseTolerance = 1.0f / 256.0f;
+ // Moves the phase inside its cell, away from the 0 and 0.5 edges the title tests.
+ inline constexpr f32 kDitherPhaseBias = 1.0f / 8.0f;
++// The haze reads the finished scene, pattern included. An odd displacement would swap the cells of
++// the pattern and draw a line wherever the rounded displacement changes, so it is a multiple of this.
++inline constexpr f32 kDitherPeriodHostPixels = 2.0f;
++
++// The console puts pixel centers on whole coordinates, so the title's full screen passes read the
++// corner between four texels, and the bilinear filter averages the pattern away. Scaled, they read
++// half a guest pixel up and left of the center of the host pixel. This is that position relative to
++// the host pixel, as a whole corner, so the haze blends the pattern too and lines up with the
++// scene.
++constexpr f32 GetHazeHostPixelCorner(f32 scale) {
++  return static_cast<f32>(static_cast<i32>(0.5f * (scale - 1.0f) + 0.9375f)) * -1.0f;
++}
+ 
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+index 29f3a32..f6089fc 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+@@ -411,8 +411,10 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+       if (instr.vector_opcode == xenos::ucode::AluVectorOpcode::kFloor && IsPixelShader() &&
+           used_result_components == 0b0011 &&
+           (host_scale_quarters_x_ != 4 || host_scale_quarters_y_ != 4) &&
++          input_fragment_coordinates_ != spv::NoResult &&
+           RoundsScenePositionToPixel(GetCurrentShader().GetUcodeData())) {
+-        // Round to the center of the host pixel instead of the corner of the guest pixel.
++        // Round to the corner of a host pixel an even number of pixels away from this one, instead
++        // of the corner of the guest pixel, see GetHazeHostPixelCorner.
+         const f32 scale_x = static_cast<f32>(host_scale_quarters_x_) * 0.25f;
+         const f32 scale_y = static_cast<f32>(host_scale_quarters_y_) * 0.25f;
+         auto make_float2 = [&](f32 x, f32 y) {
+@@ -426,13 +428,36 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+             GetOperandComponents(operand_storage[0], instr.vector_operands[0],
+                                  used_result_components),
+             make_float2(scale_x, scale_y));
++        spv::Id host_pixel_components[2];
++        for (int axis = 0; axis < 2; ++axis) {
++          id_vector_temp_.clear();
++          id_vector_temp_.push_back(builder_->makeIntConstant(axis));
++          host_pixel_components[axis] = builder_->createLoad(
++              builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
++                                          id_vector_temp_),
++              spv::NoPrecision);
++        }
++        id_vector_temp_.clear();
++        id_vector_temp_.push_back(host_pixel_components[0]);
++        id_vector_temp_.push_back(host_pixel_components[1]);
++        const spv::Id host_pixel = builder_->CreateUnaryBuiltinCall(
++            result_type, ext_inst_glsl_std_450_, GLSLstd450Floor,
++            builder_->createCompositeConstruct(result_type, id_vector_temp_));
++        position =
++            builder_->CreateNoContractionBinOp(spv::OpFSub, result_type, position, host_pixel);
+         position = builder_->CreateNoContractionBinOp(
+-            spv::OpFAdd, result_type, position,
+-            make_float2(kHostPixelRoundingBias, kHostPixelRoundingBias));
++            spv::OpFMul, result_type, position,
++            make_float2(1.0f / kDitherPeriodHostPixels, 1.0f / kDitherPeriodHostPixels));
+         position = builder_->CreateUnaryBuiltinCall(result_type, ext_inst_glsl_std_450_,
+-                                                    GLSLstd450Floor, position);
+-        position = builder_->CreateNoContractionBinOp(spv::OpFAdd, result_type, position,
+-                                                      make_float2(0.5f, 0.5f));
++                                                    GLSLstd450RoundEven, position);
++        position = builder_->CreateNoContractionBinOp(
++            spv::OpFMul, result_type, position,
++            make_float2(kDitherPeriodHostPixels, kDitherPeriodHostPixels));
++        position =
++            builder_->CreateNoContractionBinOp(spv::OpFAdd, result_type, position, host_pixel);
++        position = builder_->CreateNoContractionBinOp(
++            spv::OpFAdd, result_type, position,
++            make_float2(GetHazeHostPixelCorner(scale_x), GetHazeHostPixelCorner(scale_y)));
+         return builder_->CreateNoContractionBinOp(spv::OpFMul, result_type, position,
+                                                   make_float2(1.0f / scale_x, 1.0f / scale_y));
+       }

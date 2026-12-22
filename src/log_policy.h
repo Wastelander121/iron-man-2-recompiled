@@ -30,6 +30,8 @@ inline constexpr std::string_view kNormalLogPrefixes[] = {
     "Internal render resolution:",
     "Ultrawide diagnostics:",
     "Render target diagnostics:",
+    "GPU pass timing:",
+    "Draw flicker:",
     "DXGI adapter:",
     "Vulkan device:",
     "Vulkan instance API version",

@@ -1,0 +1,396 @@
+Direct3D 12: opt-in search for flickering draws (gpu.xenos.draw_flicker_log).
+
+Every 240 frames, the draws of 24 consecutive frames are recorded and compared, and the ones that come and go, or whose
+vertices, state or vertex shader constants keep changing, are logged with the pattern of the change. The two constants the
+title's terrain blends its detail levels by are listed for every terrain draw. Nothing is recorded while it is off.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index e238af1..7ddb5f4 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -2542,6 +2542,10 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     }
+   }
+ 
++  if (draw_flicker_log_.IsRecording()) {
++    RecordDrawForFlickerLog(*vertex_shader, pixel_shader, index_count, normalized_depth_control);
++  }
++
+   D3D_PRIMITIVE_TOPOLOGY primitive_topology;
+   if (primitive_processing_result.IsTessellated()) {
+     switch (primitive_processing_result.host_primitive_type) {
+@@ -2743,6 +2747,41 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   return true;
+ }
+ 
++void D3D12CommandProcessor::RecordDrawForFlickerLog(
++    const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader, u32 index_count,
++    xenos::reg::RB_DEPTHCONTROL normalized_depth_control) {
++  const xenos::RegisterFile& regs = *register_file_;
++  const auto reg = [&](xenos::Register index) { return regs[std::to_underlying(index)]; };
++  const Shader::ConstantRegisterMap& constant_map = vertex_shader.GetConstantRegisterMap();
++  u32 vertex_address = 0;
++  u32 vertex_bytes = 0;
++  for (u32 i = 0; i < rex::CountOf(constant_map.vertex_fetch_bitmap) && !vertex_bytes; ++i) {
++    u32 j;
++    if (rex::bit_scan_forward(constant_map.vertex_fetch_bitmap[i], &j)) {
++      const xenos::VertexFetch vfetch_constant = regs.GetVertexFetch(i * 32 + j);
++      vertex_address = vfetch_constant.address << 2;
++      vertex_bytes = vfetch_constant.size << 2;
++    }
++  }
++  const DrawFlickerLog::Key key = {
++      vertex_shader.GetUcodeDataHash(),
++      pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
++      reg(xenos::Register::RB_DEPTH_INFO),
++      reg(xenos::Register::PA_SC_WINDOW_SCISSOR_TL),
++      vertex_address,
++      reg(xenos::Register::VGT_DMA_BASE),
++      index_count,
++  };
++  const u64 state = (u64(normalized_depth_control.value) << 32) ^
++                    reg(xenos::Register::PA_SU_SC_MODE_CNTL) ^
++                    (u64(reg(xenos::Register::RB_COLOR_MASK)) << 16);
++  draw_flicker_log_.Draw(
++      key, state,
++      vertex_bytes ? GetPhysicalForRead(physical_memory_, vertex_address, vertex_bytes) : nullptr,
++      vertex_bytes, &regs.values[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)],
++      constant_map.float_bitmap);
++}
++
+ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
+   if (!total_size || memexport_ranges_.empty()) {
+     return true;
+@@ -3466,6 +3505,10 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+                                GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
+                                GetXenosSettings().gpu_pass_timing.Get(), frame_current_,
+                                submission_completed_);
++    for (const std::string& line :
++         draw_flicker_log_.BeginFrame(GetXenosSettings().draw_flicker_log.Get(), frame_current_)) {
++      REXGPU_INFO("Draw flicker: {}", line);
++    }
+ 
+     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
+     std::memset(current_float_constant_map_pixel_, 0, sizeof(current_float_constant_map_pixel_));
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index d33c356..30556b2 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -26,6 +26,7 @@
+ 
+ #include <rex/assert.h>
+ #include "gpu/xenos/command_processor.h"
++#include "gpu/xenos/draw_flicker_log.h"
+ #include "gpu/xenos/device_loss.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
+@@ -404,6 +405,9 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool UpdateBindings(const D3D12Shader* vertex_shader, const D3D12Shader* pixel_shader,
+                       ID3D12RootSignature* root_signature, bool shared_memory_is_uav);
+   bool IssueCopyReadbackResolvePath();
++  void RecordDrawForFlickerLog(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader,
++                               u32 index_count,
++                               xenos::reg::RB_DEPTHCONTROL normalized_depth_control);
+   bool IssueDrawMemexportReadbackFullPath(u32 total_size);
+   bool IssueDrawMemexportReadbackFastPath(u32 total_size);
+ 
+@@ -664,6 +668,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+   std::unordered_map<u64, ReadbackBuffer> memexport_readback_buffers_;
+ 
+   GpuPassTimer gpu_pass_timer_;
++  DrawFlickerLog draw_flicker_log_;
+ 
+   Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> occlusion_query_readback_;
+diff --git a/src/gpu/xenos/draw_flicker_log.h b/src/gpu/xenos/draw_flicker_log.h
+new file mode 100644
+index 0000000..cbcb4d6
+--- /dev/null
++++ b/src/gpu/xenos/draw_flicker_log.h
+@@ -0,0 +1,271 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstring>
++#include <format>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++/**
++ * Opt-in search for flickering draws (draw_flicker_log): records every draw of kBurstFrames
++ * consecutive frames, then reports the ones that come and go, or whose vertices, state or constants
++ * keep changing, between those frames.
++ */
++class DrawFlickerLog {
++ public:
++  static constexpr u32 kBurstFrames = 24;
++  static constexpr u64 kBurstInterval = 240;
++  /** A value that settles after a change or two is not flickering. */
++  static constexpr u32 kMinTransitions = 4;
++  static constexpr size_t kMaxReported = 60;
++  static constexpr size_t kMaxDraws = 6000;
++  static constexpr size_t kMaxVertexBytes = 16384;
++
++  struct Key {
++    u64 vertex_shader;
++    u64 pixel_shader;
++    u32 depth_info;
++    u32 scissor;
++    u32 vertex_address;
++    u32 index_address;
++    u32 index_count;
++    auto operator<=>(const Key&) const = default;
++  };
++
++  bool IsRecording() const { return recording_; }
++
++  /** Returns the lines to log when a burst has just finished. */
++  std::vector<std::string> BeginFrame(bool enabled, u64 frame) {
++    std::vector<std::string> lines;
++    if (recording_ && ++burst_frame_ == kBurstFrames) {
++      lines = Report();
++      recording_ = false;
++      draws_.clear();
++    }
++    if (!recording_ && enabled && frame % kBurstInterval == 0) {
++      recording_ = true;
++      burst_frame_ = 0;
++      first_frame_ = frame;
++      truncated_ = false;
++    }
++    occurrences_.clear();
++    return lines;
++  }
++
++  /** `constants` are the registers of all 256 vertex shader constants, `used` the ones the shader
++   * reads. */
++  void Draw(const Key& key, u64 state, const void* vertices, size_t vertex_bytes,
++            const u32* constants, const u64 (&used)[4]) {
++    if (!recording_) {
++      return;
++    }
++    const u32 occurrence = occurrences_[key]++;
++    if (draws_.size() >= kMaxDraws && !draws_.contains({key, occurrence})) {
++      truncated_ = true;
++      return;
++    }
++    Record& record = draws_[{key, occurrence}];
++    record.present |= u32(1) << burst_frame_;
++    record.state[burst_frame_] = state;
++    record.vertices[burst_frame_] =
++        vertices ? Hash(vertices, std::min(vertex_bytes, kMaxVertexBytes)) : 0;
++    for (u32 word = 0; word < 4; ++word) {
++      for (u64 bits = used[word]; bits; bits &= bits - 1) {
++        const u32 index = word * 64 + static_cast<u32>(std::countr_zero(bits));
++        std::memcpy(record.constants[index][burst_frame_].data(), constants + index * 4,
++                    sizeof(Vector));
++      }
++    }
++  }
++
++ private:
++  using Vector = std::array<u32, 4>;
++
++  struct Record {
++    u32 present = 0;
++    std::array<u64, kBurstFrames> state{};
++    std::array<u64, kBurstFrames> vertices{};
++    std::map<u32, std::array<Vector, kBurstFrames>> constants;
++  };
++
++  static u64 Hash(const void* data, size_t size) {
++    u64 hash = 14695981039346656037ull;
++    const u8* bytes = static_cast<const u8*>(data);
++    for (; size >= sizeof(u64); size -= sizeof(u64), bytes += sizeof(u64)) {
++      u64 value;
++      std::memcpy(&value, bytes, sizeof(value));
++      hash = (hash ^ value) * 1099511628211ull;
++      hash ^= hash >> 29;
++    }
++    return hash;
++  }
++
++  /** Changes between consecutive frames that both have the draw. */
++  template <typename T>
++  static u32 Transitions(u32 present, const std::array<T, kBurstFrames>& values) {
++    u32 count = 0;
++    for (u32 i = 1; i < kBurstFrames; ++i) {
++      count += (present >> (i - 1) & 3) == 3 && values[i] != values[i - 1];
++    }
++    return count;
++  }
++
++  /** One letter for each distinct value, in order of appearance. */
++  template <typename T>
++  static std::string Pattern(u32 present, const std::array<T, kBurstFrames>& values,
++                             std::vector<T>* distinct_out = nullptr) {
++    std::string pattern;
++    std::vector<T> distinct;
++    for (u32 i = 0; i < kBurstFrames; ++i) {
++      if (!(present >> i & 1)) {
++        pattern += '.';
++        continue;
++      }
++      auto found = std::find(distinct.begin(), distinct.end(), values[i]);
++      const size_t index = static_cast<size_t>(found - distinct.begin());
++      if (found == distinct.end()) {
++        distinct.push_back(values[i]);
++      }
++      pattern += index < 26 ? static_cast<char>('a' + index) : '+';
++    }
++    if (distinct_out) {
++      *distinct_out = std::move(distinct);
++    }
++    return pattern;
++  }
++
++  static std::string Describe(const std::pair<Key, u32>& id) {
++    const Key& key = id.first;
++    return std::format(
++        "vs {:016X} ps {:016X} depth {:08X} scissor {:08X} vb {:08X} ib {:08X} x{} #{}",
++        key.vertex_shader, key.pixel_shader, key.depth_info, key.scissor, key.vertex_address,
++        key.index_address, key.index_count, id.second);
++  }
++
++  static std::string Values(const std::vector<Vector>& values) {
++    std::string text;
++    for (size_t i = 0; i < std::min<size_t>(values.size(), 6); ++i) {
++      text += std::format(" {}=({:.6g} {:.6g} {:.6g} {:.6g})", static_cast<char>('a' + i),
++                          std::bit_cast<f32>(values[i][0]), std::bit_cast<f32>(values[i][1]),
++                          std::bit_cast<f32>(values[i][2]), std::bit_cast<f32>(values[i][3]));
++    }
++    return text;
++  }
++
++  std::vector<std::string> Report() const {
++    std::vector<std::string> lines;
++    constexpr u32 kAll = (u32(1) << kBurstFrames) - 1;
++
++    // The camera changes a constant of nearly every draw that reads it: that is not flickering.
++    struct Use {
++      u32 draws = 0;
++      u32 changing = 0;
++    };
++    std::map<std::pair<u64, u32>, Use> uses;
++    for (const auto& [id, record] : draws_) {
++      for (const auto& [index, values] : record.constants) {
++        Use& use = uses[{id.first.vertex_shader, index}];
++        ++use.draws;
++        use.changing += Transitions(record.present, values) >= kMinTransitions;
++      }
++    }
++
++    size_t toggling = 0, changing_vertices = 0, changing_state = 0, changing_constants = 0;
++    const auto add = [&](std::string line) {
++      if (lines.size() < kMaxReported) {
++        lines.push_back(std::move(line));
++      }
++    };
++    for (const auto& [id, record] : draws_) {
++      u32 changes = 0;
++      for (u32 i = 1; i < kBurstFrames; ++i) {
++        changes += (record.present >> i & 1) != (record.present >> (i - 1) & 1);
++      }
++      // A dynamic buffer moves every few frames, so its draws are seen once or twice.
++      if (changes >= kMinTransitions) {
++        ++toggling;
++        add(std::format("comes and goes {} {}", Pattern(record.present, record.state),
++                        Describe(id)));
++      } else if (Transitions(record.present, record.state) >= kMinTransitions) {
++        ++changing_state;
++        add(std::format("state {} {}", Pattern(record.present, record.state), Describe(id)));
++      }
++      if (Transitions(record.present, record.vertices) >= kMinTransitions) {
++        ++changing_vertices;
++        add(std::format("vertices {} {}", Pattern(record.present, record.vertices), Describe(id)));
++      }
++    }
++    std::map<std::pair<u64, u32>, u32> reported;
++    for (const auto& [id, record] : draws_) {
++      for (const auto& [index, values] : record.constants) {
++        const std::pair<u64, u32> constant = {id.first.vertex_shader, index};
++        const Use& use = uses[constant];
++        if (Transitions(record.present, values) < kMinTransitions || use.changing * 2 > use.draws ||
++            ++reported[constant] > 2) {
++          continue;
++        }
++        ++changing_constants;
++        std::vector<Vector> distinct;
++        const std::string pattern = Pattern(record.present, values, &distinct);
++        add(std::format("constant c{} {} {}{}", index, pattern, Describe(id), Values(distinct)));
++      }
++    }
++    // What every draw of a shader sees is listed once for each shader, as the values themselves can
++    // be what jumps.
++    std::map<std::pair<u64, u32>, bool> listed;
++    std::vector<std::string> shared;
++    for (const auto& [id, record] : draws_) {
++      if (record.present != kAll) {
++        continue;
++      }
++      for (const auto& [index, values] : record.constants) {
++        const std::pair<u64, u32> constant = {id.first.vertex_shader, index};
++        // The registers the terrain's vertex shaders blend their two detail levels by.
++        if (!IsTerrain(id.first.vertex_shader) || (index != 24 && index != 80)) {
++          continue;
++        }
++        if (index == 24 && std::exchange(listed[constant], true)) {
++          continue;
++        }
++        std::vector<Vector> distinct;
++        const std::string pattern = Pattern(record.present, values, &distinct);
++        if (shared.size() < kMaxReported) {
++          shared.push_back(
++              std::format("terrain c{} {} {}{}", index, pattern, Describe(id), Values(distinct)));
++        }
++      }
++    }
++    lines.insert(
++        lines.begin(),
++        std::format(
++            "frames {}-{}, {} draws{}: {} come and go, {} change state, {} change vertices, {} "
++            "constants jump",
++            first_frame_, first_frame_ + kBurstFrames - 1, draws_.size(),
++            truncated_ ? " (cut)" : "", toggling, changing_state, changing_vertices,
++            changing_constants));
++    lines.insert(lines.end(), shared.begin(), shared.end());
++    return lines;
++  }
++
++  static bool IsTerrain(u64 vertex_shader) {
++    return vertex_shader == 0x1A12B8B749A29993ull || vertex_shader == 0x439E80E18A96F7F6ull ||
++           vertex_shader == 0xC7317B725955CFD6ull;
++  }
++
++  std::map<std::pair<Key, u32>, Record> draws_;
++  std::map<Key, u32> occurrences_;
++  u64 first_frame_ = 0;
++  u32 burst_frame_ = 0;
++  bool recording_ = false;
++  bool truncated_ = false;
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index cf7fb18..bff096e 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -133,6 +133,10 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, gpu_pass_timing, false,
+               "Direct3D 12: every 120 frames, log how long the GPU spent in each kind of pass and "
+               "in the slowest shaders of one frame");
++  REX_SETTING(
++      bool, draw_flicker_log, false,
++      "Direct3D 12: every 240 frames, compare the draws of 24 consecutive frames and log the "
++      "ones that come and go or whose vertices, state or constants keep changing");
+   REX_SETTING(bool, render_target_diagnostics, false,
+               "Log each distinct render target, EDRAM ownership change, binding with its viewport "
+               "and scissor, and resolve once, up to a fixed number of each, for diagnosing "

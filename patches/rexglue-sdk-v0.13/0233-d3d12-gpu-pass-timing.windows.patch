@@ -1,0 +1,512 @@
+Direct3D 12 can log where the GPU time of a frame goes.
+
+With gpu.xenos.gpu_pass_timing on, one frame in 120 records a timestamp wherever the pass changes. The session log then gets
+the time of draws, render target transfers and dumps, resolves, texture loads and the present pass, and the 30 slowest entries:
+shaders by hash, transfers and dumps by render target, loads by texture. One timed frame in five is also logged pass by pass
+in order. Off by default; nothing is allocated or recorded until it is on.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index d44f807..0e74147 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -14,6 +14,7 @@
+ #include <bit>
+ #include <cstdarg>
+ #include <cstring>
++#include <format>
+ #include <sstream>
+ #include <utility>
+ 
+@@ -1598,6 +1599,7 @@ void D3D12CommandProcessor::ShutdownContext() {
+   }
+   StopAsyncSubmission();
+   deferred_command_list_.Reset();
++  gpu_pass_timer_.Shutdown();
+   ShutdownOcclusionQueryResources();
+ 
+   gpu::d3d12::objects::ReleaseAndNull(readback_buffer_);
+@@ -1892,6 +1894,8 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+     return;
+   }
+ 
++  MarkGpuPass(GpuPassTimer::Kind::kPresent);
++
+   D3D12_SHADER_RESOURCE_VIEW_DESC swap_texture_srv_desc;
+   xenos::TextureFormat frontbuffer_format;
+   u32 frontbuffer_width_unscaled = 0, frontbuffer_height_unscaled = 0;
+@@ -2591,6 +2595,27 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   SetPrimitiveTopology(primitive_topology);
+   // Must not call anything that may change the primitive topology from now on.
+ 
++  const auto mark_draw = [&] {
++    if (!IsTimingGpuPasses()) {
++      return;
++    }
++    const auto surface_info = regs.Get<xenos::reg::RB_SURFACE_INFO>();
++    const auto reg = [&](xenos::Register index) { return regs[std::to_underlying(index)]; };
++    MarkGpuPass(
++        GpuPassTimer::Kind::kDraw,
++        std::format(
++            "ps {:016X} samples {} pitch {}", pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
++            u32(1) << static_cast<u32>(surface_info.msaa_samples), u32(surface_info.surface_pitch)),
++        std::format("color {:08X} {:08X} {:08X} {:08X} mask {:04X} blend {:08X} depth "
++                    "{:08X} control {:08X} scissor {:08X}-{:08X}",
++                    reg(xenos::Register::RB_COLOR_INFO), reg(xenos::Register::RB_COLOR1_INFO),
++                    reg(xenos::Register::RB_COLOR2_INFO), reg(xenos::Register::RB_COLOR3_INFO),
++                    normalized_color_mask, reg(xenos::Register::RB_BLENDCONTROL0),
++                    reg(xenos::Register::RB_DEPTH_INFO), normalized_depth_control.value,
++                    reg(xenos::Register::PA_SC_WINDOW_SCISSOR_TL),
++                    reg(xenos::Register::PA_SC_WINDOW_SCISSOR_BR)));
++  };
++
+   if (primitive_processing_result.index_buffer_type ==
+       PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
+     if (memexport_used) {
+@@ -2601,6 +2626,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     SubmitBarriers();
+     REX_PERF_INC("draw_calls");
+     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
++    mark_draw();
+     deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
+                                             0, 0);
+   } else {
+@@ -2671,6 +2697,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+     SubmitBarriers();
+     REX_PERF_INC("draw_calls");
+     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
++    mark_draw();
+     deferred_command_list_.D3DDrawIndexedInstanced(
+         primitive_processing_result.host_draw_vertex_count, 1, start_index, 0, 0);
+     if (scratch_index_buffer != nullptr) {
+@@ -3426,6 +3453,11 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+   if (is_opening_frame) {
+     frame_open_ = true;
+ 
++    gpu_pass_timer_.BeginFrame(device, GetD3D12Provider().GetDirectQueue(),
++                               GetD3D12Provider().GetHeapFlagCreateNotZeroed(),
++                               GetXenosSettings().gpu_pass_timing.Get(), frame_current_,
++                               submission_completed_);
++
+     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
+     std::memset(current_float_constant_map_pixel_, 0, sizeof(current_float_constant_map_pixel_));
+     cbuffer_binding_system_.up_to_date = false;
+@@ -3511,6 +3543,12 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+     // Resources with queued barriers may be destroyed between frames, so submit barriers now.
+     SubmitBarriers();
+ 
++    if (is_closing_frame) {
++      gpu_pass_timer_.EndFrame(deferred_command_list_, submission_current_);
++    } else {
++      MarkGpuPass(GpuPassTimer::Kind::kGap);
++    }
++
+     ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
+ 
+     // ExecuteCommandLists boundaries are full UAV and aliasing barriers, so use one list per call.
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index e2a4536..d33c356 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -29,6 +29,7 @@
+ #include "gpu/xenos/device_loss.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
++#include "gpu/xenos/d3d12/gpu_pass_timer.h"
+ #include "gpu/xenos/d3d12/pipeline_cache.h"
+ #include "gpu/xenos/d3d12/primitive_processor.h"
+ #include "gpu/xenos/d3d12/render_target_cache.h"
+@@ -72,6 +73,13 @@ class D3D12CommandProcessor : public CommandProcessor {
+     return deferred_command_list_;
+   }
+ 
++  /** Marks the start of a pass for gpu_pass_timing. */
++  void MarkGpuPass(GpuPassTimer::Kind kind, std::string name = {}, std::string detail = {}) {
++    gpu_pass_timer_.Mark(deferred_command_list_, kind, std::move(name), std::move(detail));
++  }
++  /** Whether the current frame is timed, so names are only built when they are used. */
++  bool IsTimingGpuPasses() const { return gpu_pass_timer_.IsRecording(); }
++
+   u64 GetCurrentSubmission() const { return submission_current_; }
+   u64 GetCompletedSubmission() const { return submission_completed_; }
+ 
+@@ -655,6 +663,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   std::unordered_map<u64, ReadbackBuffer> readback_buffers_;
+   std::unordered_map<u64, ReadbackBuffer> memexport_readback_buffers_;
+ 
++  GpuPassTimer gpu_pass_timer_;
++
+   Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> occlusion_query_readback_;
+   u64* occlusion_query_readback_mapping_ = nullptr;
+diff --git a/src/gpu/xenos/d3d12/gpu_pass_timer.h b/src/gpu/xenos/d3d12/gpu_pass_timer.h
+new file mode 100644
+index 0000000..f5155e6
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/gpu_pass_timer.h
+@@ -0,0 +1,226 @@
++#pragma once
++
++#include <algorithm>
++#include <format>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "gpu/xenos/d3d12/deferred_command_list.h"
++#include "gpu/xenos/host/d3d12/d3d12_objects.h"
++#include <rex/logging/log_category.h>
++#include <rex/types.h>
++
++namespace rex::gpu::d3d12 {
++
++/** Opt-in GPU timing (gpu_pass_timing): logs where the time of one frame in kFrameInterval went. */
++class GpuPassTimer {
++ public:
++  enum class Kind : u8 {
++    kDraw,
++    kTransfer,
++    kDump,
++    kResolve,
++    kTextureLoad,
++    kPresent,
++    kGap,
++    kCount,
++  };
++
++  static constexpr u32 kMaxMarks = 8192;
++  static constexpr u64 kFrameInterval = 120;
++  /** Of the timed frames, one in this many also has its passes logged in order. */
++  static constexpr u64 kSequenceInterval = 5;
++  static constexpr size_t kMaxLoggedPasses = 30;
++
++  bool IsRecording() const { return recording_; }
++
++  /** Starts a pass; its time ends at the next different one. `detail` is only in the ordered log.
++   */
++  void Mark(DeferredCommandList& command_list, Kind kind, std::string name = {},
++            std::string detail = {}) {
++    if (!recording_) {
++      return;
++    }
++    if (kind == Kind::kDraw) {
++      ++draws_;
++    }
++    Pass pass{kind, std::move(name), std::move(detail)};
++    if (!passes_.empty() && passes_.back().IsSame(pass)) {
++      ++passes_.back().count;
++      return;
++    }
++    // The last query is kept for the end of the frame.
++    if (passes_.size() + 1 >= kMaxMarks) {
++      truncated_ = true;
++      return;
++    }
++    command_list.D3DEndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                             static_cast<UINT>(passes_.size()));
++    passes_.push_back(std::move(pass));
++  }
++
++  /** Called before the last submission of a frame is closed. */
++  void EndFrame(DeferredCommandList& command_list, u64 submission) {
++    if (!recording_) {
++      return;
++    }
++    recording_ = false;
++    if (passes_.empty()) {
++      return;
++    }
++    const UINT count = static_cast<UINT>(passes_.size()) + 1;
++    command_list.D3DEndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, count - 1);
++    command_list.D3DResolveQueryData(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, count,
++                                     readback_.Get(), 0);
++    pending_submission_ = submission;
++  }
++
++  /** Called between frames: logs a finished frame and starts the next one when it is due. */
++  void BeginFrame(ID3D12Device* device, ID3D12CommandQueue* queue, D3D12_HEAP_FLAGS heap_flags,
++                  bool enabled, u64 frame, u64 completed_submission) {
++    if (pending_submission_) {
++      if (completed_submission < pending_submission_) {
++        return;
++      }
++      pending_submission_ = 0;
++      Log();
++    }
++    if (!enabled || failed_ || frame % kFrameInterval) {
++      return;
++    }
++    if (!query_heap_ && !Initialize(device, queue, heap_flags)) {
++      failed_ = true;
++      REXGPU_WARN("GPU pass timing is not available on this device");
++      return;
++    }
++    passes_.clear();
++    draws_ = 0;
++    truncated_ = false;
++    frame_ = frame;
++    recording_ = true;
++  }
++
++  /** The GPU must be idle. */
++  void Shutdown() {
++    recording_ = false;
++    pending_submission_ = 0;
++    readback_.Reset();
++    query_heap_.Reset();
++  }
++
++ private:
++  struct Pass {
++    Kind kind;
++    std::string name;
++    std::string detail;
++    u32 count = 1;
++    bool IsSame(const Pass& other) const {
++      return kind == other.kind && name == other.name && detail == other.detail;
++    }
++  };
++
++  static const char* KindName(Kind kind) {
++    switch (kind) {
++      case Kind::kDraw:
++        return "draw";
++      case Kind::kTransfer:
++        return "render target transfer";
++      case Kind::kDump:
++        return "render target dump";
++      case Kind::kResolve:
++        return "resolve";
++      case Kind::kTextureLoad:
++        return "texture load";
++      case Kind::kPresent:
++        return "present";
++      default:
++        return "idle between submissions";
++    }
++  }
++
++  bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, D3D12_HEAP_FLAGS heap_flags) {
++    D3D12_QUERY_HEAP_DESC heap_desc = {};
++    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
++    heap_desc.Count = kMaxMarks;
++    D3D12_RESOURCE_DESC buffer_desc;
++    objects::FillBufferResourceDesc(buffer_desc, sizeof(u64) * kMaxMarks, D3D12_RESOURCE_FLAG_NONE);
++    if (FAILED(queue->GetTimestampFrequency(&frequency_)) || !frequency_ ||
++        FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&query_heap_))) ||
++        FAILED(device->CreateCommittedResource(&objects::kHeapPropertiesReadback, heap_flags,
++                                               &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST,
++                                               nullptr, IID_PPV_ARGS(&readback_)))) {
++      Shutdown();
++      return false;
++    }
++    return true;
++  }
++
++  void Log() {
++    const D3D12_RANGE read_range = {0, sizeof(u64) * (passes_.size() + 1)};
++    void* mapping = nullptr;
++    if (FAILED(readback_->Map(0, &read_range, &mapping))) {
++      return;
++    }
++    const u64* ticks = static_cast<const u64*>(mapping);
++    struct Total {
++      f64 milliseconds = 0.0;
++      u32 count = 0;
++    };
++    std::map<std::pair<Kind, std::string>, Total> totals;
++    const bool log_sequence = frame_ / kFrameInterval % kSequenceInterval == 0;
++    f64 kinds[static_cast<size_t>(Kind::kCount)] = {};
++    f64 busy = 0.0;
++    for (size_t i = 0; i < passes_.size(); ++i) {
++      const Pass& pass = passes_[i];
++      const f64 milliseconds = ticks[i + 1] > ticks[i] ? static_cast<f64>(ticks[i + 1] - ticks[i]) *
++                                                             1000.0 / static_cast<f64>(frequency_)
++                                                       : 0.0;
++      kinds[static_cast<size_t>(pass.kind)] += milliseconds;
++      if (log_sequence) {
++        REXGPU_INFO("GPU pass timing: #{} {:.3f} {} x{} {} {}", i, milliseconds,
++                    KindName(pass.kind), pass.count, pass.name, pass.detail);
++      }
++      if (pass.kind == Kind::kGap) {
++        continue;
++      }
++      busy += milliseconds;
++      Total& total = totals[{pass.kind, pass.name}];
++      total.milliseconds += milliseconds;
++      ++total.count;
++    }
++    const D3D12_RANGE written_range = {0, 0};
++    readback_->Unmap(0, &written_range);
++
++    std::string summary;
++    for (size_t i = 0; i < static_cast<size_t>(Kind::kCount); ++i) {
++      summary +=
++          std::format("{}{} {:.2f}", i ? ", " : "", KindName(static_cast<Kind>(i)), kinds[i]);
++    }
++    REXGPU_INFO("GPU pass timing: frame {}, {:.2f} ms busy, {} draws{} | {}", frame_, busy, draws_,
++                truncated_ ? " (cut)" : "", summary);
++    std::vector<std::pair<std::pair<Kind, std::string>, Total>> sorted(totals.begin(),
++                                                                       totals.end());
++    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
++      return a.second.milliseconds > b.second.milliseconds;
++    });
++    for (size_t i = 0; i < std::min(sorted.size(), kMaxLoggedPasses); ++i) {
++      REXGPU_INFO("GPU pass timing:   {:6.3f} ms x{:<4} {} {}", sorted[i].second.milliseconds,
++                  sorted[i].second.count, KindName(sorted[i].first.first), sorted[i].first.second);
++    }
++  }
++
++  Microsoft::WRL::ComPtr<ID3D12QueryHeap> query_heap_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
++  UINT64 frequency_ = 0;
++  std::vector<Pass> passes_;
++  u64 frame_ = 0;
++  u64 pending_submission_ = 0;
++  u32 draws_ = 0;
++  bool recording_ = false;
++  bool truncated_ = false;
++  bool failed_ = false;
++};
++
++}  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index e93c3cd..8d048eb 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -15,6 +15,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <cstring>
++#include <format>
+ #include <iterator>
+ #include <memory>
+ #include <string>
+@@ -3447,6 +3448,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+       return;
+     }
+   }
++  command_processor_.MarkGpuPass(GpuPassTimer::Kind::kTransfer, "setup, clears");
+   auto get_cutout = [&](u32 render_target_index, bool stencil) -> const Transfer::Rectangle* {
+     if (!(cutout_render_targets & (static_cast<u32>(1) << render_target_index)) ||
+         (stencil && depth_only_cutout)) {
+@@ -4152,6 +4154,25 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+           transfer_root_parameters_set |= kTransferUsedRootParameterColorSRVBit;
+         }
+ 
++        if (command_processor_.IsTimingGpuPasses()) {
++          u64 pixels = 0;
++          for (auto it_merged = it_merged_first; it_merged <= it_merged_last; ++it_merged) {
++            Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
++            const u32 count = it_merged->transfer.GetRectangles(
++                dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
++                rectangles, invocation_cutout);
++            for (u32 j = 0; j < count; ++j) {
++              pixels += static_cast<u64>(rectangles[j].width_pixels) * rectangles[j].height_pixels;
++            }
++          }
++          command_processor_.MarkGpuPass(
++              GpuPassTimer::Kind::kTransfer,
++              std::format("{} -> {} mode {} stencil bits {:02X}",
++                          source_d3d12_rt.GetKey().GetDebugName(), dest_rt_key.GetDebugName(),
++                          static_cast<u32>(transfer_shader_key.mode),
++                          is_stencil_bit ? transfer_invocation_first.stencil_bits : 0),
++              std::format("{} guest pixels", pixels));
++        }
+         command_processor_.SubmitBarriers();
+         if (is_stencil_bit) {
+           u32 stencil_bits_remaining = transfer_invocation_first.stencil_bits;
+@@ -4184,6 +4205,7 @@ void D3D12RenderTargetCache::PerformTransfersAndResolveClears(
+     }
+ 
+     if (resolve_clear_needed) {
++      command_processor_.MarkGpuPass(GpuPassTimer::Kind::kTransfer, "setup, clears");
+       u64 clear_value = render_target_resolve_clear_values[i];
+       if (dest_rt_key.is_depth) {
+         u32 depth_guest_clear_value = (static_cast<u32>(clear_value) >> 8) & 0xFFFFFF;
+@@ -5093,6 +5115,10 @@ bool D3D12RenderTargetCache::DispatchResolveCopy(D3D12SharedMemory* shared_memor
+   }
+   command_processor_.SetExternalPipeline(
+       resolve_copy_pipelines_[static_cast<size_t>(writes.copy_shader)]);
++  if (command_processor_.IsTimingGpuPasses()) {
++    command_processor_.MarkGpuPass(GpuPassTimer::Kind::kResolve,
++                                   std::format("copy shader {}", copy_shader_info.debug_name));
++  }
+   command_processor_.SubmitBarriers();
+   command_list.D3DDispatch(writes.group_count_x, writes.group_count_y, 1);
+ 
+@@ -5162,6 +5188,7 @@ bool D3D12RenderTargetCache::MaterializeDeferredResolve(const DeferredResolve& r
+       rectangle.GetDispatches(resolve.dump_pitch, resolve.dump_row_length_used, dispatches);
+   DumpOffsets offsets;
+   offsets.source_base_tiles = resolve.source_key.base_tiles;
++  command_processor_.MarkGpuPass(GpuPassTimer::Kind::kDump);
+   for (u32 i = 0; i < dispatch_count; ++i) {
+     const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
+     offsets.dispatch_first_tile = resolve.dump_base + dispatch.offset;
+@@ -5196,6 +5223,7 @@ bool D3D12RenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_lengt
+     d3d12_rt.SetTemporarySRVDescriptorIndex(UINT32_MAX);
+     d3d12_rt.SetTemporarySRVDescriptorIndexStencil(UINT32_MAX);
+   }
++  command_processor_.MarkGpuPass(GpuPassTimer::Kind::kDump);
+   dump_invocations_.clear();
+   dump_invocations_.reserve(dump_rectangles_.size());
+   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
+@@ -5291,6 +5319,9 @@ bool D3D12RenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_lengt
+     const ResolveCopyDumpRectangle& rectangle = invocation.rectangle;
+     auto& d3d12_rt = *static_cast<D3D12RenderTarget*>(rectangle.render_target);
+     RenderTargetKey rt_key = d3d12_rt.GetKey();
++    if (command_processor_.IsTimingGpuPasses()) {
++      command_processor_.MarkGpuPass(GpuPassTimer::Kind::kDump, rt_key.GetDebugName());
++    }
+     DumpPipelineKey pipeline_key = invocation.pipeline_key;
+     ID3D12PipelineState* pipeline = GetOrCreateDumpPipeline(pipeline_key);
+     if (!pipeline) {
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 97ce634..c9ea062 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -14,6 +14,7 @@
+ #include <cfloat>
+ #include <cstddef>
+ #include <cstring>
++#include <format>
+ #include <memory>
+ #include <utility>
+ 
+@@ -1365,6 +1366,7 @@ void D3D12TextureCache::PerformResolveTextureCopies(const draw_state::ResolveTex
+         texture.GetResource(), texture.SetResourceState(D3D12_RESOURCE_STATE_COPY_DEST),
+         D3D12_RESOURCE_STATE_COPY_DEST);
+   }
++  command_processor_.MarkGpuPass(GpuPassTimer::Kind::kResolve);
+   command_processor_.SubmitBarriers();
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+   D3D12_TEXTURE_COPY_LOCATION location_source, location_dest;
+@@ -1697,6 +1699,14 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+     return false;
+   }
+   u32 descriptor_write_index = 0;
++  if (command_processor_.IsTimingGpuPasses()) {
++    command_processor_.MarkGpuPass(
++        GpuPassTimer::Kind::kTextureLoad,
++        std::format("{}x{}x{} {} mips {}{}", width, height, depth_or_array_size,
++                    guest_format_info->name, level_last,
++                    texture_resolution_scaled ? " scaled" : ""),
++        std::format("page {:05X}", u32(texture_key.base_page)));
++  }
+   command_processor_.SetExternalPipeline(pipeline);
+   command_list.D3DSetComputeRootSignature(load_root_signature_.Get());
+   REX_ASSERT(descriptor_write_index < descriptor_count);
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index ebced2b..cf7fb18 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -130,6 +130,9 @@ class XenosSettings : public SettingOwner {
+               "With resolution scaling, write the memory of a resolve copied into the one "
+               "texture sampling it only when something else needs that memory");
+   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
++  REX_SETTING(bool, gpu_pass_timing, false,
++              "Direct3D 12: every 120 frames, log how long the GPU spent in each kind of pass and "
++              "in the slowest shaders of one frame");
+   REX_SETTING(bool, render_target_diagnostics, false,
+               "Log each distinct render target, EDRAM ownership change, binding with its viewport "
+               "and scissor, and resolve once, up to a fixed number of each, for diagnosing "

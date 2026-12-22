@@ -1,0 +1,226 @@
+Screen-door transparency and shadow jitter use host pixels above 1x.
+
+The title draws glass, hair and fades by discarding pixels in a pattern that repeats every two pixels, and jitters its
+shadow lookups with the same phase: frac(PsParamGen.xy * 0.5). PsParamGen counts guest pixels, so above 1x every cell of the
+pattern covered a whole 1280x720 pixel and stayed visible as dots. The translators replace a frac operand equal to half
+the guest position with half the host position, in DXBC and SPIR-V, so a cell is one rendered pixel. The share of pixels
+drawn at each opacity is the same; 1x is unchanged. Shaders without PsParamGen and the two swizzle shaders of 0223 are not
+touched. Shared.
+
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.h b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+index 4fb6e34..8b2492e 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.h
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+@@ -19,6 +19,7 @@
+ #include <rex/assert.h>
+ #include "gpu/xenos/format/dxbc.h"
+ #include <rex/xenos/ucode.h>
++#include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include "gpu/xenos/pipeline/shader/translator.h"
+ #include <rex/math.h>
+ #include <rex/string/text.h>
+@@ -681,6 +682,15 @@ class DXBCShaderTranslator : public ShaderTranslator {
+    */
+   void ExportToMemory(u8 export_em);
+ 
++  /** Whether frac operands may be the title's two pixel pattern, see kDitherPhaseTolerance. */
++  bool MayUseGuestPixelDither() const {
++    return IsPixelShader() && (host_scale_quarters_x_ != 4 || host_scale_quarters_y_ != 4) &&
++           GetDXBCShaderModification().pixel.param_gen_enable &&
++           !IsSampleSwizzleShader(GetCurrentShader().GetUcodeDataHash());
++  }
++  /** Writes `value` to `dest`, with half guest pixel positions replaced by half host pixel ones. */
++  void DitherPhaseToHostPixels(u32 dest_temp, u32 components, const dxbc::Src& value);
++
+   bool IsSampleRate() const {
+     REX_ASSERT(IsPixelShader());
+     return (IsDSVWritingFloat24Depth() && !GetCurrentShader().IsDepthWritten()) ||
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+index e8524e6..7daf378 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+@@ -33,6 +33,32 @@ void DXBCShaderTranslator::KillPixel(bool condition, const dxbc::Src& condition_
+   a_.OpEndIf();
+ }
+ 
++void DXBCShaderTranslator::DitherPhaseToHostPixels(u32 dest_temp, u32 components,
++                                                   const dxbc::Src& value) {
++  in_position_used_ |= 0b0011;
++  // XY are the host phases, ZW the half guest positions they replace.
++  u32 phase_temp = PushSystemTemp();
++  a_.OpRoundNI(dxbc::Dest::R(phase_temp, 0b0011), dxbc::Src::V1D(in_reg_ps_position_));
++  a_.OpMul(dxbc::Dest::R(phase_temp, 0b1100), dxbc::Src::R(phase_temp, 0b01000100),
++           dxbc::Src::LF(0.0f, 0.0f, 2.0f / static_cast<f32>(host_scale_quarters_x_),
++                         2.0f / static_cast<f32>(host_scale_quarters_y_)));
++  a_.OpMAd(dxbc::Dest::R(phase_temp, 0b0011), dxbc::Src::R(phase_temp), dxbc::Src::LF(0.5f),
++           dxbc::Src::LF(kDitherPhaseBias));
++  u32 match_temp = PushSystemTemp();
++  u32 value_temp = PushSystemTemp();
++  a_.OpMov(dxbc::Dest::R(value_temp, components), value);
++  a_.OpMov(dxbc::Dest::R(dest_temp, components), dxbc::Src::R(value_temp));
++  for (u32 axis = 0; axis < 2; ++axis) {
++    a_.OpAdd(dxbc::Dest::R(match_temp, components), dxbc::Src::R(value_temp),
++             -dxbc::Src::R(phase_temp).Select(2 + axis));
++    a_.OpLT(dxbc::Dest::R(match_temp, components), dxbc::Src::R(match_temp).Abs(),
++            dxbc::Src::LF(kDitherPhaseTolerance));
++    a_.OpMovC(dxbc::Dest::R(dest_temp, components), dxbc::Src::R(match_temp),
++              dxbc::Src::R(phase_temp).Select(axis), dxbc::Src::R(dest_temp));
++  }
++  PopSystemTemp(3);
++}
++
+ void DXBCShaderTranslator::ProcessVectorAluOperation(const ParsedALUInstruction& instr,
+                                                      u8 memexport_em_potentially_written_before,
+                                                      u32& result_swizzle, bool& predicate_written) {
+@@ -138,6 +164,11 @@ void DXBCShaderTranslator::ProcessVectorAluOperation(const ParsedALUInstruction&
+       break;
+ 
+     case AluVectorOpcode::kFrc:
++      if (MayUseGuestPixelDither()) {
++        DitherPhaseToHostPixels(system_temp_result_, used_result_components, operands[0]);
++        a_.OpFrc(per_component_dest, dxbc::Src::R(system_temp_result_));
++        break;
++      }
+       a_.OpFrc(per_component_dest, operands[0]);
+       break;
+     case AluVectorOpcode::kTrunc:
+@@ -690,6 +721,11 @@ void DXBCShaderTranslator::ProcessScalarAluOperation(const ParsedALUInstruction&
+       break;
+ 
+     case AluScalarOpcode::kFrcs:
++      if (MayUseGuestPixelDither()) {
++        DitherPhaseToHostPixels(system_temp_ps_pc_p0_a0_, 0b0001, operand_0_a);
++        a_.OpFrc(ps_dest, ps_src);
++        break;
++      }
+       a_.OpFrc(ps_dest, operand_0_a);
+       break;
+     case AluScalarOpcode::kTruncs:
+diff --git a/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+index 2af0ee7..58766cb 100644
+--- a/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
++++ b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+@@ -49,4 +49,16 @@ constexpr bool RoundsScenePositionToPixel(std::span<const u32> ucode_dwords) {
+ // pixel; the bias keeps the rounding from choosing the previous one.
+ inline constexpr f32 kHostPixelRoundingBias = 1.0f / 64.0f;
+ 
++// The title fakes transparency (glass, hair, fades) and jitters shadow lookups with a pattern that
++// repeats every two pixels: frac(PsParamGen.xy * 0.5). PsParamGen counts guest pixels, so with a
++// scaled draw resolution every cell of the pattern covered a whole guest pixel. The translators
++// replace a frac operand equal to half the guest position with half the host position, so a cell is
++// one host pixel.
++//
++// Half positions of neighboring host pixels are at least 1/8 apart up to 4x, far above this
++// tolerance.
++inline constexpr f32 kDitherPhaseTolerance = 1.0f / 256.0f;
++// Moves the phase inside its cell, away from the 0 and 0.5 edges the title tests.
++inline constexpr f32 kDitherPhaseBias = 1.0f / 8.0f;
++
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator.h b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+index fef903d..5130244 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator.h
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator.h
+@@ -18,6 +18,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include "gpu/xenos/pipeline/shader/spirv_builder.h"
+ #include "gpu/xenos/pipeline/shader/translator.h"
+ #include <rex/xenos/fetch.h>
+@@ -571,6 +572,16 @@ class SPIRVShaderTranslator : public ShaderTranslator {
+     return depth_stencil_mode == Modification::DepthStencilMode::kFloat24Truncating ||
+            depth_stencil_mode == Modification::DepthStencilMode::kFloat24Rounding;
+   }
++  /** Whether frac operands may be the title's two pixel pattern, see kDitherPhaseTolerance. */
++  bool MayUseGuestPixelDither() const {
++    return IsPixelShader() && (host_scale_quarters_x_ != 4 || host_scale_quarters_y_ != 4) &&
++           GetSPIRVShaderModification().pixel.param_gen_enable &&
++           input_fragment_coordinates_ != spv::NoResult &&
++           !IsSampleSwizzleShader(GetCurrentShader().GetUcodeDataHash());
++  }
++  /** Returns `value` with half guest pixel positions replaced by half host pixel ones. */
++  spv::Id DitherPhaseToHostPixels(spv::Id value, u32 component_count);
++
+   bool IsSampleRate() const {
+     REX_ASSERT(IsPixelShader());
+     return (IsWritingFloat24Depth() && !GetCurrentShader().IsDepthWritten()) ||
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+index 310f8e0..29f3a32 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+@@ -23,6 +23,44 @@
+ 
+ namespace rex::gpu {
+ 
++spv::Id SPIRVShaderTranslator::DitherPhaseToHostPixels(spv::Id value, u32 component_count) {
++  StartNewBlockIfTerminated();
++  spv::Id type = type_float_vectors[component_count - 1];
++  spv::Id type_bools = type_bool_vectors[component_count - 1];
++  auto splat = [&](spv::Id scalar) {
++    return component_count > 1 ? builder_->smearScalar(spv::NoPrecision, scalar, type) : scalar;
++  };
++  spv::Id result = value;
++  for (u32 axis = 0; axis < 2; ++axis) {
++    id_vector_temp_.clear();
++    id_vector_temp_.push_back(builder_->makeIntConstant(static_cast<int>(axis)));
++    spv::Id host_position = builder_->CreateUnaryBuiltinCall(
++        type_float, ext_inst_glsl_std_450_, GLSLstd450Floor,
++        builder_->createLoad(
++            builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
++                                        id_vector_temp_),
++            spv::NoPrecision));
++    const f32 half_guest_scale =
++        2.0f / static_cast<f32>(axis ? host_scale_quarters_y_ : host_scale_quarters_x_);
++    spv::Id half_guest_position = builder_->CreateNoContractionBinOp(
++        spv::OpFMul, type_float, host_position, builder_->makeFloatConstant(half_guest_scale));
++    spv::Id host_phase = builder_->CreateNoContractionBinOp(
++        spv::OpFAdd, type_float,
++        builder_->CreateNoContractionBinOp(spv::OpFMul, type_float, host_position,
++                                           builder_->makeFloatConstant(0.5f)),
++        builder_->makeFloatConstant(kDitherPhaseBias));
++    spv::Id distance = builder_->CreateUnaryBuiltinCall(
++        type, ext_inst_glsl_std_450_, GLSLstd450FAbs,
++        builder_->CreateNoContractionBinOp(spv::OpFSub, type, value, splat(half_guest_position)));
++    result = builder_->createTriOp(
++        spv::OpSelect, type,
++        builder_->createBinOp(spv::OpFOrdLessThan, type_bools, distance,
++                              splat(builder_->makeFloatConstant(kDitherPhaseTolerance))),
++        splat(host_phase), result);
++  }
++  return result;
++}
++
+ spv::Id SPIRVShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs,
+                                                       spv::Id operand_1_abs) {
+   StartNewBlockIfTerminated();
+@@ -362,6 +400,14 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+     case xenos::ucode::AluVectorOpcode::kFrc:
+     case xenos::ucode::AluVectorOpcode::kTrunc:
+     case xenos::ucode::AluVectorOpcode::kFloor:
++      if (instr.vector_opcode == xenos::ucode::AluVectorOpcode::kFrc && MayUseGuestPixelDither()) {
++        return builder_->CreateUnaryBuiltinCall(
++            result_type, ext_inst_glsl_std_450_, GLSLstd450Fract,
++            DitherPhaseToHostPixels(
++                GetOperandComponents(operand_storage[0], instr.vector_operands[0],
++                                     used_result_components),
++                used_result_component_count));
++      }
+       if (instr.vector_opcode == xenos::ucode::AluVectorOpcode::kFloor && IsPixelShader() &&
+           used_result_components == 0b0011 &&
+           (host_scale_quarters_x_ != 4 || host_scale_quarters_y_ != 4) &&
+@@ -957,6 +1003,13 @@ spv::Id SPIRVShaderTranslator::ProcessScalarALUOperation(const ParsedALUInstruct
+           const_float_1, const_float_0);
+ 
+     case xenos::ucode::AluScalarOpcode::kFrcs:
++      if (MayUseGuestPixelDither()) {
++        return builder_->CreateUnaryBuiltinCall(
++            type_float, ext_inst_glsl_std_450_, GLSLstd450Fract,
++            DitherPhaseToHostPixels(
++                GetOperandComponents(operand_storage[0], instr.scalar_operands[0], 0b0001), 1));
++      }
++      [[fallthrough]];
+     case xenos::ucode::AluScalarOpcode::kTruncs:
+     case xenos::ucode::AluScalarOpcode::kFloors:
+     case xenos::ucode::AluScalarOpcode::kSin:

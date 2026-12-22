@@ -280,25 +280,66 @@ void TestHazeHostPixelGrid() {
   CHECK(!RoundsScenePositionToPixel(haze.subspan(6)));
   CHECK(!RoundsScenePositionToPixel({}));
 
-  // Without displacement every host pixel reads itself; the guest rounding read one texel per guest pixel.
+  // Without displacement every host pixel reads the corner the full screen passes read, where the bilinear filter
+  // averages the two pixel transparency pattern away; the guest rounding read one corner per guest pixel.
   for (int scale = 2; scale <= 4; ++scale) {
     const float host_scale = float(scale);
+    const float corner = rex::gpu::GetHazeHostPixelCorner(host_scale);
+    CHECK(corner == std::floor(corner));
+    CHECK(std::fabs(corner - (0.5f - 0.5f * host_scale)) <= 0.5f);
     int mismatches = 0;
-    int guest_mismatches = 0;
+    int guest_repeats = 0;
     for (int host = 0; host < 1280 * scale; ++host) {
       const float guest_position = float(host) * (4.0f / float(scale * 4));
       const float rounded =
-          (std::floor(guest_position * host_scale + rex::gpu::kHostPixelRoundingBias) + 0.5f) * (1.0f / host_scale);
-      mismatches += int(std::floor(rounded * host_scale)) != host;
-      guest_mismatches += int(std::floor(std::floor(guest_position) * host_scale)) != host;
+          std::nearbyint((guest_position * host_scale - float(host)) * (1.0f / rex::gpu::kDitherPeriodHostPixels)) *
+              rex::gpu::kDitherPeriodHostPixels +
+          float(host) + corner;
+      mismatches += int(rounded) != host + int(corner);
+      guest_repeats += int(std::floor(guest_position) == std::floor(float(host + 1) * (4.0f / float(scale * 4))));
     }
     CHECK(mismatches == 0);
-    CHECK(guest_mismatches > 0);
+    CHECK(guest_repeats > 0);
   }
+  // A displaced read lands on the same cell of the two pixel transparency pattern.
+  int swapped_cells = 0;
+  for (int step = -4000; step <= 4000; ++step) {
+    const float displacement = float(step) * 0.01f;
+    const float rounded =
+        std::nearbyint(displacement * (1.0f / rex::gpu::kDitherPeriodHostPixels)) * rex::gpu::kDitherPeriodHostPixels;
+    swapped_cells += int(rounded) & 1;
+    CHECK(std::fabs(rounded - displacement) <= 1.001f);
+  }
+  CHECK(swapped_cells == 0);
 
   for (const char* path : {"src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp",
                            "src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp"}) {
     CHECK(ReadSource(path).find("RoundsScenePositionToPixel(GetCurrentShader().GetUcodeData())") != std::string::npos);
+  }
+}
+
+// Glass, hair and shadow jitter take their phase from frac(PsParamGen.xy * 0.5), which must count host pixels.
+void TestDitherHostPixelGrid() {
+  using rex::gpu::kDitherPhaseBias;
+  using rex::gpu::kDitherPhaseTolerance;
+  for (int scale = 2; scale <= 4; ++scale) {
+    int wrong_cells = 0;
+    int missed = 0;
+    for (int host = 0; host < 1280 * scale; ++host) {
+      const float guest_half = float(host) * (4.0f / float(scale * 4)) * 0.5f;
+      const float half_guest_position = float(host) * (2.0f / float(scale * 4));
+      missed += !(std::fabs(guest_half - half_guest_position) < kDitherPhaseTolerance);
+      const float phase = float(host) * 0.5f + kDitherPhaseBias;
+      wrong_cells += int(std::floor((phase - std::floor(phase)) * 2.0f)) != (host & 1);
+    }
+    CHECK(missed == 0);
+    CHECK(wrong_cells == 0);
+    // Neighboring host pixels never match each other's position.
+    CHECK(0.5f / float(scale) > 2.0f * kDitherPhaseTolerance);
+  }
+  for (const char* path : {"src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp",
+                           "src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp"}) {
+    CHECK(ReadSource(path).find("DitherPhaseToHostPixels(") != std::string::npos);
   }
 }
 
@@ -326,6 +367,7 @@ void TestTemporaryDiagnosticsRemoved() {
   CHECK(!iron_man_2::KeepWithoutDetailedLogging(iron_man_2::LogSeverity::kInfo, "Frame profile: 60.0 fps"));
   CHECK(iron_man_2::KeepWithoutDetailedLogging(iron_man_2::LogSeverity::kInfo,
                                                "Render target diagnostics: created 1280x720"));
+  CHECK(iron_man_2::KeepWithoutDetailedLogging(iron_man_2::LogSeverity::kInfo, "GPU pass timing: frame 120"));
 }
 
 #ifdef _WIN32
@@ -595,6 +637,7 @@ int main() {
   TestTemporaryDiagnosticsRemoved();
   TestGuestPixelGrid();
   TestHazeHostPixelGrid();
+  TestDitherHostPixelGrid();
 #ifdef _WIN32
   TestSyntheticImage();
 #endif

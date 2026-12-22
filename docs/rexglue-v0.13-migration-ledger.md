@@ -21,8 +21,8 @@
 - **Original inventory**: `158` patches (`133` Windows, `119` Linux).
 - **v0.13.1 inventory at cutover**: `128` patches (`109` Windows, `94` Linux): the `115` carried from v0.10 with their
   original numbers, plus `13` patches added afterwards (see [Added patches](#added-patches)).
-- **Active series today**: `135` patch files (`82` shared, `34` Windows only, `19` Linux only), so `116` patches apply on
-  Windows and `101` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
+- **Active series today**: `142` patch files (`84` shared, `39` Windows only, `19` Linux only), so `123` patches apply on
+  Windows and `103` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
 - **Selector**: `patches/rexglue-sdk-stack.env` (`ACTIVE_SDK_STACK`), read by `tools/rexruntime-patch.ps1`
   (`Get-RexglueStackName`) and by `tools/rexglue-stack.sh`.
 
@@ -231,6 +231,13 @@ ledger test matches patches by name, not by number.
 | `0228-command-processor-shutdown-cancellation.patch` | windows,linux | Iron Man 2 | A `WAIT_REG_MEM` ended by the command processor stop marks the packet cancelled and the primary and indirect buffer loops report it as a cancellation through `ClassifyPacketOutcome`; a packet that fails while the processor runs is still an error |
 | `0229-xma-control-register.patch` | windows,linux | Iron Man 2 | XMA register `0601` becomes `kControl`, classified with the kick, lock and clear registers, stored and read back, with no decoder action; unnamed and unhandled registers still warn |
 | `0230-shader-haze-host-pixel-grid.patch` | windows,linux | Iron Man 2 | The heat haze shaders displace the pixel position, `floor` it and read the finished scene again there, so above 1x every guest pixel behind the haze repeated one scene texel and the armor dropped to 1280x720 in flight. The translators round to the center of the host pixel instead; 1x is unchanged. The shaders are found by their `floor` and inverse screen size instructions, because every material has its own hash. DXBC and SPIR-V |
+| `0231-shader-dither-host-pixel-grid.patch` | windows,linux | Iron Man 2 | Glass, hair and fades discard pixels, and shadow lookups are jittered, by the phase `frac(PsParamGen.xy * 0.5)`; above 1x each cell covered a whole guest pixel and stayed visible. A `frac` operand equal to half the guest position becomes half the host position, so a cell is one rendered pixel with the same coverage; 1x is unchanged. DXBC and SPIR-V |
+| `0233-d3d12-gpu-pass-timing.windows.patch` | windows | Iron Man 2 | `gpu.xenos.gpu_pass_timing` logs the GPU time of each kind of pass, and the slowest shaders, transfers and texture loads, of one frame in 120. Off by default |
+| `0234-shader-haze-dither-phase.patch` | shared | Iron Man 2 | The haze of `0230` reads the scene at a corner of host pixels, an even number of pixels away, so it blends the dithered glass and hair like the full screen passes |
+| `0235-d3d12-msaa-fill-at-1x.windows.patch` | windows | Iron Man 2 | Depth and stencil fills of a 4x alias are drawn into the 1x target that holds the memory, instead of copying the scene to 4x and back for every light. `gpu.d3d12.msaa_fill_at_1x=false` restores the copies |
+| `0236-d3d12-float24-depth-only-shaders.windows.patch` | windows | Iron Man 2 | The built-in pixel shaders of `depth_float24_convert_in_pixel_shader` match the outputs of the translated vertex shaders, so depth-only pipelines can be created with it |
+| `0237-d3d12-draw-flicker-log.windows.patch` | windows | Iron Man 2 | Opt-in `gpu.xenos.draw_flicker_log`: compares the draws of 24 consecutive frames and logs the ones that come and go or keep changing |
+| `0238-d3d12-precise-vertex-depth.windows.patch` | windows | Iron Man 2 | `gpu.xenos.precise_vertex_depth` (on): vertex shaders that end in a matrix transform keep the rounding errors of depth and W, so nearly flush surfaces stop flickering |
 
 ## Decisions per patch
 

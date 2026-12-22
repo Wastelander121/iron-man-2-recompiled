@@ -1,0 +1,700 @@
+Direct3D 12: precise depth for vertices (gpu.xenos.precise_vertex_depth).
+
+The title transforms world positions, hundreds of units from the origin, by the view and projection matrix in one step,
+so the depth and W of each vertex are rounded to steps of 1/16384 or more. Its near plane is at 0.25 and its depth range is
+reversed, which magnifies that about 300 times at 77 m. While the camera moves without turning, the steps of each
+triangle change independently, and surfaces that nearly touch, such as rubble on the ground, flickered where they meet.
+
+Shaders that end in such a transform, in any arrangement, now calculate the depth and W with the rounding errors kept,
+and add them back after the depth range is applied. All other shaders are unchanged.
+
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+index 3223a75..e3d937a 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+@@ -128,6 +128,10 @@ void DXBCShaderTranslator::Reset() {
+   cf_instruction_predicate_if_open_ = false;
+   cf_exec_predicate_written_ = false;
+ 
++  position_transform_tracker_.Reset();
++  position_residual_used_ = false;
++  precise_vertex_depth_ = settings_.precise_vertex_depth.Get();
++
+   srv_count_ = 0;
+   srv_index_shared_memory_ = kBindingIndexUnallocated;
+   srv_index_bindless_textures_2d_ = kBindingIndexUnallocated;
+@@ -641,6 +645,10 @@ void DXBCShaderTranslator::StartTranslation() {
+ 
+   if (IsVertexShader()) {
+     system_temp_position_ = PushSystemTemp(0b1111);
++    if (precise_vertex_depth_) {
++      system_temp_position_residual_ = PushSystemTemp(0b0011);
++      system_temps_position_factors_ = PushSystemTemp(0, 2);
++    }
+     system_temp_point_size_edge_flag_kill_vertex_ = PushSystemTemp(0b0100);
+     // A negative point size makes the geometry shader use the default size.
+     a_.OpMov(dxbc::Dest::R(system_temp_point_size_edge_flag_kill_vertex_, 0b0001),
+@@ -768,6 +776,19 @@ void DXBCShaderTranslator::CompleteVertexOrDomainShader() {
+                               offsetof(SystemConstants, ndc_offset), 0b100100),
+            dxbc::Src::R(system_temp_position_, dxbc::Src::kWWWW),
+            dxbc::Src::R(system_temp_position_));
++  if (position_residual_used_) {
++    // With the depth range reversed, Z is now W - Z, which are almost equal far from the camera.
++    a_.OpMAd(dxbc::Dest::R(system_temp_position_, 0b0100),
++             dxbc::Src::R(system_temp_position_residual_, dxbc::Src::kXXXX),
++             LoadSystemConstant(SystemConstants::Index::kNDCScale,
++                                offsetof(SystemConstants, ndc_scale), 0b101010),
++             dxbc::Src::R(system_temp_position_, dxbc::Src::kZZZZ));
++    a_.OpMAd(dxbc::Dest::R(system_temp_position_, 0b0100),
++             dxbc::Src::R(system_temp_position_residual_, dxbc::Src::kYYYY),
++             LoadSystemConstant(SystemConstants::Index::kNDCOffset,
++                                offsetof(SystemConstants, ndc_offset), 0b101010),
++             dxbc::Src::R(system_temp_position_, dxbc::Src::kZZZZ));
++  }
+ 
+   // Any of bits 0 to 30 of the vertex kill register kills the vertex, tested with and.
+   bool shader_writes_vertex_kill =
+@@ -836,7 +857,7 @@ void DXBCShaderTranslator::CompleteShaderCode() {
+   a_.OpRet();
+ 
+   if (IsVertexShader()) {
+-    PopSystemTemp(2);
++    PopSystemTemp(precise_vertex_depth_ ? 5 : 2);
+   } else if (IsPixelShader()) {
+     u32 shader_writes_color_targets = GetCurrentShader().GetWritesColorTargets();
+     for (i32 i = 3; i >= 0; --i) {
+@@ -1357,6 +1378,7 @@ void DXBCShaderTranslator::JumpToLabel(u32 address) {
+ }
+ 
+ void DXBCShaderTranslator::ProcessLabel(u32 cf_index) {
++  position_transform_tracker_.Reset();
+   if (cf_index == 0) {
+     return;
+   }
+@@ -1377,6 +1399,10 @@ void DXBCShaderTranslator::ProcessLabel(u32 cf_index) {
+ }
+ 
+ void DXBCShaderTranslator::ProcessExecInstructionBegin(const ParsedExecInstruction& instr) {
++  if (instr.type != ParsedExecInstruction::Type::kUnconditional ||
++      cf_exec_bool_constant_ != kCfExecBoolConstantNone || cf_exec_predicated_) {
++    position_transform_tracker_.Reset();
++  }
+   if (emit_source_map_) {
+     instruction_disassembly_buffer_.Reset();
+     instr.Disassemble(&instruction_disassembly_buffer_);
+@@ -1397,6 +1423,7 @@ void DXBCShaderTranslator::ProcessExecInstructionEnd(const ParsedExecInstruction
+ }
+ 
+ void DXBCShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartInstruction& instr) {
++  position_transform_tracker_.Reset();
+   CloseExecConditionals();
+ 
+   if (emit_source_map_) {
+@@ -1439,6 +1466,7 @@ void DXBCShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartInst
+ }
+ 
+ void DXBCShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruction& instr) {
++  position_transform_tracker_.Reset();
+   CloseExecConditionals();
+ 
+   if (emit_source_map_) {
+@@ -1495,6 +1523,7 @@ void DXBCShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruct
+ }
+ 
+ void DXBCShaderTranslator::ProcessJumpInstruction(const ParsedJumpInstruction& instr) {
++  position_transform_tracker_.Reset();
+   if (emit_source_map_) {
+     instruction_disassembly_buffer_.Reset();
+     instr.Disassemble(&instruction_disassembly_buffer_);
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.h b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+index 8b2492e..8f520eb 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.h
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+@@ -20,6 +20,7 @@
+ #include "gpu/xenos/format/dxbc.h"
+ #include <rex/xenos/ucode.h>
+ #include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
++#include "gpu/xenos/pipeline/shader/position_transform_tracker.h"
+ #include "gpu/xenos/pipeline/shader/translator.h"
+ #include <rex/math.h>
+ #include <rex/string/text.h>
+@@ -887,6 +888,10 @@ class DXBCShaderTranslator : public ShaderTranslator {
+    */
+   void StoreResult(const InstructionResult& result, const dxbc::Src& src,
+                    bool can_store_memexport_address = false);
++  /** Like LoadOperand, for one component of a general purpose register. */
++  dxbc::Src LoadRegisterComponent(u32 register_index, u32 component, bool& temp_pushed_out);
++  /** Recalculates the depth and W of the position just written, keeping the bits rounded off. */
++  void EmitPrecisePosition(const PositionTransformTracker::Transform& transform);
+ 
+   /**
+    * Updates the flow control condition at exec start and in jumps, closing previous conditionals if
+@@ -1087,6 +1092,16 @@ class DXBCShaderTranslator : public ShaderTranslator {
+   u32 system_temp_count_max_;
+ 
+   u32 system_temp_position_;
++  /**
++   * What rounding took from the depth and W in system_temp_position_, in X and Y, with
++   * precise_vertex_depth.
++   */
++  u32 system_temp_position_residual_;
++  /** Two temporaries with the components PositionTransformTracker saves. */
++  u32 system_temps_position_factors_;
++  PositionTransformTracker position_transform_tracker_;
++  bool position_residual_used_;
++  bool precise_vertex_depth_;
+   u32 system_temp_point_size_edge_flag_kill_vertex_;
+   /**
+    * ROV only, 4 persistent VGPRs when writing color targets and 2 otherwise.
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+index 90b35d5..ae8347d 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+@@ -960,6 +960,120 @@ void DXBCShaderTranslator::ProcessScalarAluOperation(const ParsedALUInstruction&
+   PopSystemTemp(operand_temps);
+ }
+ 
++dxbc::Src DXBCShaderTranslator::LoadRegisterComponent(u32 register_index, u32 component,
++                                                      bool& temp_pushed_out) {
++  InstructionOperand operand;
++  operand.storage_source = InstructionStorageSource::kRegister;
++  operand.storage_index = register_index;
++  operand.component_count = 1;
++  operand.components[0] =
++      static_cast<SwizzleSource>(std::to_underlying(SwizzleSource::kX) + component);
++  return LoadOperand(operand, 0b1111, temp_pushed_out);
++}
++
++void DXBCShaderTranslator::EmitPrecisePosition(
++    const PositionTransformTracker::Transform& transform) {
++  position_residual_used_ = true;
++
++  // Two values are calculated at once, for Z and for W, in XY or in ZW of each temporary. The sums
++  // and products keep their rounding errors (Knuth's two-sum, Dekker's two-product).
++  constexpr u32 kXYXY = 0b01000100;
++  constexpr u32 kZWZW = 0b11101110;
++  constexpr u32 kXY = 0b0011;
++  constexpr u32 kZW = 0b1100;
++  constexpr f32 kSplit = 4097.0f;
++  const u32 temps = PushSystemTemp(0, 5);
++  const u32 sum = temps;           // XY the sum, ZW its error.
++  const u32 product = temps + 1;   // XY the product, ZW its error.
++  const u32 factor = temps + 2;    // X the high half, Y the low half.
++  const u32 constant = temps + 3;  // XY the high halves, ZW the low halves.
++  const u32 next = temps + 4;      // XY the next sum, ZW the part of it that was added.
++
++  bool is_first = true;
++  for (const PositionTransformTracker::Term& term : transform) {
++    InstructionOperand constant_operand;
++    constant_operand.storage_source = InstructionStorageSource::kConstantFloat;
++    constant_operand.storage_index = term.constant_index;
++    for (u32 i = 0; i < 4; ++i) {
++      constant_operand.components[i] = static_cast<SwizzleSource>(
++          std::to_underlying(SwizzleSource::kX) + term.constant_components[i & 1]);
++    }
++    bool constant_temp_pushed;
++    const dxbc::Src b = LoadOperand(constant_operand, 0b1111, constant_temp_pushed);
++    REX_ASSERT(!constant_temp_pushed);
++
++    if (!term.has_factor) {
++      a_.OpMov(dxbc::Dest::R(product, kXY), b);
++      a_.OpMov(dxbc::Dest::R(product, kZW), dxbc::Src::LF(0.0f));
++    } else {
++      bool temp_pushed = false;
++      const dxbc::Src a =
++          term.is_saved ? dxbc::Src::R(system_temps_position_factors_ + term.component / 4)
++                              .Select(term.component % 4)
++                        : LoadRegisterComponent(term.register_index, term.component, temp_pushed);
++
++      // Halves short enough for the product of any two to be exact.
++      a_.OpMul(dxbc::Dest::R(factor, 0b0100), a, dxbc::Src::LF(kSplit));
++      a_.OpAdd(dxbc::Dest::R(factor, 0b1000), dxbc::Src::R(factor, dxbc::Src::kZZZZ), -a);
++      a_.OpAdd(dxbc::Dest::R(factor, 0b0001), dxbc::Src::R(factor, dxbc::Src::kZZZZ),
++               -dxbc::Src::R(factor, dxbc::Src::kWWWW));
++      a_.OpAdd(dxbc::Dest::R(factor, 0b0010), a, -dxbc::Src::R(factor, dxbc::Src::kXXXX));
++      a_.OpMul(dxbc::Dest::R(constant, kXY), b, dxbc::Src::LF(kSplit));
++      a_.OpAdd(dxbc::Dest::R(constant, kZW), dxbc::Src::R(constant, kXYXY), -b);
++      a_.OpAdd(dxbc::Dest::R(constant, kXY), dxbc::Src::R(constant, kXYXY),
++               -dxbc::Src::R(constant, kZWZW));
++      a_.OpAdd(dxbc::Dest::R(constant, kZW), b, -dxbc::Src::R(constant, kXYXY));
++
++      const dxbc::Src factor_high = dxbc::Src::R(factor, dxbc::Src::kXXXX);
++      const dxbc::Src factor_low = dxbc::Src::R(factor, dxbc::Src::kYYYY);
++      a_.OpMul(dxbc::Dest::R(product, kXY), a, b);
++      a_.OpMAd(dxbc::Dest::R(product, kZW), factor_high, dxbc::Src::R(constant, kXYXY),
++               -dxbc::Src::R(product, kXYXY));
++      a_.OpMAd(dxbc::Dest::R(product, kZW), factor_high, dxbc::Src::R(constant, kZWZW),
++               dxbc::Src::R(product, kZWZW));
++      a_.OpMAd(dxbc::Dest::R(product, kZW), factor_low, dxbc::Src::R(constant, kXYXY),
++               dxbc::Src::R(product, kZWZW));
++      a_.OpMAd(dxbc::Dest::R(product, kZW), factor_low, dxbc::Src::R(constant, kZWZW),
++               dxbc::Src::R(product, kZWZW));
++
++      if (temp_pushed) {
++        PopSystemTemp();
++      }
++    }
++
++    if (is_first) {
++      a_.OpMov(dxbc::Dest::R(sum), dxbc::Src::R(product));
++      is_first = false;
++      continue;
++    }
++    a_.OpAdd(dxbc::Dest::R(next, kXY), dxbc::Src::R(sum, kXYXY), dxbc::Src::R(product, kXYXY));
++    a_.OpAdd(dxbc::Dest::R(next, kZW), dxbc::Src::R(next, kXYXY), -dxbc::Src::R(sum, kXYXY));
++    a_.OpAdd(dxbc::Dest::R(constant, kXY), dxbc::Src::R(next, kXYXY), -dxbc::Src::R(next, kZWZW));
++    a_.OpAdd(dxbc::Dest::R(constant, kXY), dxbc::Src::R(sum, kXYXY),
++             -dxbc::Src::R(constant, kXYXY));
++    a_.OpAdd(dxbc::Dest::R(constant, kZW), dxbc::Src::R(product, kXYXY),
++             -dxbc::Src::R(next, kZWZW));
++    a_.OpAdd(dxbc::Dest::R(constant, kXY), dxbc::Src::R(constant, kXYXY),
++             dxbc::Src::R(constant, kZWZW));
++    a_.OpAdd(dxbc::Dest::R(product, kZW), dxbc::Src::R(product, kZWZW),
++             dxbc::Src::R(constant, kXYXY));
++    a_.OpAdd(dxbc::Dest::R(sum, kZW), dxbc::Src::R(sum, kZWZW), dxbc::Src::R(product, kZWZW));
++    a_.OpMov(dxbc::Dest::R(sum, kXY), dxbc::Src::R(next, kXYXY));
++  }
++
++  a_.OpAdd(dxbc::Dest::R(next, kXY), dxbc::Src::R(sum, kXYXY), dxbc::Src::R(sum, kZWZW));
++  a_.OpAdd(dxbc::Dest::R(next, kZW), dxbc::Src::R(next, kXYXY), -dxbc::Src::R(sum, kXYXY));
++  a_.OpAdd(dxbc::Dest::R(sum, kZW), dxbc::Src::R(sum, kZWZW), -dxbc::Src::R(next, kZWZW));
++  // Infinities do not survive the halves, so without a number the plain result stays.
++  a_.OpEq(dxbc::Dest::R(factor, kXY), dxbc::Src::R(next, kXYXY), dxbc::Src::R(next, kXYXY));
++  a_.OpMovC(dxbc::Dest::R(system_temp_position_, kZW), dxbc::Src::R(factor, kXYXY),
++            dxbc::Src::R(next, kXYXY), dxbc::Src::R(system_temp_position_));
++  a_.OpMovC(dxbc::Dest::R(system_temp_position_residual_, kXY), dxbc::Src::R(factor, kXYXY),
++            dxbc::Src::R(sum, kZWZW), dxbc::Src::LF(0.0f));
++
++  PopSystemTemp(5);
++}
++
+ void DXBCShaderTranslator::ProcessALUInstruction(const ParsedALUInstruction& instr,
+                                                  u8 memexport_em_potentially_written_before) {
+   if (instr.IsNop()) {
+@@ -980,11 +1094,42 @@ void DXBCShaderTranslator::ProcessALUInstruction(const ParsedALUInstruction& ins
+   ProcessScalarAluOperation(instr, memexport_em_potentially_written_before,
+                             predicate_written_scalar);
+ 
++  auto position_change = PositionTransformTracker::Position::kNotWritten;
++  PositionTransformTracker::Transform position_transform;
++  if (IsVertexShader() && precise_vertex_depth_) {
++    std::array<PositionTransformTracker::Save, 8> saves;
++    u32 save_count;
++    position_change =
++        position_transform_tracker_.Track(instr, saves, save_count, position_transform);
++    for (u32 i = 0; i < save_count; ++i) {
++      bool temp_pushed;
++      const dxbc::Src saved =
++          LoadRegisterComponent(saves[i].register_index, saves[i].component, temp_pushed);
++      a_.OpMov(dxbc::Dest::R(system_temps_position_factors_ + saves[i].saved_index / 4,
++                             1u << (saves[i].saved_index % 4)),
++               saved);
++      if (temp_pushed) {
++        PopSystemTemp();
++      }
++    }
++  }
++
+   StoreResult(instr.vector_and_constant_result,
+               dxbc::Src::R(system_temp_result_, vector_result_swizzle),
+               instr.GetMemExportStreamConstant() != UINT32_MAX);
+   StoreResult(instr.scalar_result, dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kXXXX));
+ 
++  switch (position_change) {
++    case PositionTransformTracker::Position::kNotWritten:
++      break;
++    case PositionTransformTracker::Position::kOther:
++      a_.OpMov(dxbc::Dest::R(system_temp_position_residual_, 0b0011), dxbc::Src::LF(0.0f));
++      break;
++    case PositionTransformTracker::Position::kTransformed:
++      EmitPrecisePosition(position_transform);
++      break;
++  }
++
+   if (predicate_written_vector || predicate_written_scalar) {
+     cf_exec_predicate_written_ = true;
+     CloseInstructionPredication();
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
+index de3b248..1c1aae4 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
+@@ -36,6 +36,7 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
+     instr.Disassemble(&instruction_disassembly_buffer_);
+   }
+   UpdateInstructionPredicationAndEmitDisassembly(instr.is_predicated, instr.predicate_condition);
++  position_transform_tracker_.Invalidate(instr.result);
+ 
+   u32 used_result_components = instr.result.GetUsedResultComponents();
+   u32 needed_words =
+@@ -514,6 +515,7 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+     instr.Disassemble(&instruction_disassembly_buffer_);
+   }
+   UpdateInstructionPredicationAndEmitDisassembly(instr.is_predicated, instr.predicate_condition);
++  position_transform_tracker_.Invalidate(instr.result);
+ 
+   switch (instr.opcode) {
+     case FetchOpcode::kSetTextureLOD: {
+diff --git a/src/gpu/xenos/pipeline/shader/position_transform_tracker.h b/src/gpu/xenos/pipeline/shader/position_transform_tracker.h
+new file mode 100644
+index 0000000..498386f
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/shader/position_transform_tracker.h
+@@ -0,0 +1,342 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++
++#include "gpu/xenos/pipeline/shader/shader.h"
++
++namespace rex::gpu {
++
++/**
++ * Finds the transform of a position by a matrix in the constants, however the instructions of a
++ * vertex shader are arranged: oPos.zw = x * cA.zw + y * cB.zw + z * cC.zw + cD.zw, or with w *
++ * cD.zw.
++ *
++ * Tracks which register components hold a part of such a sum. Only straight code is followed, so
++ * Reset must be called wherever the control flow can join or branch.
++ */
++class PositionTransformTracker {
++ public:
++  static constexpr u32 kSavedComponents = 8;
++
++  struct Term {
++    /** Otherwise the constant is added as it is. */
++    bool has_factor;
++    /** The register has been written since, and the factor is in the saved component `component`.
++     */
++    bool is_saved;
++    u32 register_index;
++    /** The register component, 0 to 3, or the index of the saved component. */
++    u32 component;
++    u32 constant_index;
++    /** The constant components for oPos.z and oPos.w. */
++    std::array<u32, 2> constant_components;
++  };
++  /**
++   * The last row of the matrix first. The order depends only on the constants, so all shaders that
++   * draw the same mesh get the same depth.
++   */
++  using Transform = std::array<Term, 4>;
++  /** A register component to copy before the results of the instruction are stored. */
++  struct Save {
++    u32 register_index;
++    u32 component;
++    u32 saved_index;
++  };
++  enum class Position : u8 {
++    kNotWritten,
++    /** oPos.z or oPos.w was written with something else. */
++    kOther,
++    kTransformed,
++  };
++
++  void Reset() {
++    for (auto& components : sums_) {
++      components.fill({});
++    }
++  }
++
++  /**
++   * Called for each ALU instruction, in order, before its results are stored.
++   *
++   * @param saves_out Receives the register components to save, and their number is save_count_out.
++   * @param transform_out Set for kTransformed, for use after the results are stored.
++   */
++  Position Track(const ParsedALUInstruction& instr, std::array<Save, 8>& saves_out,
++                 u32& save_count_out, Transform& transform_out) {
++    // Both operations read the registers before either writes them.
++    std::array<Sum, 4> lanes;
++    if (!instr.is_predicated && !instr.vector_and_constant_result.is_clamped) {
++      for (u32 lane = 0; lane < 4; ++lane) {
++        lanes[lane] = Evaluate(instr, lane);
++      }
++    }
++    std::array<Sum, 4> position;
++    u32 position_written = 0;
++    const InstructionResult& result = instr.vector_and_constant_result;
++    const u32 mask = result.GetUsedWriteMask();
++    if (result.storage_target == InstructionStorageTarget::kPosition) {
++      position_written |= mask;
++      for (u32 i = 0; i < 4; ++i) {
++        if ((mask & (1u << i)) && IsComponent(result.components[i])) {
++          position[i] = lanes[ComponentIndex(result.components[i])];
++        }
++      }
++    }
++    const auto versions_before = versions_;
++    Invalidate(result);
++    Invalidate(instr.scalar_result);
++    if (result.storage_target == InstructionStorageTarget::kRegister &&
++        result.storage_addressing_mode == InstructionStorageAddressingMode::kAbsolute &&
++        result.storage_index < kRegisters) {
++      for (u32 i = 0; i < 4; ++i) {
++        if ((mask & (1u << i)) && IsComponent(result.components[i])) {
++          sums_[result.storage_index][i] = lanes[ComponentIndex(result.components[i])];
++        }
++      }
++    }
++    if (instr.scalar_result.storage_target == InstructionStorageTarget::kPosition) {
++      const u32 scalar_mask = instr.scalar_result.GetUsedWriteMask();
++      position_written |= scalar_mask;
++      for (u32 i = 0; i < 4; ++i) {
++        if (scalar_mask & (1u << i)) {
++          position[i] = {};
++        }
++      }
++    }
++    save_count_out = 0;
++    if (!instr.is_predicated) {
++      const auto save = [&](const Sum& sum) {
++        for (u32 i = 0; i < sum.product_count; ++i) {
++          const Product& product = sum.products[i];
++          const u32 version = versions_before[product.register_index][product.component];
++          if (product.version != version ||
++              version == versions_[product.register_index][product.component] ||
++              FindSaved(product) != kSavedComponents || save_count_out >= saves_out.size()) {
++            continue;
++          }
++          saved_[next_saved_] = {true, product.register_index, product.component, version};
++          saves_out[save_count_out++] = {product.register_index, product.component, next_saved_};
++          next_saved_ = (next_saved_ + 1) % kSavedComponents;
++        }
++      };
++      save(position[2]);
++      save(position[3]);
++      for (const auto& components : sums_) {
++        for (const Sum& sum : components) {
++          save(sum);
++        }
++      }
++    }
++    if (!(position_written & 0b1100)) {
++      return Position::kNotWritten;
++    }
++    if ((position_written & 0b1100) == 0b1100 && Match(position[2], position[3], transform_out)) {
++      return Position::kTransformed;
++    }
++    return Position::kOther;
++  }
++
++  /** Called for the result of anything else that writes registers. */
++  void Invalidate(const InstructionResult& result) {
++    if (result.storage_target != InstructionStorageTarget::kRegister) {
++      return;
++    }
++    const u32 mask = result.GetUsedWriteMask();
++    if (!mask) {
++      return;
++    }
++    if (result.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute ||
++        result.storage_index >= kRegisters) {
++      Reset();
++      for (auto& versions : versions_) {
++        for (u32& version : versions) {
++          ++version;
++        }
++      }
++      return;
++    }
++    for (u32 i = 0; i < 4; ++i) {
++      if (mask & (1u << i)) {
++        sums_[result.storage_index][i] = {};
++        ++versions_[result.storage_index][i];
++      }
++    }
++  }
++
++ private:
++  static constexpr u32 kRegisters = 128;
++
++  struct Product {
++    u32 register_index;
++    u32 component;
++    /** Of the register component when it was read. */
++    u32 version;
++    u32 constant_index;
++    u32 constant_component;
++  };
++  struct Sum {
++    u32 product_count = 0;
++    std::array<Product, 4> products{};
++    bool has_constant = false;
++    u32 constant_index = 0;
++    u32 constant_component = 0;
++    bool IsValid() const { return product_count || has_constant; }
++  };
++
++  static bool IsComponent(SwizzleSource source) {
++    return source >= SwizzleSource::kX && source <= SwizzleSource::kW;
++  }
++  static u32 ComponentIndex(SwizzleSource source) {
++    return static_cast<u32>(source) - static_cast<u32>(SwizzleSource::kX);
++  }
++  static bool IsPlain(const InstructionOperand& operand, InstructionStorageSource source,
++                      u32 lane) {
++    return operand.storage_source == source &&
++           operand.storage_addressing_mode == InstructionStorageAddressingMode::kAbsolute &&
++           !operand.is_negated && !operand.is_absolute_value &&
++           IsComponent(operand.GetComponent(lane));
++  }
++
++  static Sum Add(const Sum& a, const Sum& b) {
++    if (!a.IsValid() || !b.IsValid() || (a.has_constant && b.has_constant) ||
++        a.product_count + b.product_count > a.products.size()) {
++      return {};
++    }
++    Sum sum = a;
++    for (u32 i = 0; i < b.product_count; ++i) {
++      sum.products[sum.product_count++] = b.products[i];
++    }
++    if (b.has_constant) {
++      sum.has_constant = true;
++      sum.constant_index = b.constant_index;
++      sum.constant_component = b.constant_component;
++    }
++    return sum;
++  }
++
++  Sum Value(const InstructionOperand& operand, u32 lane) const {
++    if (IsPlain(operand, InstructionStorageSource::kConstantFloat, lane)) {
++      Sum sum;
++      sum.has_constant = true;
++      sum.constant_index = operand.storage_index;
++      sum.constant_component = ComponentIndex(operand.GetComponent(lane));
++      return sum;
++    }
++    if (IsPlain(operand, InstructionStorageSource::kRegister, lane) &&
++        operand.storage_index < kRegisters) {
++      return sums_[operand.storage_index][ComponentIndex(operand.GetComponent(lane))];
++    }
++    return {};
++  }
++
++  Sum Multiply(const InstructionOperand& a, const InstructionOperand& b, u32 lane) const {
++    const bool constant_first = IsPlain(a, InstructionStorageSource::kConstantFloat, lane);
++    const InstructionOperand& constant = constant_first ? a : b;
++    const InstructionOperand& factor = constant_first ? b : a;
++    if (!IsPlain(constant, InstructionStorageSource::kConstantFloat, lane) ||
++        !IsPlain(factor, InstructionStorageSource::kRegister, lane) ||
++        factor.storage_index >= kRegisters) {
++      return {};
++    }
++    const u32 component = ComponentIndex(factor.GetComponent(lane));
++    Sum sum;
++    sum.product_count = 1;
++    sum.products[0] = {factor.storage_index, component, versions_[factor.storage_index][component],
++                       constant.storage_index, ComponentIndex(constant.GetComponent(lane))};
++    return sum;
++  }
++
++  Sum Evaluate(const ParsedALUInstruction& instr, u32 lane) const {
++    const InstructionOperand* operands = instr.vector_operands;
++    switch (instr.vector_opcode) {
++      case xenos::ucode::AluVectorOpcode::kMad:
++        return Add(Multiply(operands[0], operands[1], lane), Value(operands[2], lane));
++      case xenos::ucode::AluVectorOpcode::kMul:
++        return Multiply(operands[0], operands[1], lane);
++      case xenos::ucode::AluVectorOpcode::kAdd:
++        return Add(Value(operands[0], lane), Value(operands[1], lane));
++      case xenos::ucode::AluVectorOpcode::kMax:
++        // The microcode has no move.
++        return operands[0].GetIdenticalComponents(operands[1]) & (1u << lane)
++                   ? Value(operands[0], lane)
++                   : Sum{};
++      default:
++        return {};
++    }
++  }
++
++  /** Returns kSavedComponents if the factor of the product is not saved. */
++  u32 FindSaved(const Product& product) const {
++    for (u32 i = 0; i < kSavedComponents; ++i) {
++      if (saved_[i].is_used && saved_[i].register_index == product.register_index &&
++          saved_[i].component == product.component && saved_[i].version == product.version) {
++        return i;
++      }
++    }
++    return kSavedComponents;
++  }
++
++  bool Match(const Sum& z, const Sum& w, Transform& transform_out) const {
++    const u32 count = z.product_count + u32(z.has_constant);
++    if (count != transform_out.size() || w.product_count != z.product_count ||
++        w.has_constant != z.has_constant) {
++      return false;
++    }
++    u32 term_count = 0;
++    if (z.has_constant) {
++      if (z.constant_index != w.constant_index) {
++        return false;
++      }
++      transform_out[term_count++] = {
++          false, false, 0, 0, z.constant_index, {z.constant_component, w.constant_component}};
++    }
++    for (u32 i = 0; i < z.product_count; ++i) {
++      const Product& of_z = z.products[i];
++      const auto of_w = std::find_if(
++          w.products.begin(), w.products.begin() + w.product_count, [&](const Product& other) {
++            return other.constant_index == of_z.constant_index &&
++                   other.register_index == of_z.register_index &&
++                   other.component == of_z.component && other.version == of_z.version;
++          });
++      if (of_w == w.products.begin() + w.product_count) {
++        return false;
++      }
++      Term term = {true,
++                   false,
++                   of_z.register_index,
++                   of_z.component,
++                   of_z.constant_index,
++                   {of_z.constant_component, of_w->constant_component}};
++      if (of_z.version != versions_[of_z.register_index][of_z.component]) {
++        term.is_saved = true;
++        term.component = FindSaved(of_z);
++        if (term.component == kSavedComponents) {
++          return false;
++        }
++      }
++      transform_out[term_count++] = term;
++    }
++    std::sort(transform_out.begin(), transform_out.end(),
++              [](const Term& a, const Term& b) { return a.constant_index > b.constant_index; });
++    // Each row of the matrix once.
++    return std::adjacent_find(transform_out.begin(), transform_out.end(),
++                              [](const Term& a, const Term& b) {
++                                return a.constant_index == b.constant_index;
++                              }) == transform_out.end();
++  }
++
++  struct Saved {
++    bool is_used = false;
++    u32 register_index = 0;
++    u32 component = 0;
++    u32 version = 0;
++  };
++
++  std::array<std::array<Sum, 4>, kRegisters> sums_{};
++  std::array<std::array<u32, 4>, kRegisters> versions_{};
++  std::array<Saved, kSavedComponents> saved_{};
++  u32 next_saved_ = 0;
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index bff096e..33ec629 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -118,6 +118,11 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, gpu_skip_unchanged_constant_writes, true,
+               "Keep uploaded constant buffers, texture bindings and sampler state when "
+               "float, bool, loop or fetch constants are rewritten with identical values");
++  REX_SETTING(
++      bool, precise_vertex_depth, true,
++      "Direct3D 12: transform the depth of vertices with extra precision, so surfaces that nearly "
++      "touch do not flicker far from the camera or from the origin of the world",
++      kRequiresRestart);
+   REX_SETTING(bool, gpu_draw_state_memo, true,
+               "Skip per-draw render target ownership and transfer work when the state it "
+               "depends on has not changed since the previous draw");
