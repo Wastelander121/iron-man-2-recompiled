@@ -124,7 +124,7 @@ std::vector<std::string> WatchedKeys() {
   std::vector<std::string> keys = {kGraphicsAdapterSetting, "monitor", "window_width", "window_height", "fullscreen",
                                    "iron_man_2_aspect_ratio", std::string(kLetterboxSetting),
                                    std::string(kFrameRateSetting), "resolution_scale",
-                                   "swap_post_effect", "native_2x_msaa", "anisotropic_override", kLanguageSetting,
+                                   "swap_post_effect", "native_2x_msaa", "anisotropic_override", "shadow_resolution", kLanguageSetting,
                                    std::string(kSkipIntroSetting), "iron_man_2_show_fps",
                                    "iron_man_2_show_render_resolution", "iron_man_2_show_frame_counter",
                                    "iron_man_2_achievement_notifications", "iron_man_2_subtitles", "mnk_mode", "detailed_logging",
@@ -773,7 +773,7 @@ void TestKeyboardPages(isolation::TestSandbox& sandbox) {
     Fixture fixture(folders);
     const PageWalk walk = ActivatePage(fixture, "Graphics");
     EXPECT(Changed(walk, {kGraphicsAdapterSetting, "resolution_scale",
-                          "swap_post_effect", "anisotropic_override"}));
+                          "swap_post_effect", "anisotropic_override", "shadow_resolution"}));
     EXPECT(walk.hidden == 0);
     EXPECT(!walk.changed.count("window_width") && !walk.changed.count("fullscreen"));
   }

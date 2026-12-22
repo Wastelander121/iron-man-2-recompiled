@@ -440,6 +440,9 @@ void DrawGraphicsPage(trg::Ui& ui, const std::vector<GraphicsAdapter>& adapters,
              {"4", "8\xC3\x97"},
              {"5", "16\xC3\x97"}},
             6);
+  ui.Choice("Shadow resolution",
+            "Makes shadows sharper and more detailed, up to the Render resolution.",
+            "shadow_resolution", "1", {{"1", "Original"}, {"2", "2\xC3\x97"}, {"4", "4\xC3\x97"}});
 }
 
 void DrawGameplayPage(trg::Ui& ui) {

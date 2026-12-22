@@ -1,0 +1,257 @@
+Skip work around the shadow maps of the title.
+
+Every frame the two shadow maps went through EDRAM dumps, resolves to memory and loads into textures between their passes,
+about 1.5 ms at 3x. The means and squares of the depth are 16 bit integers with the same bits in the render target, the
+memory and the texture, so they are copied straight into the textures now, also into a layer of the stacked one. The memory
+of a map that a texture holds completely is only written when something else needs it.
+
+The title clears a shadow map in two draws, a strip and the rest. The first one made the render target take over the old
+contents of the whole map, about 0.6 ms, which the second one overwrote. They are not transferred now.
+
+gpu.xenos.shadow_map_speedup=false restores the old way for a comparison.
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 4a21d0e..94c2e8d 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -1196,7 +1196,8 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+       RenderTarget* texture_copy_source = nullptr;
+       ResolveTextureCopyResult texture_copy_result =
+           GetPath() == Path::kHostRenderTargets
+-              ? PlanResolveTextureCopy(resolve_info, texture_copy, texture_copy_source)
++              ? PlanResolveTextureCopy(resolve_info, texture_copy, texture_copy_source,
++                                       !fixed_16_truncated_to_minus_1_to_1)
+               : ResolveTextureCopyResult::kDisabled;
+       if (texture_copy_result == ResolveTextureCopyResult::kEligible &&
+           copy_shader != draw_state::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA) {
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 22cf10b..a6b8b35 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1566,6 +1566,8 @@ void D3D12TextureCache::PerformResolveTextureCopies(const draw_state::ResolveTex
+         copy, std::min(copy.width, key.GetWidth() - offset.x) * GetDrawResolutionScaleX(),
+         std::min(copy.height, key.GetHeight() - offset.y) * GetDrawResolutionScaleY(), regions);
+     location_dest.pResource = texture.GetResource();
++    // Stacked textures are only copied to when they have no mip levels.
++    location_dest.SubresourceIndex = offset.layer;
+     for (u32 j = 0; j < region_count; ++j) {
+       const draw_state::ResolveTextureCopyRegion& region = regions[j];
+       D3D12_BOX box;
+diff --git a/src/gpu/xenos/draw_state.h b/src/gpu/xenos/draw_state.h
+index 5a2e04b..149aeec 100644
+--- a/src/gpu/xenos/draw_state.h
++++ b/src/gpu/xenos/draw_state.h
+@@ -630,6 +630,8 @@ inline constexpr u32 kMaxResolveTextureCopyRegions = 16;
+ struct ResolveTextureCopyOffset {
+   u32 x = 0;
+   u32 y = 0;
++  /** Of a stacked texture. */
++  u32 layer = 0;
+ };
+ 
+ /**
+@@ -658,6 +660,33 @@ inline bool GetResolveTextureCopyOffset(const ResolveTextureCopy& copy, u32 text
+          offset_out.x + copy.width <= copy.dest_pitch_texels;
+ }
+ 
++/**
++ * Finds a resolve destination that is a whole layer of a stacked 2D texture.
++ *
++ * @param copy The resolve. Its pitch must be the pitch of the texture.
++ * @param texture_base Physical address of the texture.
++ * @param width Width of the texture in texels.
++ * @param height Height of the texture in texels.
++ * @param layer_count Number of layers.
++ * @param layer_size Distance between the layers in bytes.
++ * @param offset_out Receives the layer.
++ */
++inline bool GetResolveTextureCopyLayer(const ResolveTextureCopy& copy, u32 texture_base, u32 width,
++                                       u32 height, u32 layer_count, u32 layer_size,
++                                       ResolveTextureCopyOffset& offset_out) {
++  const u32 dest_base = copy.dest_base & 0x1FFFFFFF;
++  if (dest_base < texture_base || !layer_size || width > copy.width || height > copy.height) {
++    return false;
++  }
++  const u32 distance = dest_base - texture_base;
++  if (distance % layer_size || distance / layer_size >= layer_count) {
++    return false;
++  }
++  offset_out = {};
++  offset_out.layer = distance / layer_size;
++  return true;
++}
++
+ inline u32 GetResolveTextureCopyRegions(const ResolveTextureCopy& copy, u32 width, u32 height,
+                                         ResolveTextureCopyRegion* regions) {
+   u32 fill_x = copy.fill_x, fill_y = copy.fill_y;
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index a861a5f..728d33e 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -1167,6 +1167,30 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
+   return true;
+ }
+ 
++namespace {
++
++constexpr u32 kShadowMapSize = 1024;
++
++/**
++ * The title clears a shadow map in two draws: a strip 64 pixels wide, then the rest. The size is of
++ * what the draw surely covers, without the pixels at its edges.
++ */
++bool IsFirstShadowMapClear(const xenos::RegisterFile& regs, u64 vertex_shader_ucode_data_hash,
++                           u32 width, u32 height) {
++  constexpr u64 kClearVertexShader = 0x1E6883FCCDE1F688ull;
++  constexpr u32 kShadowMapPitch = 1040;
++  constexpr f32 kViewportScale = static_cast<f32>(kShadowMapSize / 2);
++  const auto surface_info = regs.Get<xenos::reg::RB_SURFACE_INFO>();
++  return vertex_shader_ucode_data_hash == kClearVertexShader &&
++         surface_info.surface_pitch == kShadowMapPitch &&
++         surface_info.msaa_samples == xenos::MSAASamples::k1X &&
++         regs.Get<f32>(xenos::Register::PA_CL_VPORT_XSCALE) == kViewportScale &&
++         regs.Get<f32>(xenos::Register::PA_CL_VPORT_YSCALE) == -kViewportScale &&
++         height == kShadowMapSize - 2 && width == 62;
++}
++
++}  // namespace
++
+ u32 RenderTargetCache::GetDrawOverwrittenRenderTargets(
+     xenos::reg::RB_DEPTHCONTROL normalized_depth_control, u32 normalized_color_mask,
+     const Shader& vertex_shader, const Shader* pixel_shader, Transfer::Rectangle& rectangle_out,
+@@ -1343,6 +1367,13 @@ u32 RenderTargetCache::GetDrawOverwrittenRenderTargets(
+   rectangle_out.y_pixels = static_cast<u32>(rect_y0);
+   rectangle_out.width_pixels = static_cast<u32>(rect_x1 - rect_x0);
+   rectangle_out.height_pixels = static_cast<u32>(rect_y1 - rect_y0);
++  if (settings_.shadow_map_speedup.Get() && (overwritten & 1) &&
++      IsFirstShadowMapClear(regs, vertex_shader.GetUcodeDataHash(), rectangle_out.width_pixels,
++                            rectangle_out.height_pixels)) {
++    // The draw after this one overwrites the rest, so nothing of the map is worth keeping.
++    rectangle_out.x_pixels = 1;
++    rectangle_out.width_pixels = kShadowMapSize - 2;
++  }
+   depth_only_out = depth_only;
+   return overwritten;
+ }
+@@ -1674,7 +1705,7 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, u32 start_tiles_ba
+ 
+ RenderTargetCache::ResolveTextureCopyResult RenderTargetCache::PlanResolveTextureCopy(
+     const draw_state::ResolveRequest& resolve_info, draw_state::ResolveTextureCopy& copy_out,
+-    RenderTarget*& source_out) {
++    RenderTarget*& source_out, bool copy_fixed_16) {
+   if (!settings_.resolve_copy_into_textures.Get() || AreHostRenderTargetsReduced()) {
+     return ResolveTextureCopyResult::kDisabled;
+   }
+@@ -1691,14 +1722,18 @@ RenderTargetCache::ResolveTextureCopyResult RenderTargetCache::PlanResolveTextur
+   bool is_2_10_10_10 =
+       edram_format == xenos::ColorRenderTargetFormat::k_2_10_10_10 ||
+       edram_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10;
+-  if (!(edram_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++  // The bits of the render target, of the memory and of the texture are the same.
++  const bool is_fixed_16 = settings_.shadow_map_speedup.Get() && copy_fixed_16 &&
++                           edram_format == xenos::ColorRenderTargetFormat::k_16_16 &&
++                           resolve_info.IsCopyingFixed16AsIntegers();
++  if (!is_fixed_16 &&
++      !(edram_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
+         dest_format == xenos::TextureFormat::k_8_8_8_8) &&
+       !(is_2_10_10_10 && dest_format == xenos::TextureFormat::k_2_10_10_10)) {
+     return ResolveTextureCopyResult::kFormat;
+   }
+-  if (dest_info.copy_dest_exp_bias || dest_info.copy_dest_array ||
+-      static_cast<u32>(dest_info.copy_dest_endian) >
+-          static_cast<u32>(xenos::Endian128::k16in32) ||
++  if ((dest_info.copy_dest_exp_bias && !is_fixed_16) || dest_info.copy_dest_array ||
++      static_cast<u32>(dest_info.copy_dest_endian) > static_cast<u32>(xenos::Endian128::k16in32) ||
+       !xenos::IsSingleCopySampleSelected(
+           resolve_info.copy_dest_coordinate_info.copy_sample_select)) {
+     return ResolveTextureCopyResult::kFormat;
+@@ -1735,8 +1770,7 @@ RenderTargetCache::ResolveTextureCopyResult RenderTargetCache::PlanResolveTextur
+   bool key_is_2_10_10_10 =
+       key_format == xenos::ColorRenderTargetFormat::k_2_10_10_10 ||
+       key_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10;
+-  if (is_2_10_10_10 ? !key_is_2_10_10_10
+-                    : key_format != xenos::ColorRenderTargetFormat::k_8_8_8_8) {
++  if (is_2_10_10_10 ? !key_is_2_10_10_10 : key_format != edram_format) {
+     return ResolveTextureCopyResult::kAliasing;
+   }
+   u32 width = resolve_info.coordinate_info.width_div_8 << xenos::kResolveAlignmentPixelsLog2;
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.h b/src/gpu/xenos/pipeline/render_target/cache.h
+index a72bb62..d229570 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -530,7 +530,8 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+   }
+   ResolveTextureCopyResult PlanResolveTextureCopy(const draw_state::ResolveRequest& resolve_info,
+                                                   draw_state::ResolveTextureCopy& copy_out,
+-                                                  RenderTarget*& source_out);
++                                                  RenderTarget*& source_out,
++                                                  bool copy_fixed_16 = false);
+ 
+   struct DeferredResolve {
+     u32 extent_start;
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index a2335f0..1df3e24 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -496,7 +496,13 @@ u32 TextureCache::FindResolveCopyTargets(const draw_state::ResolveTextureCopy& c
+       continue;
+     }
+     Texture& texture = *texture_ptr;
+-    if (texture.GetOutdatedMask() || texture.GetGuestMipsSize() ||
++    // The copy replaces all of the texture. The title reuses the memory of its shadow maps, so they
++    // are outdated by then in every frame.
++    const u32 replaced_bits =
++        settings_.shadow_map_speedup.Get() && key.format == xenos::TextureFormat::k_16_16
++            ? Texture::kOutdatedBitBase
++            : 0;
++    if ((texture.GetOutdatedMask() & ~replaced_bits) || texture.GetGuestMipsSize() ||
+         !texture.GetGuestLayout().packed_level) {
+       continue;
+     }
+@@ -507,8 +513,9 @@ u32 TextureCache::FindResolveCopyTargets(const draw_state::ResolveTextureCopy& c
+ 
+ bool TextureCache::CanTakeResolveRegions(const TextureKey& key) {
+   return key.scaled_resolve && key.base_page && key.tiled &&
+-         key.dimension == xenos::DataDimension::k2DOrStacked && !key.depth_or_array_size_minus_1 &&
+-         !key.signed_separate && xenos::FormatInfo::Get(key.format)->bits_per_pixel == 32;
++         key.dimension == xenos::DataDimension::k2DOrStacked &&
++         (!key.depth_or_array_size_minus_1 || !key.mip_max_level) && !key.signed_separate &&
++         xenos::FormatInfo::Get(key.format)->bits_per_pixel == 32;
+ }
+ 
+ u32 TextureCache::FindResolveCopyRegionTargets(const draw_state::ResolveTextureCopy& copy,
+@@ -531,6 +538,20 @@ u32 TextureCache::FindResolveCopyRegionTargets(const draw_state::ResolveTextureC
+       continue;
+     }
+     draw_state::ResolveTextureCopyOffset offset;
++    if (key.depth_or_array_size_minus_1) {
++      if (!settings_.shadow_map_speedup.Get() || copy.red_blue_swapped ||
++          texture->IsContentRedBlueSwapped() || texture->GetOutdatedMask() ||
++          !texture->GetGuestLayout().packed_level || IsSignedVersionSeparateForFormat(key) ||
++          key.GetWidth() * GetDrawResolutionScaleX() <= copy.fill_x ||
++          key.GetHeight() * GetDrawResolutionScaleY() <= copy.fill_y ||
++          !draw_state::GetResolveTextureCopyLayer(
++              copy, key.base_page << 12, key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
++              texture->GetGuestLayout().base.array_layer_stride_bytes, offset)) {
++        continue;
++      }
++      targets_out[count++] = {texture, offset, false};
++      continue;
++    }
+     if (!draw_state::GetResolveTextureCopyOffset(copy, key.base_page << 12, key.GetWidth(),
+                                                  key.GetHeight(), offset)) {
+       continue;
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index baedad1..bbac694 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -148,6 +148,9 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, resolve_defer_writeback, true,
+               "With resolution scaling, write the memory of a resolve copied into the one "
+               "texture sampling it only when something else needs that memory");
++  REX_SETTING(bool, shadow_map_speedup, true,
++              "Direct3D 12, with resolution scaling: copy shadow maps straight into the textures "
++              "that sample them, and do not keep what the clear of a shadow map overwrites");
+   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
+   REX_SETTING(bool, gpu_pass_timing, false,
+               "Direct3D 12: every 120 frames, log how long the GPU spent in each kind of pass and "

@@ -1,0 +1,781 @@
+Add a log for frame time spikes.
+
+With gpu.xenos.frame_spike_log set to a file, every frame that takes much longer than usual is appended to it with its
+neighbors: how long the renderer waited for the title, for the graphics card and for the display, how long pipelines and
+textures took, which textures were made and dropped, the GPU time of the frame, and what the system did meanwhile. A timer of the highest priority tells delays of
+the whole system from delays of the title. Every 30 seconds a summary of the frame times follows. F8 marks a moment.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 0220c90..71d37c6 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -69,6 +69,13 @@ bool StoreSwappedRegisters(u32* __restrict dest, const u32* __restrict src, u32
+   return difference != 0;
+ }
+ 
++/** For the logs that note a moment the user points out. */
++bool IsF8Down() {
++  static const auto get_key_state = reinterpret_cast<SHORT(WINAPI*)(int)>(
++      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState")));
++  return get_key_state && get_key_state(VK_F8) < 0;
++}
++
+ u8* CopyUsedFloatConstants(u8* dest, const u32* first_register, const u64* bitmap) {
+   for (u32 i = 0; i < 4; ++i) {
+     u64 bits = bitmap[i];
+@@ -1601,6 +1608,7 @@ void D3D12CommandProcessor::ShutdownContext() {
+   StopAsyncSubmission();
+   deferred_command_list_.Reset();
+   gpu_pass_timer_.Shutdown();
++  system_watcher_.Stop();
+   ShutdownOcclusionQueryResources();
+ 
+   gpu::d3d12::objects::ReleaseAndNull(readback_buffer_);
+@@ -1967,9 +1975,12 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+   TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
+ 
++  const u64 frame = frame_current_;
++  FrameSpikeLog::Clock::time_point present_start = FrameSpikeLog::Clock::now();
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+-      [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
++      [this, &present_start, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource,
++       guest_output_width,
+        guest_output_height](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
+         const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
+         ID3D12Device* device = provider.GetDevice();
+@@ -2212,11 +2223,47 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         // Submit all commands before returning the image, as the presenter submits its own after.
+         SubmitBarriers();
+         EndSubmission(true);
++        present_start = FrameSpikeLog::Clock::now();
+         return true;
+       });
++  if (frame_spike_log_.IsRecording()) {
++    frame_spike_log_.Add(FrameSpikeLog::Part::kPresent,
++                         FrameSpikeLog::Clock::now() - present_start);
++  }
+ 
+   // End the frame even without presenting, to prevent leaking per frame resources.
+   EndSubmission(true);
++  EndSpikeLogFrame(frame);
++}
++
++void D3D12CommandProcessor::PrepareForWait(bool is_memory, u32 address, u32 attempt) {
++  CommandProcessor::PrepareForWait(is_memory, address, attempt);
++  if (frame_spike_log_.IsRecording()) {
++    title_wait_start_ = FrameSpikeLog::Clock::now();
++  }
++}
++
++void D3D12CommandProcessor::ReturnFromWait(bool is_memory, u32 address, u32 attempt) {
++  if (frame_spike_log_.IsRecording()) {
++    frame_spike_log_.Add(address ? FrameSpikeLog::Part::kMemory : FrameSpikeLog::Part::kCommands,
++                         FrameSpikeLog::Clock::now() - title_wait_start_);
++  }
++  CommandProcessor::ReturnFromWait(is_memory, address, attempt);
++}
++
++void D3D12CommandProcessor::EndSpikeLogFrame(u64 frame) {
++  if (!frame_spike_log_.IsRecording()) {
++    return;
++  }
++  const std::string time_of_day = SystemWatcher::GetTimeOfDay();
++  FrameSpikeLog::System system = system_watcher_.Take();
++  system.textures_mb = static_cast<u32>(texture_cache_->GetTexturesTotalHostMemoryUsage() >> 20);
++  frame_spike_log_.EndFrame(frame, system, time_of_day);
++  const bool is_key_down = IsF8Down();
++  if (is_key_down && !is_spike_key_down_) {
++    frame_spike_log_.Mark("F8 at " + time_of_day);
++  }
++  is_spike_key_down_ = is_key_down;
+ }
+ 
+ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
+@@ -2398,10 +2445,16 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   }
+   void* pipeline_handle;
+   ID3D12RootSignature* root_signature;
+-  if (!pipeline_cache_->ConfigurePipeline(
+-          vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
+-          normalized_depth_control, normalized_color_mask, bound_depth_and_color_render_target_bits,
+-          bound_depth_and_color_render_target_formats, &pipeline_handle, &root_signature)) {
++  frame_spike_log_.CountDraw();
++  bool is_pipeline_configured;
++  {
++    const FrameSpikeLog::Scope spike_scope(frame_spike_log_, FrameSpikeLog::Part::kPipelines);
++    is_pipeline_configured = pipeline_cache_->ConfigurePipeline(
++        vertex_shader_translation, pixel_shader_translation, primitive_processing_result,
++        normalized_depth_control, normalized_color_mask, bound_depth_and_color_render_target_bits,
++        bound_depth_and_color_render_target_formats, &pipeline_handle, &root_signature);
++  }
++  if (!is_pipeline_configured) {
+     return false;
+   }
+   if (pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+@@ -2412,7 +2465,10 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+   u32 used_texture_mask =
+       vertex_shader->GetUsedTextureMaskAfterTranslation() |
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+-  texture_cache_->RequestTextures(used_texture_mask);
++  {
++    const FrameSpikeLog::Scope spike_scope(frame_spike_log_, FrameSpikeLog::Part::kTextures);
++    texture_cache_->RequestTextures(used_texture_mask);
++  }
+ 
+   // Bind the pipeline after everything that may bind other pipelines.
+   if (current_guest_pipeline_ != pipeline_handle) {
+@@ -3185,6 +3241,7 @@ bool D3D12CommandProcessor::ReadBackResolve(u32 written_address, u32 written_len
+ }
+ 
+ bool D3D12CommandProcessor::AwaitFenceEvent(const char* site) {
++  const FrameSpikeLog::Scope spike_scope(frame_spike_log_, FrameSpikeLog::Part::kGpu);
+   for (;;) {
+     ID3D12Device* dev = GetD3D12Provider().GetDevice();
+     const HRESULT removed = dev ? dev->GetDeviceRemovedReason() : S_OK;
+@@ -3529,6 +3586,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+     }
+     frame_capture_.BeginFrame(GetXenosSettings().frame_capture.Get(),
+                               rex::Clock::QueryHostUptimeMillis());
++    frame_spike_log_.SetPath(GetXenosSettings().frame_spike_log.Get());
++    if (frame_spike_log_.IsRecording()) {
++      system_watcher_.Start(device, GetD3D12Provider().GetDirectQueue());
++      system_watcher_.ReadGpuTimes(frame_spike_log_, submission_completed_);
++      system_watcher_.MarkFrameBegin(deferred_command_list_, frame_current_);
++    }
+ 
+     std::memset(current_float_constant_map_vertex_, 0, sizeof(current_float_constant_map_vertex_));
+     std::memset(current_float_constant_map_pixel_, 0, sizeof(current_float_constant_map_pixel_));
+@@ -3610,11 +3673,17 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+       active_occlusion_query_ = {};
+     }
+ 
+-    pipeline_cache_->EndSubmission();
++    {
++      const FrameSpikeLog::Scope spike_scope(frame_spike_log_, FrameSpikeLog::Part::kPipelines);
++      pipeline_cache_->EndSubmission();
++    }
+ 
+     // Resources with queued barriers may be destroyed between frames, so submit barriers now.
+     SubmitBarriers();
+ 
++    if (is_closing_frame && frame_spike_log_.IsRecording()) {
++      system_watcher_.MarkFrameEnd(deferred_command_list_, frame_current_, submission_current_);
++    }
+     if (is_closing_frame) {
+       gpu_pass_timer_.EndFrame(deferred_command_list_, submission_current_);
+     } else {
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index 2127be1..61cbb0d 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -28,6 +28,7 @@
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/draw_flicker_log.h"
+ #include "gpu/xenos/frame_capture.h"
++#include "gpu/xenos/frame_spike_log.h"
+ #include "gpu/xenos/device_loss.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
+@@ -36,6 +37,7 @@
+ #include "gpu/xenos/d3d12/primitive_processor.h"
+ #include "gpu/xenos/d3d12/render_target_cache.h"
+ #include "gpu/xenos/d3d12/shared_memory.h"
++#include "gpu/xenos/d3d12/system_watcher.h"
+ #include "gpu/xenos/d3d12/texture_cache.h"
+ #include "gpu/xenos/pipeline/shader/dxbc.h"
+ #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
+@@ -83,6 +85,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   /** Whether the current frame is timed, so names are only built when they are used. */
+   bool IsTimingGpuPasses() const { return gpu_pass_timer_.IsRecording(); }
+ 
++  FrameSpikeLog& GetFrameSpikeLog() { return frame_spike_log_; }
++
+   u64 GetCurrentSubmission() const { return submission_current_; }
+   u64 GetCompletedSubmission() const { return submission_completed_; }
+ 
+@@ -243,6 +247,9 @@ class D3D12CommandProcessor : public CommandProcessor {
+ 
+   void IssueSwap(u32 frontbuffer_ptr, u32 frontbuffer_width, u32 frontbuffer_height) override;
+ 
++  void PrepareForWait(bool is_memory, u32 address, u32 attempt) override;
++  void ReturnFromWait(bool is_memory, u32 address, u32 attempt) override;
++
+   void OnPrimaryBufferEnd() override;
+   bool PollBackgroundWork() override;
+ 
+@@ -674,6 +681,12 @@ class D3D12CommandProcessor : public CommandProcessor {
+   DrawFlickerLog draw_flicker_log_;
+   FrameCapture frame_capture_;
+ 
++  FrameSpikeLog frame_spike_log_;
++  SystemWatcher system_watcher_;
++  FrameSpikeLog::Clock::time_point title_wait_start_;
++  bool is_spike_key_down_ = false;
++  void EndSpikeLogFrame(u64 frame);
++
+   Microsoft::WRL::ComPtr<ID3D12QueryHeap> occlusion_query_heap_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> occlusion_query_readback_;
+   u64* occlusion_query_readback_mapping_ = nullptr;
+diff --git a/src/gpu/xenos/d3d12/system_watcher.h b/src/gpu/xenos/d3d12/system_watcher.h
+new file mode 100644
+index 0000000..92da036
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/system_watcher.h
+@@ -0,0 +1,213 @@
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <format>
++#include <string>
++#include <thread>
++
++#include "gpu/xenos/d3d12/deferred_command_list.h"
++#include "gpu/xenos/frame_spike_log.h"
++#include "gpu/xenos/host/d3d12/d3d12_api.h"
++#include "gpu/xenos/host/d3d12/d3d12_objects.h"
++#include <intrin.h>
++#include <psapi.h>
++#include <rex/types.h>
++
++namespace rex::gpu::d3d12 {
++
++/**
++ * For frame_spike_log: tells delays of the whole system from delays of the title, with the GPU time
++ * of whole frames.
++ */
++class SystemWatcher {
++ public:
++  ~SystemWatcher() { Stop(); }
++
++  void Start(ID3D12Device* device, ID3D12CommandQueue* queue) {
++    if (thread_.joinable()) {
++      return;
++    }
++    stop_ = false;
++    thread_ = std::thread([this] { Watch(); });
++    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
++    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
++      factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter_));
++    }
++    D3D12_QUERY_HEAP_DESC heap_desc = {};
++    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
++    heap_desc.Count = 2 * kSlots;
++    D3D12_RESOURCE_DESC buffer_desc;
++    objects::FillBufferResourceDesc(buffer_desc, sizeof(u64) * 2 * kSlots,
++                                    D3D12_RESOURCE_FLAG_NONE);
++    void* mapping = nullptr;
++    if (SUCCEEDED(queue->GetTimestampFrequency(&frequency_)) && frequency_ &&
++        SUCCEEDED(device->CreateCommittedResource(
++            &objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &buffer_desc,
++            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback_))) &&
++        SUCCEEDED(readback_->Map(0, nullptr, &mapping)) &&
++        SUCCEEDED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&query_heap_)))) {
++      timestamps_ = static_cast<const u64*>(mapping);
++    }
++  }
++
++  /** The GPU must be idle. */
++  void Stop() {
++    if (thread_.joinable()) {
++      stop_ = true;
++      thread_.join();
++    }
++    query_heap_.Reset();
++    readback_.Reset();
++    timestamps_ = nullptr;
++    adapter_.Reset();
++    slots_ = {};
++  }
++
++  /** Called in the first and the last submission of a frame. */
++  void MarkFrameBegin(DeferredCommandList& command_list, u64 frame) {
++    Slot& slot = slots_[frame % kSlots];
++    if (timestamps_ && !slot.submission) {
++      command_list.D3DEndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
++                               static_cast<UINT>(frame % kSlots * 2));
++      slot.frame = frame;
++    }
++  }
++  void MarkFrameEnd(DeferredCommandList& command_list, u64 frame, u64 submission) {
++    Slot& slot = slots_[frame % kSlots];
++    if (timestamps_ && !slot.submission && slot.frame == frame) {
++      const UINT first = static_cast<UINT>(frame % kSlots * 2);
++      command_list.D3DEndQuery(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
++      command_list.D3DResolveQueryData(query_heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, 2,
++                                       readback_.Get(), first * sizeof(u64));
++      slot.submission = submission;
++    }
++  }
++  void ReadGpuTimes(FrameSpikeLog& log, u64 completed_submission) {
++    for (size_t i = 0; i < slots_.size(); ++i) {
++      Slot& slot = slots_[i];
++      if (slot.submission && slot.submission <= completed_submission) {
++        slot.submission = 0;
++        log.SetGpuTime(slot.frame, static_cast<f32>(static_cast<f64>(timestamps_[i * 2 + 1] -
++                                                                     timestamps_[i * 2]) *
++                                                    1000.0 / static_cast<f64>(frequency_)));
++      }
++    }
++  }
++
++  /** What happened since the last call, which must be on the same thread. */
++  FrameSpikeLog::System Take() {
++    FrameSpikeLog::System system;
++    system.timer_late_ms = timer_late_ms_.exchange(0.0f);
++    system.cpu_title = cpu_title_;
++    system.cpu_others = cpu_others_;
++    const u64 clock = __rdtsc();
++    ULONG64 cycles = 0;
++    QueryThreadCycleTime(GetCurrentThread(), &cycles);
++    if (previous_clock_ && clock > previous_clock_) {
++      system.thread_running = static_cast<f32>(static_cast<f64>(cycles - previous_cycles_) /
++                                               static_cast<f64>(clock - previous_clock_));
++    }
++    previous_clock_ = clock;
++    previous_cycles_ = cycles;
++    PROCESS_MEMORY_COUNTERS counters = {};
++    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
++      system.page_faults = counters.PageFaultCount - previous_faults_;
++      previous_faults_ = counters.PageFaultCount;
++    }
++    DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
++    if (adapter_ &&
++        SUCCEEDED(adapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory))) {
++      system.video_memory_mb = static_cast<u32>(memory.CurrentUsage >> 20);
++      system.video_memory_budget_mb = static_cast<u32>(memory.Budget >> 20);
++    }
++    return system;
++  }
++
++  static std::string GetTimeOfDay() {
++    SYSTEMTIME time;
++    GetLocalTime(&time);
++    return std::format("{:02}:{:02}:{:02}.{:03}", time.wHour, time.wMinute, time.wSecond,
++                       time.wMilliseconds);
++  }
++
++ private:
++  static constexpr size_t kSlots = 8;
++
++  struct Slot {
++    u64 frame = 0;
++    u64 submission = 0;
++  };
++
++  static u64 ToU64(const FILETIME& time) {
++    return static_cast<u64>(time.dwHighDateTime) << 32 | time.dwLowDateTime;
++  }
++
++  void Watch() {
++    constexpr f32 kPeriodMillis = 1.0f;
++    constexpr u32 kProcessorInterval = 100;
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
++    const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2, TIMER_ALL_ACCESS);
++    if (!timer) {
++      return;
++    }
++    u64 previous_idle = 0, previous_all = 0, previous_title = 0;
++    for (u32 i = 0; !stop_; ++i) {
++      const auto start = FrameSpikeLog::Clock::now();
++      LARGE_INTEGER due;
++      due.QuadPart = -10000;
++      if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) ||
++          WaitForSingleObject(timer, 1000) != WAIT_OBJECT_0) {
++        break;
++      }
++      const f32 late =
++          std::chrono::duration<f32, std::milli>(FrameSpikeLog::Clock::now() - start).count() -
++          kPeriodMillis;
++      f32 latest = timer_late_ms_.load();
++      while (late > latest && !timer_late_ms_.compare_exchange_weak(latest, late)) {}
++      if (i % kProcessorInterval) {
++        continue;
++      }
++      FILETIME idle, kernel, user, creation, exit;
++      if (!GetSystemTimes(&idle, &kernel, &user)) {
++        continue;
++      }
++      // The kernel time includes the idle time.
++      const u64 all = ToU64(kernel) + ToU64(user);
++      const u64 idle_time = ToU64(idle);
++      if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) {
++        continue;
++      }
++      const u64 title = ToU64(kernel) + ToU64(user);
++      if (previous_all && all > previous_all) {
++        const f32 passed = static_cast<f32>(all - previous_all);
++        const f32 busy = 1.0f - static_cast<f32>(idle_time - previous_idle) / passed;
++        const f32 own = static_cast<f32>(title - previous_title) / passed;
++        cpu_title_ = own;
++        cpu_others_ = busy > own ? busy - own : 0.0f;
++      }
++      previous_all = all;
++      previous_idle = idle_time;
++      previous_title = title;
++    }
++    CloseHandle(timer);
++  }
++
++  std::thread thread_;
++  std::atomic<bool> stop_ = false;
++  std::atomic<f32> timer_late_ms_ = 0.0f;
++  std::atomic<f32> cpu_title_ = 0.0f;
++  std::atomic<f32> cpu_others_ = 0.0f;
++  u64 previous_clock_ = 0;
++  u64 previous_cycles_ = 0;
++  u32 previous_faults_ = 0;
++  Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter_;
++  Microsoft::WRL::ComPtr<ID3D12QueryHeap> query_heap_;
++  Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
++  const u64* timestamps_ = nullptr;
++  UINT64 frequency_ = 0;
++  std::array<Slot, kSlots> slots_;
++};
++
++}  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index ee21ac5..433a613 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1604,6 +1604,9 @@ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
+ 
+ D3D12TextureCache::D3D12Texture::~D3D12Texture() {
+   auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(GetTextureCache());
++  d3d12_texture_cache.command_processor_.GetFrameSpikeLog().CountTexture(
++      false, "{:08X} {}x{} {}", u32(GetKey().base_page) << 12, GetKey().GetWidth(),
++      GetKey().GetHeight(), xenos::FormatInfo::Get(GetKey().format)->name);
+   for (const auto& descriptor_pair : srv_descriptors_) {
+     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
+   }
+@@ -1730,6 +1733,10 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
+                                              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {
+     return nullptr;
+   }
++  command_processor_.GetFrameSpikeLog().CountTexture(
++      true, "{:08X} {}x{}x{} {}{}", u32(key.base_page) << 12, key.GetWidth(), key.GetHeight(),
++      key.GetDepthOrArraySize(), xenos::FormatInfo::Get(key.format)->name,
++      key.scaled_resolve ? " scaled" : "");
+   return std::make_unique<D3D12Texture>(*this, key, resource.Get(), resource_state);
+ }
+ 
+@@ -1939,6 +1946,9 @@ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
+     return false;
+   }
+   u32 descriptor_write_index = 0;
++  if (!texture_resolution_scaled) {
++    command_processor_.GetFrameSpikeLog().CountTextureLoad();
++  }
+   if (command_processor_.IsTimingGpuPasses()) {
+     command_processor_.MarkGpuPass(
+         GpuPassTimer::Kind::kTextureLoad,
+diff --git a/src/gpu/xenos/frame_spike_log.h b/src/gpu/xenos/frame_spike_log.h
+new file mode 100644
+index 0000000..92f7b67
+--- /dev/null
++++ b/src/gpu/xenos/frame_spike_log.h
+@@ -0,0 +1,274 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstddef>
++#include <deque>
++#include <format>
++#include <fstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++/**
++ * Opt-in search for the cause of frame time spikes (frame_spike_log): measures what the renderer's
++ * thread waited for in every frame, and appends the frames that took much longer than usual to a
++ * file.
++ */
++class FrameSpikeLog {
++ public:
++  using Clock = std::chrono::steady_clock;
++
++  enum class Part : u32 {
++    /** The title has not given the next commands yet. */
++    kCommands,
++    /** A command waits for the title to write to memory. */
++    kMemory,
++    /** The graphics card has not finished an earlier frame. */
++    kGpu,
++    /** The image is handed to the display. */
++    kPresent,
++    kPipelines,
++    kTextures,
++    kCount,
++  };
++
++  /** What the rest of the system did during a frame. */
++  struct System {
++    /** The latest a 1 ms timer of highest priority was. */
++    f32 timer_late_ms = 0.0f;
++    /** The share of the frame the renderer's thread was running, waits that spin included. */
++    f32 thread_running = 0.0f;
++    /** Of all processors, over the last tenth of a second. */
++    f32 cpu_title = 0.0f;
++    f32 cpu_others = 0.0f;
++    u32 page_faults = 0;
++    u32 video_memory_mb = 0;
++    u32 video_memory_budget_mb = 0;
++    /** All textures in the cache. */
++    u32 textures_mb = 0;
++  };
++
++  static constexpr size_t kUsualFrames = 121;
++  /** Frames wait this long for their GPU time, and for the frames after them. */
++  static constexpr size_t kDelay = 8;
++  static constexpr size_t kNeighbors = 4;
++  static constexpr u32 kMaxSpikes = 3000;
++  static constexpr u32 kMaxNamedTextures = 8;
++  static constexpr f32 kStatusMillis = 30000.0f;
++
++  bool IsRecording() const { return recording_; }
++
++  void SetPath(const std::string& path) {
++    if (path == path_) {
++      return;
++    }
++    *this = {};
++    path_ = path;
++    if (!path.empty()) {
++      file_.open(path, std::ios::binary | std::ios::app);
++      recording_ = file_.is_open();
++      Write("=== start\n");
++    }
++  }
++
++  void Add(Part part, Clock::duration time) {
++    current_.parts[static_cast<size_t>(part)] += Millis(time);
++  }
++  void CountDraw() { ++current_.draws; }
++  void CountTextureLoad() { ++current_.texture_loads; }
++  /** A texture was made, or thrown out of the cache. The first few are listed by name. */
++  template <typename... Args>
++  void CountTexture(bool is_new, std::format_string<Args...> format, Args&&... args) {
++    if (!recording_) {
++      return;
++    }
++    ++(is_new ? current_.textures_made : current_.textures_dropped);
++    ++(is_new ? status_textures_made_ : status_textures_dropped_);
++    if (current_.textures_made + current_.textures_dropped <= kMaxNamedTextures) {
++      current_.texture_names += is_new ? ", made " : ", dropped ";
++      current_.texture_names += std::format(format, std::forward<Args>(args)...);
++    }
++  }
++
++  /** Measures the time until it goes out of scope. */
++  class Scope {
++   public:
++    Scope(FrameSpikeLog& log, Part part) : log_(log.recording_ ? &log : nullptr), part_(part) {
++      if (log_) {
++        start_ = Clock::now();
++      }
++    }
++    ~Scope() {
++      if (log_) {
++        log_->Add(part_, Clock::now() - start_);
++      }
++    }
++    Scope(const Scope&) = delete;
++    Scope& operator=(const Scope&) = delete;
++
++   private:
++    FrameSpikeLog* log_;
++    Part part_;
++    Clock::time_point start_;
++  };
++
++  /** Called after a frame is presented. `time_of_day` is for finding the moment in other logs. */
++  void EndFrame(u64 number, const System& system, const std::string& time_of_day) {
++    if (!recording_) {
++      return;
++    }
++    const Clock::time_point now = Clock::now();
++    if (has_previous_) {
++      current_.number = number;
++      current_.total = Millis(now - previous_);
++      current_.system = system;
++      current_.time_of_day = time_of_day;
++      frames_.push_back(std::move(current_));
++      if (frames_.size() > kNeighbors + kDelay) {
++        Check(frames_.size() - 1 - kDelay);
++      }
++      if (frames_.size() > kNeighbors + kDelay + 1) {
++        frames_.pop_front();
++      }
++    }
++    current_ = {};
++    previous_ = now;
++    has_previous_ = true;
++  }
++
++  /** The time from the first to the last command of a frame on the graphics card. */
++  void SetGpuTime(u64 number, f32 millis) {
++    for (Frame& frame : frames_) {
++      if (frame.number == number) {
++        frame.gpu = millis;
++      }
++    }
++  }
++
++  void Mark(const std::string& text) {
++    if (recording_) {
++      Write("--- " + text + "\n");
++    }
++  }
++
++ private:
++  struct Frame {
++    u64 number = 0;
++    f32 total = 0.0f;
++    std::array<f32, static_cast<size_t>(Part::kCount)> parts{};
++    f32 gpu = -1.0f;
++    u32 draws = 0;
++    u32 texture_loads = 0;
++    u32 textures_made = 0;
++    u32 textures_dropped = 0;
++    std::string texture_names;
++    System system;
++    std::string time_of_day;
++  };
++
++  static f32 Millis(Clock::duration time) {
++    return std::chrono::duration<f32, std::milli>(time).count();
++  }
++
++  static f32 Median(std::vector<f32> values) {
++    if (values.empty()) {
++      return 0.0f;
++    }
++    const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
++    std::nth_element(values.begin(), middle, values.end());
++    return *middle;
++  }
++
++  static std::string Describe(const Frame& frame) {
++    const auto part = [&](Part index) { return frame.parts[static_cast<size_t>(index)]; };
++    f32 other = frame.total;
++    for (const f32 value : frame.parts) {
++      other -= value;
++    }
++    const System& system = frame.system;
++    return std::format(
++        "frame {} at {}: {:.1f} ms = game {:.1f} + memory {:.1f} + gpu {:.1f} + display {:.1f} + "
++        "pipelines {:.1f} + textures {:.1f} + other {:.1f}; gpu span {:.1f}; {} draws; timer late "
++        "{:.1f}; thread ran {:.0f}%; cpu {:.0f}% others {:.0f}%; {} faults; vram {}/{} MB; "
++        "textures {} MB, {} loaded, {} made, {} dropped{}\n",
++        frame.number, frame.time_of_day, frame.total, part(Part::kCommands), part(Part::kMemory),
++        part(Part::kGpu), part(Part::kPresent), part(Part::kPipelines), part(Part::kTextures),
++        other, frame.gpu, frame.draws, system.timer_late_ms, system.thread_running * 100.0f,
++        system.cpu_title * 100.0f, system.cpu_others * 100.0f, system.page_faults,
++        system.video_memory_mb, system.video_memory_budget_mb, system.textures_mb,
++        frame.texture_loads, frame.textures_made, frame.textures_dropped, frame.texture_names);
++  }
++
++  void Check(size_t index) {
++    const Frame& frame = frames_[index];
++    const f32 usual = Median({usual_.begin(), usual_.end()});
++    const bool is_spike =
++        usual_.size() == kUsualFrames && frame.total > usual * 1.25f && frame.total > usual + 2.0f;
++    status_.push_back(frame.total);
++    status_millis_ += frame.total;
++    if (is_spike) {
++      ++status_spikes_;
++      // Neighbors are written once when spikes are close to each other.
++      if (++spike_count_ <= kMaxSpikes) {
++        std::string text = std::format("spike: usual {:.1f} ms\n", usual);
++        for (size_t i = index - std::min(index, kNeighbors);
++             i <= std::min(index + kNeighbors, frames_.size() - 1); ++i) {
++          if (frames_[i].number > last_written_) {
++            text += (i == index ? "  > " : "    ") + Describe(frames_[i]);
++            last_written_ = frames_[i].number;
++          } else if (i == index) {
++            text += std::format("  > frame {} above, {:.1f} ms\n", frame.number, frame.total);
++          }
++        }
++        Write(text);
++      }
++    }
++    usual_.push_back(frame.total);
++    if (usual_.size() > kUsualFrames) {
++      usual_.pop_front();
++    }
++    if (status_millis_ >= kStatusMillis) {
++      std::sort(status_.begin(), status_.end());
++      const auto at = [&](f32 share) {
++        return status_[static_cast<size_t>(share * static_cast<f32>(status_.size() - 1))];
++      };
++      Write(std::format("status at {}: {} frames, median {:.1f}, 99% {:.1f}, 99.9% {:.1f}, longest "
++                        "{:.1f} ms, {} spikes, {} textures made, {} dropped; a usual frame: ",
++                        frame.time_of_day, status_.size(), at(0.5f), at(0.99f), at(0.999f),
++                        status_.back(), status_spikes_, status_textures_made_,
++                        status_textures_dropped_) +
++            Describe(frame));
++      status_.clear();
++      status_millis_ = 0.0f;
++      status_spikes_ = 0;
++      status_textures_made_ = 0;
++      status_textures_dropped_ = 0;
++    }
++  }
++
++  void Write(const std::string& text) { file_ << text << std::flush; }
++
++  bool recording_ = false;
++  bool has_previous_ = false;
++  std::string path_;
++  std::ofstream file_;
++  Clock::time_point previous_;
++  Frame current_;
++  std::deque<Frame> frames_;
++  std::deque<f32> usual_;
++  std::vector<f32> status_;
++  f32 status_millis_ = 0.0f;
++  u32 status_spikes_ = 0;
++  u32 status_textures_made_ = 0;
++  u32 status_textures_dropped_ = 0;
++  u32 spike_count_ = 0;
++  u64 last_written_ = 0;
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index 4114934..78e8aa6 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -71,6 +71,8 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+                                            u32& host_quarters_y_out);
+   const XenosSettings& GetXenosSettings() const { return settings_; }
+   u32 GetDrawResolutionScaleX() const { return draw_resolution_scale_x_; }
++  /** Host memory of all textures in bytes, scaled ones included. */
++  u64 GetTexturesTotalHostMemoryUsage() const { return textures_total_host_memory_usage_; }
+   u32 GetDrawResolutionScaleY() const { return draw_resolution_scale_y_; }
+   bool IsDrawResolutionScaled() const {
+     return draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1;
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index f05e15b..2fdd28d 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -160,6 +160,9 @@ class XenosSettings : public SettingOwner {
+       std::string, frame_capture, "",
+       "Direct3D 12: every few seconds, write the registers and resolved images of one frame "
+       "to a file that starts with this path, for offline analysis");
++  REX_SETTING(std::string, frame_spike_log, "",
++              "Direct3D 12: append the frames that take much longer than usual to this file, with "
++              "what the renderer waited for and what the system did");
+   REX_SETTING(bool, render_target_diagnostics, false,
+               "Log each distinct render target, EDRAM ownership change, binding with its viewport "
+               "and scissor, and resolve once, up to a fixed number of each, for diagnosing "

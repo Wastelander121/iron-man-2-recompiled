@@ -1,0 +1,22 @@
+Give the texture cache room for the images of the title at a scaled draw resolution.
+
+The limits of the texture cache grow with the draw resolution scale by the memory the title's render targets need at 1x,
+which was set to 24 MB. This title samples 93 MB of them: four G-buffers, the scene with and without mips, depth, the
+shadow maps and two 1024x4096 atlases. At 3x they take 838 MB, above the soft limit of 576 MB and close to the hard limit
+of 960 MB, so textures of the title were dropped and loaded again all the time, which took some milliseconds each time.
+
+The amount is 96 MB now. The limits at 1x stay the same.
+
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 2fdd28d..baedad1 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -67,7 +67,7 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, execute_unclipped_draw_vs_on_cpu_for_psi_render_backend, true,
+               "Execute the unclipped draw vertex shader on the CPU for the pixel shader interlock "
+               "render backend");
+-  REX_SETTING(i32, texture_cache_memory_limit_render_to_texture, 24,
++  REX_SETTING(i32, texture_cache_memory_limit_render_to_texture, 96,
+               "Texture cache memory limit for render to texture (MB)", Range{1, 256},
+               kRequiresRestart);
+   REX_SETTING(i32, texture_cache_memory_limit_soft, 384, "Soft texture cache memory limit (MB)",

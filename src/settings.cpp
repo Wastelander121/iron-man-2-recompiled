@@ -64,6 +64,7 @@ std::vector<std::string> GameSettingKeys() {
       "swap_post_effect",
       "native_2x_msaa",
       "anisotropic_override",
+      "shadow_resolution",
       "iron_man_2_show_fps",
       "iron_man_2_show_render_resolution",
       "iron_man_2_show_frame_counter",
@@ -674,6 +675,8 @@ void LogStartupDiagnostics(const GameSettings& settings, const MonitorInfo& disp
   diagnostics.launcher_graphics.multisampling = MsaaLauncherText(render_target_path, native_2x_msaa);
   diagnostics.launcher_graphics.texture_filtering =
       TextureFilteringName(settings.Get("anisotropic_override", "3"));
+  const std::string shadow_resolution = settings.Get("shadow_resolution", "1");
+  diagnostics.launcher_graphics.shadow_resolution = shadow_resolution == "1" ? "Original" : shadow_resolution + "x";
 
   diagnostics.system.os = OsDescription();
   diagnostics.system.cpu = CpuDescription();

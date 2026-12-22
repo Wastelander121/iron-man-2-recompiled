@@ -81,7 +81,8 @@ std::vector<std::string> FormatStartupDiagnostics(const StartupDiagnostics& diag
                   " | Render resolution=" + diagnostics.launcher_graphics.render_resolution +
                   " | Anti-aliasing=" + diagnostics.launcher_graphics.anti_aliasing +
                   " | Multisampling=" + diagnostics.launcher_graphics.multisampling +
-                  " | Texture filtering=" + diagnostics.launcher_graphics.texture_filtering);
+                  " | Texture filtering=" + diagnostics.launcher_graphics.texture_filtering +
+                  " | Shadow resolution=" + diagnostics.launcher_graphics.shadow_resolution);
   lines.push_back("Runtime OS: " + diagnostics.system.os);
   lines.push_back("Runtime CPU: " + diagnostics.system.cpu +
                   " | logical processors=" + std::to_string(diagnostics.system.logical_processors));

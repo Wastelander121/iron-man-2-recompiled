@@ -36,6 +36,20 @@ The game adapts its exposure to a small copy of the scene that it reads on the C
 
 The shadow maps of the game hold signed values, which the runtime lost when it copied them, so nothing cast a shadow. They are copied without a conversion now (patch `0243`, Direct3D 12 and Vulkan).
 
+Shadow maps are drawn at 1024x1024 times the render resolution, then blurred over a fixed width that hides the added detail. **Shadow resolution** in the launcher (`gpu.xenos.shadow_resolution`, 1, 2 or 4) narrows the blur (patches `0244` to `0246`). The render resolution limits it: 4x at a render resolution of 3x gives 3x, and at 1x it has no effect. The number of texture reads stays the same.
+
+`frame-spike-log.bat` starts the game with `gpu.xenos.frame_spike_log`, which records whether a slow frame waited for the game, the graphics card, the display or the system (patch `0248`). When the graphics card is the cause, the log of the game lists what it spent the time on (patch `0252`).
+
+The limits of the texture cache grow with the render resolution by 96 MB for each multiple of the original picture (patch `0249`), as the images of the game itself take 838 MB at 3x.
+
+On Direct3D 12 the textures of the game are placed in heaps of 64 MB (patch `0250`), because giving each its own memory took the driver half a millisecond and made frames uneven while the game streamed textures. `--gpu.d3d12.texture_heap_pool=false` restores that for a comparison.
+
+On Direct3D 12 the shadow maps are copied straight into the textures that use them, without a detour through the emulated memory (patch `0251`). `--gpu.xenos.shadow_map_speedup=false` restores the detour for a comparison.
+
+On Direct3D 12 the shaders of fire, smoke and other effects are built for the kind of their textures instead of checking it in every pixel (patch `0253`). The picture is the same. `--gpu.xenos.specialized_effect_shaders=false` restores the checks for a comparison.
+
+The scene buffers, which the title copies in three bands, also go straight into their textures on Direct3D 12 (patch `0254`). `--gpu.xenos.resolve_copy_bands=false` restores the detour for a comparison.
+
 `--gpu.xenos.frame_capture=<path>` writes the registers and resolved images of one frame every six seconds to files, for analysis (patch `0242`, Direct3D 12).
 
 The runtime keeps the internal render scale and spatial upscaling patches (`0178` to `0180`, `0201` to `0204`) at their defaults: the port does not set them, and saved values from earlier versions are removed from the settings file.

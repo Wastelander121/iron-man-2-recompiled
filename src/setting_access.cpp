@@ -54,6 +54,7 @@ constexpr auto kAliases = std::to_array<SettingAlias>({
     {"present_letterbox", "gpu.xenos.present_letterbox"},
     {"swap_post_effect", "gpu.xenos.swap_post_effect"},
     {"native_2x_msaa", "gpu.xenos.native_2x_msaa"},
+    {"shadow_resolution", "gpu.xenos.shadow_resolution"},
     {"draw_resolution_scale_x", "gpu.resolution_scale_x"},
     {"draw_resolution_scale_y", "gpu.resolution_scale_y"},
     {"present_safe_area_x", "gpu.xenos.present_safe_area_x"},

@@ -175,19 +175,20 @@ void TestConfiguration() {
   const std::string pt = ReadText(repo / "src/localization/pt_br_ui_text.cpp");
   EXPECT(!settings.empty() && !pages.empty() && !pt.empty());
 
-  // The Graphics page holds exactly five rows, in this order.
+  // The Graphics page holds exactly six rows, in this order.
   const size_t begin = pages.find("void DrawGraphicsPage(");
   const size_t end = pages.find("void DrawGameplayPage(");
   EXPECT(begin != std::string::npos && end != std::string::npos && begin < end);
   const std::string page = pages.substr(begin, end - begin);
   size_t previous = 0;
   for (const char* row : {"GraphicsCardRow(ui", "RenderResolutionRow(ui", "ui.Choice(\"Anti-aliasing\"",
-                          "ui.Row(\"Multisampling\"", "ui.Choice(\"Texture filtering\""}) {
+                          "ui.Row(\"Multisampling\"", "ui.Choice(\"Texture filtering\"",
+                          "ui.Choice(\"Shadow resolution\""}) {
     const size_t at = page.find(row);
     EXPECT(at != std::string::npos && at > previous);
     previous = at;
   }
-  EXPECT(Count(page, "ui.Choice(") == 2 && Count(page, "ui.Row(") == 1 && Count(page, "ui.Info(") == 1);
+  EXPECT(Count(page, "ui.Choice(") == 3 && Count(page, "ui.Row(") == 1 && Count(page, "ui.Info(") == 1);
   EXPECT(Has(page, "!HostRenderTargetsUsed(render_target_path)"));
   EXPECT(Has(page, "ui.Info(\"Multisampling\", \"Fixed: the pixel shader render target path sets the samples\");"));
   for (const char* widget : {"ui.Combo(", "ui.Toggle(", "ui.Section(", "ImGui::"}) {
@@ -208,6 +209,8 @@ void TestConfiguration() {
     previous = at;
   }
 
+  EXPECT(Has(page, "\"shadow_resolution\", \"1\", {{\"1\", \"Original\"}, {\"2\", \"2\\xC3\\x97\"}, {\"4\", \"4\\xC3\\x97\"}}"));
+
   // Nothing offers, stores, applies or logs a removed option; only the migration still names the old keys.
   for (const char* file : {"src/launcher_pages.cpp", "src/launcher.cpp", "src/launcher_host.cpp", "src/app_settings.h",
                            "src/settings.cpp", "src/settings.h", "src/setting_access.cpp", "src/window_settings.h",
@@ -227,11 +230,11 @@ void TestConfiguration() {
 
   // The kept options are saved and applied; only the graphics card needs a new window.
   EXPECT(Has(settings, "\"resolution_scale\",\n      \"swap_post_effect\",\n      \"native_2x_msaa\",\n      "
-                       "\"anisotropic_override\","));
+                       "\"anisotropic_override\",\n      \"shadow_resolution\","));
   EXPECT(Has(settings, "if (key == \"native_2x_msaa\" && !host_render_targets)"));
   const std::vector<std::string> window_keys = WindowSettingKeys();
   EXPECT(IsWindowSetting(window_keys, "iron_man_2_graphics_adapter"));
-  for (const char* key : {"resolution_scale", "swap_post_effect", "native_2x_msaa", "anisotropic_override"}) {
+  for (const char* key : {"resolution_scale", "swap_post_effect", "native_2x_msaa", "anisotropic_override", "shadow_resolution"}) {
     EXPECT(!IsWindowSetting(window_keys, key));
   }
   EXPECT(std::set<std::string>(window_keys.begin(), window_keys.end()).size() == window_keys.size());
@@ -254,7 +257,7 @@ void TestConfiguration() {
   }
 
   // Every row has its Portuguese text.
-  for (const char* text : {"Graphics card", "Render resolution", "Anti-aliasing", "Multisampling", "Texture filtering",
+  for (const char* text : {"Graphics card", "Render resolution", "Anti-aliasing", "Multisampling", "Texture filtering", "Shadow resolution",
                            "2\xC3\x97 MSAA", "4\xC3\x97 MSAA (Compatibility)",
                            "Use 2\xC3\x97 MSAA for best performance. Try 4\xC3\x97 only if you see graphics problems "
                            "with 2\xC3\x97.",

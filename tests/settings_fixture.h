@@ -58,6 +58,7 @@ class SdkStandIn {
         vulkan_device_(&vulkan_, "device", -1, "Physical device index", rex::Range{-1, 15}),
         user_language_(&kernel_, "user_language", 1u, "XLanguage ID", rex::Range{0u, 14u}),
         anisotropic_(&gpu_, "anisotropic_override", 3, "Anisotropic filtering", rex::Range{-1, 5}),
+        shadow_resolution_(&xenos_, "shadow_resolution", 1, "Shadow resolution", rex::Range{1, 4}),
         native_2x_msaa_(&xenos_, "native_2x_msaa", true, "Native 2x MSAA"),
         swap_post_effect_(&xenos_, "swap_post_effect", std::string("none"), "Swap post effect",
                           rex::Allowed("none", "fxaa", "fxaa_extreme")),
@@ -102,7 +103,7 @@ class SdkStandIn {
   rex::Setting<bool> allow_tearing_, allow_immediate_, allow_mailbox_, allow_relaxed_;
   rex::Setting<int> d3d12_adapter_, vulkan_device_;
   rex::Setting<unsigned> user_language_;
-  rex::Setting<int> anisotropic_;
+  rex::Setting<int> anisotropic_, shadow_resolution_;
   rex::Setting<bool> native_2x_msaa_;
   rex::Setting<std::string> swap_post_effect_;
   rex::Setting<std::string> d3d12_path_, vulkan_path_;

@@ -1,0 +1,585 @@
+Copies scene buffers that are resolved in bands straight into their textures.
+
+The title resolves its scene buffers in three bands into memory that its shadow maps used earlier in the frame. Their
+textures were outdated by then, so every band went through an EDRAM dump and a copy to memory, and the whole texture was
+loaded from there. The first band now makes only the rows after it outdated, and the next ones replace them. As before, the
+bands of a texture that is used too early are loaded from the memory.
+
+The memory of a band is written only when something else needs it, like that of whole textures. What is not written yet is
+kept in rows of 32 texels: another resolve drops the rows it replaces, only the ones it writes in part are written first,
+and the others stay. A shadow map was written as a whole before because the scene buffers replace it piece by piece.
+
+gpu.xenos.resolve_copy_bands=false restores the old way for a comparison.
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 94c2e8d..635e592 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -1221,12 +1221,25 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+                 : 0,
+             resolve_info.copy_dest_info.copy_dest_swap ? ", swapped" : "");
+       }
+-      TextureCache::DeferredResolveTexture deferred_texture =
+-          texture_copy_count == 1 && !texture_cache.IsResolveCopyRegion(0) &&
+-                  CanDeferResolveWriteback(texture_copy, texture_cache,
+-                                           texture_cache.GetResolveCopyTexture(0))
+-              ? texture_cache.GetResolveCopyTexture(0)
+-              : nullptr;
++      TextureCache::DeferredResolveTexture deferred_texture = nullptr;
++      if (texture_copy_count == 1) {
++        const TextureCache::DeferredResolveTexture texture = texture_cache.GetResolveCopyTexture(0);
++        if (texture_cache.IsResolveCopyRegion(0)) {
++          writes.source_key = texture_copy_source->GetKey();
++          writes.texture_y = texture_cache.GetResolveCopyOffset(0).y;
++          if (GetXenosSettings().resolve_copy_bands.Get() &&
++              !texture_cache.GetResolveCopyOffset(0).x && CanDeferResolveWriteback() &&
++              texture_cache.TextureCoversResolveBand(texture, writes.texture_y, texture_copy.width,
++                                                     texture_copy.height) &&
++              CanSplitDeferredResolve(writes)) {
++            deferred_texture = texture;
++          }
++        } else if (CanDeferResolveWriteback() &&
++                   texture_cache.TextureCoversResolve(texture, texture_copy.width,
++                                                      texture_copy.height)) {
++          deferred_texture = texture;
++        }
++      }
+ 
+       if (deferred_texture) {
+         copied = true;
+@@ -5156,7 +5169,49 @@ bool D3D12RenderTargetCache::DispatchResolveCopy(D3D12SharedMemory* shared_memor
+   return true;
+ }
+ 
+-bool D3D12RenderTargetCache::MaterializeDeferredResolve(const DeferredResolve& resolve) {
++bool D3D12RenderTargetCache::CanSplitDeferredResolve(const DeferredResolve& resolve) const {
++  // The rows go through the EDRAM buffer at the tiles they would have if the texture was in it.
++  return resolve.rows.row_bytes &&
++         resolve.copy_shader == draw_state::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA &&
++         !(resolve.texture_y % xenos::kTextureTileWidthHeight) &&
++         resolve.source_key.GetPitchTiles() == resolve.dump_pitch &&
++         rex::RoundUpPow2(resolve.texture_y + resolve.height, xenos::kTextureTileWidthHeight) /
++                 xenos::kEDRAMTileHeightSamples * resolve.dump_pitch <=
++             xenos::kEDRAMTileCount;
++}
++
++bool D3D12RenderTargetCache::MaterializeDeferredResolve(const DeferredResolve& deferred_resolve) {
++  DeferredResolve resolve = deferred_resolve;
++  u32 source_base_tiles = resolve.source_key.base_tiles;
++  const u32 all_rows_end = rex::RoundUpPow2(resolve.height, xenos::kTextureTileWidthHeight) >>
++                           xenos::kTextureTileWidthHeightLog2;
++  if (resolve.rows.row_bytes &&
++      (resolve.texture_y || resolve.rows.first || resolve.rows.end != all_rows_end)) {
++    const u32 first_y = resolve.rows.first << xenos::kTextureTileWidthHeightLog2;
++    const u32 height =
++        std::min(resolve.rows.end << xenos::kTextureTileWidthHeightLog2, resolve.height) - first_y;
++    const u32 skipped_bytes = resolve.rows.first * resolve.rows.row_bytes;
++    source_base_tiles = 0;
++    resolve.dump_base =
++        (resolve.texture_y + first_y) / xenos::kEDRAMTileHeightSamples * resolve.dump_pitch;
++    resolve.dump_rows =
++        (height + (xenos::kEDRAMTileHeightSamples - 1)) / xenos::kEDRAMTileHeightSamples;
++    resolve.dest_base += skipped_bytes;
++    resolve.extent_start += skipped_bytes;
++    resolve.extent_length =
++        std::min(resolve.extent_length - skipped_bytes,
++                 (resolve.rows.end - resolve.rows.first) * resolve.rows.row_bytes);
++    resolve.copy_constants.dest_base = resolve.dest_base;
++    draw_state::ResolveEDRAMLayout& edram_info = resolve.copy_constants.dest_relative.edram_info;
++    edram_info.base_tiles = resolve.dump_base;
++    // The gap is already filled in the texture.
++    edram_info.fill_half_pixel_offset = 0;
++    const u32 group_size_y_log2 =
++        draw_state::kResolveCopyShaderInfo[static_cast<size_t>(resolve.copy_shader)]
++            .group_size_y_log2;
++    resolve.group_count_y =
++        (height * GetDrawResolutionScaleY() + ((1 << group_size_y_log2) - 1)) >> group_size_y_log2;
++  }
+   auto& texture_cache = static_cast<D3D12TextureCache&>(deferred_resolve_texture_cache());
+   const gpu::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
+@@ -5213,8 +5268,12 @@ bool D3D12RenderTargetCache::MaterializeDeferredResolve(const DeferredResolve& r
+   u32 dispatch_count =
+       rectangle.GetDispatches(resolve.dump_pitch, resolve.dump_row_length_used, dispatches);
+   DumpOffsets offsets;
+-  offsets.source_base_tiles = resolve.source_key.base_tiles;
+-  command_processor_.MarkGpuPass(GpuPassTimer::Kind::kDump);
++  offsets.source_base_tiles = source_base_tiles;
++  if (command_processor_.IsTimingGpuPasses()) {
++    command_processor_.MarkGpuPass(
++        GpuPassTimer::Kind::kDump, "deferred resolve",
++        std::format("{:08X}+{:X}", resolve.extent_start, resolve.extent_length));
++  }
+   for (u32 i = 0; i < dispatch_count; ++i) {
+     const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
+     offsets.dispatch_first_tile = resolve.dump_base + dispatch.offset;
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index a1f4d5b..31c3696 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -756,6 +756,7 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+ 
+   bool DispatchResolveCopy(D3D12SharedMemory* shared_memory, D3D12TextureCache& texture_cache,
+                            const DeferredResolve& writes);
++  bool CanSplitDeferredResolve(const DeferredResolve& resolve) const override;
+   bool MaterializeDeferredResolve(const DeferredResolve& resolve) override;
+ 
+   bool use_stencil_reference_output_ = false;
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index a6b8b35..3781694 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1343,6 +1343,7 @@ u32 D3D12TextureCache::PrepareResolveTextureCopies(const draw_state::ResolveText
+         static_cast<D3D12Texture*>(found[i])->GetResourceState() !=
+             D3D12_RESOURCE_STATE_COPY_DEST) {
+       resolve_copy_offsets_[resolve_copy_texture_count_] = {};
++      resolve_copy_bands_[resolve_copy_texture_count_] = ResolveBand::kNone;
+       resolve_copy_textures_[resolve_copy_texture_count_++] = found[i];
+     }
+   }
+@@ -1360,6 +1361,7 @@ u32 D3D12TextureCache::PrepareResolveTextureCopies(const draw_state::ResolveText
+     } else if (static_cast<D3D12Texture*>(regions[i].texture)->GetResourceState() !=
+                D3D12_RESOURCE_STATE_COPY_DEST) {
+       resolve_copy_offsets_[resolve_copy_texture_count_] = regions[i].offset;
++      resolve_copy_bands_[resolve_copy_texture_count_] = regions[i].band;
+       resolve_copy_textures_[resolve_copy_texture_count_++] = regions[i].texture;
+     }
+   }
+@@ -1369,7 +1371,13 @@ u32 D3D12TextureCache::PrepareResolveTextureCopies(const draw_state::ResolveText
+ u32 D3D12TextureCache::RemoveOutdatedResolveCopyRegions() {
+   u32 count = resolve_copy_whole_texture_count_;
+   for (u32 i = count; i < resolve_copy_texture_count_; ++i) {
+-    if (!resolve_copy_textures_[i]->GetOutdatedMask()) {
++    const ResolveBand band = resolve_copy_bands_[i];
++    // Nothing of a texture stays that gets its first band.
++    const u32 allowed_mask = band == ResolveBand::kFirst  ? UINT32_MAX
++                             : band == ResolveBand::kNext ? Texture::kOutdatedBitRegions
++                                                          : 0;
++    if (!(resolve_copy_textures_[i]->GetOutdatedMask() & ~allowed_mask)) {
++      resolve_copy_bands_[count] = band;
+       resolve_copy_offsets_[count] = resolve_copy_offsets_[i];
+       resolve_copy_textures_[count++] = resolve_copy_textures_[i];
+     }
+@@ -1582,6 +1590,9 @@ void D3D12TextureCache::PerformResolveTextureCopies(const draw_state::ResolveTex
+           offset.y * GetDrawResolutionScaleY() + region.dest_y, 0, &location_source, &box);
+     }
+     EndResolveCopyIntoTexture(texture, copy.red_blue_swapped);
++    if (resolve_copy_bands_[i] != ResolveBand::kNone) {
++      EndResolveCopyOfBand(texture, offset.y + copy.height);
++    }
+     if (IsResolveCopyRegion(i)) {
+       // The next resolve may change the same texture, and copies to it must stay in order.
+       command_processor_.PushTransitionBarrier(
+diff --git a/src/gpu/xenos/d3d12/texture_cache.h b/src/gpu/xenos/d3d12/texture_cache.h
+index f65ae31..f83db73 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.h
++++ b/src/gpu/xenos/d3d12/texture_cache.h
+@@ -228,6 +228,10 @@ class D3D12TextureCache final : public TextureCache {
+   }
+   /** Whether the resolve changes only a part of the texture. */
+   bool IsResolveCopyRegion(u32 index) const { return index >= resolve_copy_whole_texture_count_; }
++  /** Where the resolve is in the texture. */
++  const draw_state::ResolveTextureCopyOffset& GetResolveCopyOffset(u32 index) const {
++    return resolve_copy_offsets_[index];
++  }
+   /** The number of textures with a part that will be loaded from the memory of the resolve. */
+   u32 GetResolveLoadRegionCount() const { return resolve_load_region_count_; }
+   /** Called after the memory of the resolve is marked as written. */
+@@ -508,6 +512,7 @@ class D3D12TextureCache final : public TextureCache {
+   /** The textures replaced as a whole first, then the ones changed in part. */
+   Texture* resolve_copy_textures_[kMaxResolveTextureCopies] = {};
+   draw_state::ResolveTextureCopyOffset resolve_copy_offsets_[kMaxResolveTextureCopies];
++  ResolveBand resolve_copy_bands_[kMaxResolveTextureCopies] = {};
+   u32 resolve_copy_whole_texture_count_ = 0;
+   ResolveRegionTarget resolve_load_regions_[kMaxResolveTextureCopies];
+   u32 resolve_load_region_count_ = 0;
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
+index 728d33e..f576042 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -437,31 +437,71 @@ RenderTargetCache::DeferredResolve RenderTargetCache::GetResolveWrites(
+   writes.group_count_y = group_count_y;
+   resolve_info.GetCopyEDRAMTileSpan(writes.dump_base, writes.dump_row_length_used, writes.dump_rows,
+                                     writes.dump_pitch);
++  writes.height = resolve_info.height_div_8 << xenos::kResolveAlignmentPixelsLog2;
++  const draw_state::ResolveCopyDestCoordinates& dest = resolve_info.copy_dest_coordinate_info;
++  const xenos::FormatInfo& format_info = *xenos::FormatInfo::Get(
++      static_cast<xenos::TextureFormat>(resolve_info.copy_dest_info.copy_dest_format));
++  if (!resolve_info.copy_dest_info.copy_dest_array && format_info.bits_per_pixel == 32 &&
++      dest.pitch_aligned_div_32 && !dest.offset_x_div_8 && !dest.offset_y_div_8 &&
++      !(writes.dest_base & 0xFFF) && writes.extent_start == writes.dest_base) {
++    writes.rows.base = writes.dest_base & 0x1FFFFFFF;
++    writes.rows.row_bytes = dest.pitch_aligned_div_32 << 12;
++    writes.rows.end = rex::RoundUpPow2(writes.height, xenos::kTextureTileWidthHeight) >>
++                      xenos::kTextureTileWidthHeightLog2;
++    if (resolve_info.coordinate_info.width_div_8 << xenos::kResolveAlignmentPixelsLog2 ==
++        dest.pitch_aligned_div_32 << xenos::kTextureTileWidthHeightLog2) {
++      writes.replaced_row_count = writes.height >> xenos::kTextureTileWidthHeightLog2;
++    }
++  }
+   return writes;
+ }
+ 
+-bool RenderTargetCache::CanDeferResolveWriteback(
+-    const draw_state::ResolveTextureCopy& copy, const TextureCache& texture_cache,
+-    TextureCache::DeferredResolveTexture texture) const {
++bool RenderTargetCache::CanDeferResolveWriteback() const {
+   return settings_.resolve_defer_writeback.Get() && resolve_writeback_deferral_allowed_ &&
+-         IsDrawResolutionScaled() && !AreHostRenderTargetsReduced() &&
+-         texture_cache.TextureCoversResolve(texture, copy.width, copy.height);
++         IsDrawResolutionScaled() && !AreHostRenderTargetsReduced();
++}
++
++void RenderTargetCache::ReleaseDeferredResolveTexture(
++    TextureCache::DeferredResolveTexture texture) {
++  if (std::none_of(deferred_resolves_.begin(), deferred_resolves_.end(),
++                   [texture](const DeferredResolve& other) { return other.texture == texture; })) {
++    deferred_resolve_texture_cache_->SetHoldsDeferredResolve(texture, false);
++  }
+ }
+ 
+ void RenderTargetCache::PrepareResolveDestination(const DeferredResolve& writes) {
+   for (size_t i = 0; i < deferred_resolves_.size();) {
+     DeferredResolve resolve = deferred_resolves_[i];
+-    if (!GuestRangesOverlap(resolve.extent_start, resolve.extent_length, writes.extent_start,
++    if (!GuestRangesOverlap(resolve.GetStart(), resolve.GetLength(), writes.extent_start,
+                             writes.extent_length)) {
+       ++i;
+       continue;
+     }
+     deferred_resolves_[i] = deferred_resolves_.back();
+     deferred_resolves_.pop_back();
+-    deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
++    ReleaseDeferredResolveTexture(resolve.texture);
+     if (resolve.WritesSameAs(writes)) {
+       continue;
+     }
++    if (settings_.resolve_copy_bands.Get() && resolve.rows.row_bytes &&
++        CanSplitDeferredResolve(resolve)) {
++      const RemainingResolveRows remaining = GetRemainingResolveRows(
++          resolve.rows, writes.extent_start & 0x1FFFFFFF, writes.extent_length, writes.rows.base,
++          writes.replaced_row_count * writes.rows.row_bytes);
++      DeferredResolve part = resolve;
++      for (u32 j = 0; j < remaining.write_now_count; ++j) {
++        part.rows = remaining.write_now[j];
++        if (!MaterializeDeferredResolve(part)) {
++          REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
++        }
++      }
++      for (u32 j = 0; j < remaining.keep_count; ++j) {
++        part.rows = remaining.keep[j];
++        deferred_resolve_texture_cache_->SetHoldsDeferredResolve(part.texture, true);
++        deferred_resolves_.push_back(part);
++      }
++      continue;
++    }
+     if (!MaterializeDeferredResolve(resolve)) {
+       REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
+     }
+@@ -479,13 +519,13 @@ void RenderTargetCache::AddDeferredResolve(const DeferredResolve& resolve,
+ void RenderTargetCache::MaterializeDeferredResolves(u32 start, u32 length) {
+   for (size_t i = 0; i < deferred_resolves_.size();) {
+     DeferredResolve resolve = deferred_resolves_[i];
+-    if (!GuestRangesOverlap(resolve.extent_start, resolve.extent_length, start, length)) {
++    if (!GuestRangesOverlap(resolve.GetStart(), resolve.GetLength(), start, length)) {
+       ++i;
+       continue;
+     }
+     deferred_resolves_[i] = deferred_resolves_.back();
+     deferred_resolves_.pop_back();
+-    deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
++    ReleaseDeferredResolveTexture(resolve.texture);
+     if (!MaterializeDeferredResolve(resolve)) {
+       REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
+     }
+@@ -502,7 +542,7 @@ void RenderTargetCache::MaterializeStaleDeferredResolves() {
+     }
+     deferred_resolves_[i] = deferred_resolves_.back();
+     deferred_resolves_.pop_back();
+-    deferred_resolve_texture_cache_->SetHoldsDeferredResolve(resolve.texture, false);
++    ReleaseDeferredResolveTexture(resolve.texture);
+     if (!MaterializeDeferredResolve(resolve)) {
+       REXGPU_ERROR("RenderTargetCache: Failed to write the memory of a deferred resolve");
+     }
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.h b/src/gpu/xenos/pipeline/render_target/cache.h
+index d229570..88dceb3 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -548,6 +548,18 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+     RenderTargetKey source_key;
+     TextureCache::DeferredResolveTexture texture;
+     u64 frame;
++    /** What is not written yet. Without a row size, all of the resolve. */
++    ResolveRows rows;
++    /** In guest pixels. */
++    u32 height;
++    /** The rows where the resolve writes every byte. */
++    u32 replaced_row_count;
++    /** First row of the resolve in the texture, in guest texels. */
++    u32 texture_y;
++
++    /** The memory that is not written yet. */
++    u32 GetStart() const { return rows.row_bytes ? rows.GetStart() : extent_start; }
++    u32 GetLength() const { return rows.row_bytes ? rows.GetLength() : extent_length; }
+ 
+     bool WritesSameAs(const DeferredResolve& other) const {
+       return extent_start == other.extent_start && extent_length == other.extent_length &&
+@@ -560,11 +572,13 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+                                           draw_state::ResolveCopyShaderIndex copy_shader,
+                                           const draw_state::ResolveCopyShaderConstants& constants,
+                                           u32 group_count_x, u32 group_count_y);
+-  bool CanDeferResolveWriteback(const draw_state::ResolveTextureCopy& copy,
+-                                const TextureCache& texture_cache,
+-                                TextureCache::DeferredResolveTexture texture) const;
++  bool CanDeferResolveWriteback() const;
+   void PrepareResolveDestination(const DeferredResolve& writes);
+   void AddDeferredResolve(const DeferredResolve& resolve, TextureCache& texture_cache);
++  /** Tells the texture when it does not have to be kept for a deferred resolve anymore. */
++  void ReleaseDeferredResolveTexture(TextureCache::DeferredResolveTexture texture);
++  /** Whether MaterializeDeferredResolve can write only some rows of the deferred resolve. */
++  virtual bool CanSplitDeferredResolve(const DeferredResolve&) const { return false; }
+   virtual bool MaterializeDeferredResolve(const DeferredResolve&) { return false; }
+   TextureCache& deferred_resolve_texture_cache() const { return *deferred_resolve_texture_cache_; }
+ 
+diff --git a/src/gpu/xenos/pipeline/render_target/deferred_rows.h b/src/gpu/xenos/pipeline/render_target/deferred_rows.h
+new file mode 100644
+index 0000000..3d16f1a
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/render_target/deferred_rows.h
+@@ -0,0 +1,118 @@
++#pragma once
++
++#include <algorithm>
++
++#include <rex/types.h>
++
++namespace rex::gpu {
++
++/**
++ * Memory of a tiled 2D texture that a resolve writes, in rows of 32 texels. Every row is
++ * contiguous, and the rows follow each other.
++ */
++struct ResolveRows {
++  /** Physical address of row 0. */
++  u32 base = 0;
++  /** 0 if the memory can't be split into rows. */
++  u32 row_bytes = 0;
++  u32 first = 0;
++  u32 end = 0;
++
++  u32 GetStart() const { return base + first * row_bytes; }
++  u32 GetLength() const { return (end - first) * row_bytes; }
++
++  bool operator==(const ResolveRows&) const = default;
++};
++
++/** What another write to the memory leaves of rows that are not written yet. */
++struct RemainingResolveRows {
++  /** Not touched by the write. */
++  ResolveRows keep[2];
++  u32 keep_count = 0;
++  /** Only written in part, so they must be written before. All other rows are replaced. */
++  ResolveRows write_now[2];
++  u32 write_now_count = 0;
++};
++
++/**
++ * @param rows The rows that are not written yet.
++ * @param write_start Physical address of the memory that may be written.
++ * @param write_length Its length in bytes.
++ * @param replaced_start Physical address of the part of it where every byte is written.
++ * @param replaced_length Its length in bytes, may be 0.
++ */
++inline RemainingResolveRows GetRemainingResolveRows(const ResolveRows& rows, u32 write_start,
++                                                    u32 write_length, u32 replaced_start,
++                                                    u32 replaced_length) {
++  RemainingResolveRows result;
++  const auto add = [&rows](ResolveRows* list, u32& count, u32 first, u32 end) {
++    if (first >= end) {
++      return;
++    }
++    if (count && list[count - 1].end == first) {
++      list[count - 1].end = end;
++    } else {
++      list[count++] = {rows.base, rows.row_bytes, first, end};
++    }
++  };
++  const u64 write_end = u64(write_start) + write_length;
++  const u64 replaced_end = u64(replaced_start) + replaced_length;
++  const auto row_at = [&rows](u64 address, bool round_up) {
++    const u64 distance = address > rows.base ? address - rows.base : 0;
++    const u64 row = (distance + (round_up ? rows.row_bytes - 1 : 0)) / rows.row_bytes;
++    return static_cast<u32>(std::clamp<u64>(row, rows.first, rows.end));
++  };
++  if (!write_length) {
++    add(result.keep, result.keep_count, rows.first, rows.end);
++    return result;
++  }
++  const u32 touched_first = row_at(write_start, false);
++  const u32 touched_end = std::max(touched_first, row_at(write_end, true));
++  add(result.keep, result.keep_count, rows.first, touched_first);
++  add(result.keep, result.keep_count, touched_end, rows.end);
++  u32 replaced_row_first = touched_end;
++  u32 replaced_row_end = touched_end;
++  if (replaced_length) {
++    const u32 first = std::clamp(row_at(replaced_start, true), touched_first, touched_end);
++    const u32 end = std::clamp(row_at(replaced_end, false), touched_first, touched_end);
++    if (first < end) {
++      replaced_row_first = first;
++      replaced_row_end = end;
++    }
++  }
++  add(result.write_now, result.write_now_count, touched_first, replaced_row_first);
++  add(result.write_now, result.write_now_count, replaced_row_end, touched_end);
++  return result;
++}
++
++/** How a resolve that is as wide as a texture, but not as high, can be copied into the texture. */
++enum class ResolveBand : u8 {
++  kNone,
++  /** The first rows. The rest of the texture is outdated until other bands replace it. */
++  kFirst,
++  /** The rows after those of the bands before it. */
++  kNext,
++};
++
++/**
++ * @param y First row of the resolve in the texture.
++ * @param height Number of rows of the resolve.
++ * @param texture_height Number of rows of the texture.
++ * @param is_outdated Whether something changed the memory of the whole texture.
++ * @param outdated_y First outdated row if only the last rows are outdated, or the texture height.
++ * @param is_same_order Whether the channels in the texture are in the order of the resolve.
++ */
++constexpr ResolveBand GetResolveBand(u32 y, u32 height, u32 texture_height, bool is_outdated,
++                                     u32 outdated_y, bool is_same_order) {
++  constexpr u32 kRowHeight = 32;
++  if (!height || y >= texture_height || y % kRowHeight ||
++      (height % kRowHeight && y + height < texture_height)) {
++    return ResolveBand::kNone;
++  }
++  if (!y) {
++    return ResolveBand::kFirst;
++  }
++  return !is_outdated && is_same_order && outdated_y == y ? ResolveBand::kNext : ResolveBand::kNone;
++}
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index 1df3e24..fc056bc 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -296,7 +296,9 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
+   }
+ 
+   bool load_base = pending_load.load_base;
+-  if (pending_load.load_regions && !LoadHostTextureRegions(texture)) {
++  // The memory has the other order of the channels, which is the same in all of a texture.
++  if (pending_load.load_regions &&
++      (texture.IsContentRedBlueSwapped() || !LoadHostTextureRegions(texture))) {
+     load_base = true;
+   }
+   if (load_base || pending_load.load_mips) {
+@@ -560,6 +562,27 @@ u32 TextureCache::FindResolveCopyRegionTargets(const draw_state::ResolveTextureC
+       // The whole texture, for FindResolveCopyTargets.
+       continue;
+     }
++    if (settings_.resolve_copy_bands.Get() && !offset.x && key.GetWidth() <= copy.width &&
++        !key.mip_max_level && !texture->GetGuestMipsSize() &&
++        texture->GetGuestLayout().packed_level && !IsSignedVersionSeparateForFormat(key) &&
++        key.GetWidth() * GetDrawResolutionScaleX() > copy.fill_x &&
++        (key.GetHeight() - offset.y) * GetDrawResolutionScaleY() > copy.fill_y &&
++        (texture->GetOutdatedMask() ||
++         texture->IsContentRedBlueSwapped() != copy.red_blue_swapped)) {
++      const std::vector<Texture::Region>& pending = texture->GetPendingRegions();
++      const bool only_last_rows = pending.size() == 1 && !pending[0].x &&
++                                  pending[0].width == key.GetWidth() &&
++                                  pending[0].y + pending[0].height == key.GetHeight();
++      const ResolveBand band = GetResolveBand(
++          offset.y, copy.height, key.GetHeight(),
++          (texture->GetOutdatedMask() & ~Texture::kOutdatedBitRegions) || !only_last_rows,
++          only_last_rows ? pending[0].y : 0,
++          texture->IsContentRedBlueSwapped() == copy.red_blue_swapped);
++      if (band != ResolveBand::kNone) {
++        targets_out[count++] = {texture, offset, false, band};
++        continue;
++      }
++    }
+     // The rest of the texture stays, so it must be loaded.
+     if ((texture->GetOutdatedMask() & ~Texture::kOutdatedBitRegions) ||
+         !texture->GetGuestLayout().packed_level || IsSignedVersionSeparateForFormat(key)) {
+@@ -594,6 +617,15 @@ void TextureCache::EndResolveIntoTextureRegion(Texture& texture, const Texture::
+   texture_became_outdated_.store(true, std::memory_order_release);
+ }
+ 
++void TextureCache::EndResolveCopyOfBand(Texture& texture, u32 end_y) {
++  const TextureKey& key = texture.GetKey();
++  texture.ClearPendingRegions();
++  if (end_y < key.GetHeight()) {
++    texture.AddPendingRegion({0, end_y, key.GetWidth(), key.GetHeight() - end_y});
++    texture_became_outdated_.store(true, std::memory_order_release);
++  }
++}
++
+ void TextureCache::Texture::AddPendingRegion(const Region& region) {
+   // std::find of the MSVC library does not take a trivially comparable type of 16 bytes.
+   if (std::none_of(pending_regions_.begin(), pending_regions_.end(),
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index 78e8aa6..18d60e0 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -26,6 +26,7 @@
+ #include <rex/xenos/texture.h>
+ #include <rex/xenos/register.h>
+ #include "gpu/xenos/draw_state.h"
++#include "gpu/xenos/pipeline/render_target/deferred_rows.h"
+ #include "gpu/xenos/shared_memory.h"
+ #include "gpu/xenos/xenos_settings.h"
+ #include <rex/xenos/fetch.h>
+@@ -113,6 +114,14 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+     return key.GetWidth() == width && key.GetHeight() == height;
+   }
+ 
++  /** Whether the resolve is as wide as the texture and inside it. */
++  bool TextureCoversResolveBand(DeferredResolveTexture texture, u32 y, u32 width,
++                                u32 height) const {
++    const TextureKey& key = static_cast<const Texture*>(texture)->GetKey();
++    return key.GetWidth() == width && !key.depth_or_array_size_minus_1 &&
++           y + height <= key.GetHeight();
++  }
++
+   void TextureFetchConstantWritten(u32 index) { TextureFetchConstantsWritten(index, index); }
+   void TextureFetchConstantsWritten(u32 first_index, u32 last_index) {
+     if (first_index > last_index) {
+@@ -525,6 +534,8 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+      * target are in another order than in the texture, or other regions have to be loaded first.
+      */
+     bool load;
++    /** Other than kNone if the rows after the resolve are outdated once it is copied. */
++    ResolveBand band = ResolveBand::kNone;
+   };
+   /**
+    * Finds loaded textures the resolve changes only a part of.
+@@ -538,6 +549,8 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+                                    ResolveRegionTarget* targets_out, u32 max_targets);
+   /** Marks a part of a texture to be loaded from the memory, with the rest of it still valid. */
+   void EndResolveIntoTextureRegion(Texture& texture, const Texture::Region& region);
++  /** Makes only the rows after a band outdated. */
++  void EndResolveCopyOfBand(Texture& texture, u32 end_y);
+   /** Loads the pending regions of a texture. The whole base level is loaded if this fails. */
+   virtual bool LoadHostTextureRegions(Texture& /*texture*/) { return false; }
+   /** Returns a loaded texture with the same base level that differs only in the mip levels. */
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 630a34f..d88d3f3 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -154,6 +154,9 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, specialized_effect_shaders, true,
+               "Direct3D 12, with resolution scaling: build the shaders of fire, smoke and other "
+               "effects for the kind of their textures instead of checking it in every pixel");
++  REX_SETTING(bool, resolve_copy_bands, true,
++              "Direct3D 12, with resolution scaling: copy a scene buffer that is resolved in bands "
++              "straight into its texture, and write its memory only when something else needs it");
+   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
+   REX_SETTING(bool, gpu_pass_timing, false,
+               "Direct3D 12: every 120 frames, log how long the GPU spent in each kind of pass and "

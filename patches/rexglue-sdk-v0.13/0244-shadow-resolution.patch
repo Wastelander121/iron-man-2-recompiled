@@ -1,0 +1,145 @@
+Add a setting for the detail of shadows.
+
+The title draws its shadow maps at 1024x1024 and blurs them over five texels in each direction. A scaled draw resolution
+gives the maps more texels, but the blur kept the original width and removed the detail again.
+
+gpu.xenos.shadow_resolution (1 to 4, 1 is the original look) narrows the blur of the two shadow map passes, and the jitter
+of the shadow lookup in the four builds of the deferred directional light. The draw resolution scale limits it, because
+the maps hold no more detail than that. The offsets stay whole host texels, which the passes read without filtering.
+
+This part holds the setting and the constants; the backends apply them.
+
+diff --git a/src/gpu/xenos/pipeline/shader/shadow_filter.h b/src/gpu/xenos/pipeline/shader/shadow_filter.h
+new file mode 100644
+index 0000000..0b61272
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/shader/shadow_filter.h
+@@ -0,0 +1,112 @@
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstring>
++
++#include <rex/types.h>
++
++#include "gpu/xenos/pipeline/shader/shader.h"
++
++namespace rex::gpu {
++
++// The title draws its shadow maps at 1024x1024 and blurs them by whole texels of that size, so the
++// detail a scaled draw resolution adds is blurred away again. The shadows get sharper when the blur
++// covers fewer host texels. The lighting shaders also jitter their shadow lookups by one texel,
++// which the blur hides only while both have the same size.
++enum class ShadowFilterPass : u32 {
++  kNone,
++  kBlur,    // Takes five samples at the offsets in c96 to c100.
++  kLookup,  // Jitters by one texel, a literal of the shader somewhere in c250 to c255.
++};
++
++constexpr ShadowFilterPass GetShadowFilterPass(u64 pixel_shader_ucode_data_hash) {
++  switch (pixel_shader_ucode_data_hash) {
++    case 0xAD932EA4BA512545ull:  // shadowVariance
++    case 0x79A3E361BD3C8590ull:  // shadowBlurVariance
++      return ShadowFilterPass::kBlur;
++    // The four builds of the deferred directional light with a variance shadow map.
++    case 0xDF8F281462CAA7CFull:
++    case 0x482C4EED46909B4Bull:
++    case 0x3CE3A53E55C07B06ull:
++    case 0x792C98AC266ECC80ull:
++      return ShadowFilterPass::kLookup;
++    default:
++      return ShadowFilterPass::kNone;
++  }
++}
++
++inline constexpr f32 kShadowMapSize = 1024.0f;
++
++/** A narrowed shadow filter for the constants of one pixel shader. None by default. */
++struct ShadowFilter {
++  ShadowFilterPass pass = ShadowFilterPass::kNone;
++  u32 draw_resolution_scale = 1;
++  /** How many times narrower than the title's, above 1 unless there is no pass. */
++  u32 sharpness = 1;
++
++  bool operator==(const ShadowFilter&) const = default;
++
++  /**
++   * Returns the filter for a pixel shader. The shadow maps have no more texels than the draw
++   * resolution scale gives them, so it limits the setting.
++   */
++  static constexpr ShadowFilter Get(u64 pixel_shader_ucode_data_hash, i32 shadow_resolution,
++                                    u32 draw_resolution_scale) {
++    const ShadowFilterPass shader_pass = GetShadowFilterPass(pixel_shader_ucode_data_hash);
++    const u32 narrowing =
++        std::min(static_cast<u32>(std::max(shadow_resolution, 1)), draw_resolution_scale);
++    if (shader_pass == ShadowFilterPass::kNone || narrowing <= 1) {
++      return {};
++    }
++    return {shader_pass, draw_resolution_scale, narrowing};
++  }
++
++  /**
++   * Narrows an offset in texture coordinates. The blur reads single texels, so the result is a
++   * whole number of host texels, and at least one unless the offset was 0.
++   */
++  f32 Narrow(f32 offset) const {
++    if (offset == 0.0f) {
++      return offset;
++    }
++    const f32 host_size = kShadowMapSize * static_cast<f32>(draw_resolution_scale);
++    const f32 host_texels =
++        std::max(std::round(std::abs(offset) * host_size / static_cast<f32>(sharpness)), 1.0f);
++    return std::copysign(host_texels / host_size, offset);
++  }
++
++  /**
++   * Overwrites the offsets in uploaded pixel shader constants.
++   *
++   * @param registers The guest's constants, four words each, starting at pixel shader constant 0.
++   * @param packed Destination holding the constants the shader uses, written but never read.
++   */
++  void Apply(const Shader::ConstantRegisterMap& constant_map, const u32* registers,
++             u8* packed) const {
++    if (pass == ShadowFilterPass::kNone) {
++      return;
++    }
++    const bool is_blur = pass == ShadowFilterPass::kBlur;
++    const u32 first = is_blur ? 96 : 250;
++    const u32 last = is_blur ? 100 : 255;
++    const u32 components = is_blur ? 2 : 4;
++    for (u32 constant = first; constant <= last; ++constant) {
++      const u32 packed_index = constant_map.GetPackedFloatConstantIndex(constant);
++      if (packed_index == UINT32_MAX) {
++        continue;
++      }
++      for (u32 component = 0; component < components; ++component) {
++        const f32 value = std::bit_cast<f32>(registers[constant * 4 + component]);
++        if (!is_blur && value != 1.0f / kShadowMapSize) {
++          continue;
++        }
++        const f32 narrowed = Narrow(value);
++        std::memcpy(packed + (packed_index * 4 + component) * sizeof(f32), &narrowed, sizeof(f32));
++      }
++    }
++  }
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 2075472..f05e15b 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -118,6 +118,11 @@ class XenosSettings : public SettingOwner {
+               "Use the not equal test for depth transfer");
+   REX_SETTING(bool, gamma_render_target_as_unorm16, true,
+               "Use R16G16B16A16_UNORM for gamma render targets (more accurate than sRGB)");
++  REX_SETTING(
++      i32, shadow_resolution, 1,
++      "How many times finer than the original the detail of shadows is. The draw resolution "
++      "scale limits it",
++      Range{1, 4});
+   REX_SETTING(bool, snorm16_render_target_full_range, true,
+               "Use full range for SNORM16 render targets");
+   REX_SETTING(bool, gpu_skip_unchanged_constant_writes, true,

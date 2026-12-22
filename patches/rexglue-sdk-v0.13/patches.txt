@@ -146,3 +146,13 @@
 0241-d3d12-readback-unsampled-resolves.windows.patch         windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0242-d3d12-frame-capture.windows.patch                       windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0243-resolve-fixed16-to-signed-integers.patch                windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
+0244-shadow-resolution.patch                                 windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
+0245-d3d12-shadow-resolution.windows.patch                   windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0246-vulkan-shadow-resolution.linux.patch                    linux          rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 vulkan-specific
+0248-d3d12-frame-spike-log.windows.patch                     windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0249-texture-cache-limit-scaled-images.patch                 windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
+0250-d3d12-texture-heap-pool.windows.patch                   windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0251-d3d12-shadow-map-speedup.windows.patch                  windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0252-d3d12-time-busy-frames.windows.patch                    windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0253-d3d12-specialized-effect-shaders.windows.patch          windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0254-d3d12-resolve-copy-bands.windows.patch                  windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific

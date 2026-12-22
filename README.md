@@ -150,6 +150,7 @@ When monitors are connected or disconnected, or the resolution, scaling, desktop
 - **Anti-aliasing**: Off, FXAA or FXAA Extreme, applied to the finished frame.
 - **Multisampling**: 2× MSAA (the default) or 4× MSAA (Compatibility) for the host render targets. Try 4× only if 2× shows graphics problems. On the ROV path (Direct3D 12) or FSI path (Vulkan) the samples are fixed, and the launcher shows that instead of the choice.
 - **Texture filtering**: Game, Off, 2×, 4× (the default), 8× or 16× anisotropic filtering.
+- **Shadow resolution**: Original (the default), 2× or 4×. Shadow maps are drawn at the render resolution, and this narrows the original blur so the extra detail shows. Render resolution limits it: at 3x, 4× gives 3×, and at Original it changes nothing.
 
 Technical details are in [docs/graphics.md](docs/graphics.md).
 

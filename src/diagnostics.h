@@ -79,6 +79,7 @@ struct LauncherGraphicsIdentity {
   std::string anti_aliasing;
   std::string multisampling;
   std::string texture_filtering;
+  std::string shadow_resolution;
 };
 
 struct GameplayIdentity {

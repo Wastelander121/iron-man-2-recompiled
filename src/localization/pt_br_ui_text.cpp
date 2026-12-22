@@ -378,6 +378,8 @@ Staying Alive	Sobrevivente
 Support is completely optional and helps support ongoing improvements and future projects.	O apoio é totalmente opcional e ajuda no desenvolvimento de melhorias e novos projetos.
 Testing...	Testando...
 Texture filtering	Filtragem de texturas
+Shadow resolution	Resolução das sombras
+Makes shadows sharper and more detailed, up to the Render resolution.	Deixa as sombras mais nítidas e detalhadas, até a resolução de render.
 That friend already has an invite.	Esse amigo já tem um convite.
 That key cannot be used.	Essa tecla não pode ser usada.
 That match is no longer available.	Essa partida não está mais disponível.

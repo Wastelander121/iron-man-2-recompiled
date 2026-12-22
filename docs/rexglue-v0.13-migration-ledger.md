@@ -21,8 +21,8 @@
 - **Original inventory**: `158` patches (`133` Windows, `119` Linux).
 - **v0.13.1 inventory at cutover**: `128` patches (`109` Windows, `94` Linux): the `115` carried from v0.10 with their
   original numbers, plus `13` patches added afterwards (see [Added patches](#added-patches)).
-- **Active series today**: `147` patch files (`85` shared, `43` Windows only, `19` Linux only), so `128` patches apply on
-  Windows and `104` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
+- **Active series today**: `157` patch files (`87` shared, `50` Windows only, `20` Linux only), so `137` patches apply on
+  Windows and `107` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
 - **Selector**: `patches/rexglue-sdk-stack.env` (`ACTIVE_SDK_STACK`), read by `tools/rexruntime-patch.ps1`
   (`Get-RexglueStackName`) and by `tools/rexglue-stack.sh`.
 
@@ -243,6 +243,16 @@ ledger test matches patches by name, not by number.
 | `0241-d3d12-readback-unsampled-resolves.windows.patch` | windows | Iron Man 2 | `gpu.xenos.readback_resolve_unsampled` (on): small resolves no texture in use covers are read back a frame late, so the title can measure its exposure |
 | `0242-d3d12-frame-capture.windows.patch` | windows | Iron Man 2 | Opt-in `gpu.xenos.frame_capture`: writes the registers and resolved images of single frames to files for offline analysis |
 | `0243-resolve-fixed16-to-signed-integers.patch` | shared | Iron Man 2 | Resolves of `k_16_16` and `k_16_16_16_16` render targets to signed integers with an exponent bias of 10 keep their bits; the shadow maps lost all negative values and no shadows were visible |
+| `0244-shadow-resolution.patch` | shared | Iron Man 2 | `gpu.xenos.shadow_resolution` (1 to 4): the shadow map blur and the jitter of the shadow lookup kept the width of the original 1024x1024 maps, which hid the detail of a scaled draw resolution; the setting narrows them, limited by the scale |
+| `0245-d3d12-shadow-resolution.windows.patch` | windows | Iron Man 2 | Applies `0244` to the pixel shader constants on Direct3D 12 |
+| `0246-vulkan-shadow-resolution.linux.patch` | linux | Iron Man 2 | Applies `0244` to the pixel shader constants on Vulkan |
+| `0248-d3d12-frame-spike-log.windows.patch` | windows | Iron Man 2 | Opt-in `gpu.xenos.frame_spike_log`: writes frames that take much longer than usual to a file, with what the renderer waited for and what the system did |
+| `0249-texture-cache-limit-scaled-images.patch` | shared | Iron Man 2 | `texture_cache_memory_limit_render_to_texture` is 96 MB instead of 24: at 3x the images of the title take 838 MB, above the soft limit and close to the hard one |
+| `0250-d3d12-texture-heap-pool.windows.patch` | windows | Iron Man 2 | `gpu.d3d12.texture_heap_pool` (on): textures of the title are placed in heaps of 64 MB, as a committed resource took 0.42 ms to create and made frames uneven while textures were streamed |
+| `0251-d3d12-shadow-map-speedup.windows.patch` | windows | Iron Man 2 | `gpu.xenos.shadow_map_speedup` (on): the 16 bit shadow maps are copied straight into the textures that sample them, layers of the stacked one included, and what the two draws that clear a map overwrite is not transferred first |
+| `0252-d3d12-time-busy-frames.windows.patch` | windows | Iron Man 2 | While `gpu.xenos.frame_spike_log` records, the passes of frames that keep the graphics card busy for unusually long are timed |
+| `0253-d3d12-specialized-effect-shaders.windows.patch` | windows | Iron Man 2 | `gpu.xenos.specialized_effect_shaders` (on): the shaders of fire, smoke and other effects are built for the kind of their textures, with the same results, instead of checking it in every sample |
+| `0254-d3d12-resolve-copy-bands.windows.patch` | windows | Iron Man 2 | `gpu.xenos.resolve_copy_bands` (on): scene buffers resolved in bands are copied straight into their textures, and the memory of a resolve is written only for the rows that something else needs |
 
 ## Decisions per patch
 
