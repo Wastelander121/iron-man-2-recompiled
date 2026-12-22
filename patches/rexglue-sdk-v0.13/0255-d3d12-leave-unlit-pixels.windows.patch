@@ -1,0 +1,727 @@
+Leaves the shader of a light early where the light does not reach.
+
+The title draws up to two dozen lights over the whole screen when Iron Man puts on the suit, 7 of 10 ms at 3x. All they add
+is multiplied by the distance to the light and its cone, after everything else, nine shadow lookups included.
+
+ZeroExitPlan follows zeros through a pixel shader: +-0 * anything is +0 on the console, NaN included. It finds values that
+make all colors zero, and the instructions they need. These run first, with the registers restored after them, and the
+shader ends with zero in the colors if such a value is zero. Texture fetches with gradients stay before it, as pixels that
+left have no values for their neighbors. Shaders with more than one list of instructions, kills, depth or memory exports
+are not changed. In the title it applies to its six light shaders. The results are the same.
+
+gpu.xenos.leave_unlit_pixels=false restores the whole shaders for a comparison, from the next start.
+
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+index e3d937a..16275f6 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
+@@ -714,6 +714,11 @@ void DXBCShaderTranslator::StartTranslation() {
+     return;
+   }
+ 
++  zero_exit_plan_.reset();
++  if (IsPixelShader() && !edram_rov_used_ && settings_.leave_unlit_pixels.Get()) {
++    zero_exit_plan_ = ZeroExitPlan::Create(GetCurrentShader());
++  }
++
+   a_.OpLoop();
+   if (IsSwitchControlFlowUsed()) {
+     a_.OpSwitch(dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kYYYY));
+@@ -1398,6 +1403,66 @@ void DXBCShaderTranslator::ProcessLabel(u32 cf_index) {
+   }
+ }
+ 
++void DXBCShaderTranslator::ProcessInstructionBegin(u32 address) {
++  if (zero_exit_plan_ && zero_exit_plan_->GetInsertAddress() == address) {
++    EmitZeroExits(*zero_exit_plan_);
++    zero_exit_plan_.reset();
++  }
++}
++
++void DXBCShaderTranslator::EmitZeroExits(const ZeroExitPlan& plan) {
++  CloseInstructionPredication();
++  // The instructions are executed again where they are in the shader, so what they write is
++  // restored.
++  std::vector<u32> written_registers;
++  for (const ParsedALUInstruction& instr : plan.GetInstructions()) {
++    for (const InstructionResult* result :
++         {&instr.vector_and_constant_result, &instr.scalar_result}) {
++      if (result->storage_target == InstructionStorageTarget::kRegister &&
++          std::find(written_registers.begin(), written_registers.end(), result->storage_index) ==
++              written_registers.end()) {
++        written_registers.push_back(result->storage_index);
++      }
++    }
++  }
++  const u32 saved_count = static_cast<u32>(written_registers.size()) + 1;
++  const u32 saved_temps = PushSystemTemp(0, saved_count);
++  for (u32 i = 0; i < written_registers.size(); ++i) {
++    a_.OpMov(dxbc::Dest::R(saved_temps + i), dxbc::Src::R(written_registers[i]));
++  }
++  a_.OpMov(dxbc::Dest::R(saved_temps + saved_count - 1), dxbc::Src::R(system_temp_ps_pc_p0_a0_));
++
++  size_t check_index = 0;
++  for (u32 i = 0; i < plan.GetInstructions().size(); ++i) {
++    ProcessALUInstruction(plan.GetInstructions()[i], 0);
++    for (; check_index < plan.GetChecks().size() && plan.GetChecks()[check_index].instruction == i;
++         ++check_index) {
++      const ZeroExitPlan::Check& check = plan.GetChecks()[check_index];
++      const dxbc::Src value = check.register_index == ZeroExitPlan::kPreviousScalar
++                                  ? dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kXXXX)
++                                  : dxbc::Src::R(check.register_index).Select(check.component);
++      const u32 is_zero_temp = PushSystemTemp();
++      // Denormals are zero in a multiplication too.
++      a_.OpEq(dxbc::Dest::R(is_zero_temp, 0b0001), value, dxbc::Src::LF(0.0f));
++      a_.OpIf(true, dxbc::Src::R(is_zero_temp, dxbc::Src::kXXXX));
++      PopSystemTemp();
++      if (IsSwitchControlFlowUsed()) {
++        a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0010), dxbc::Src::LU(UINT32_MAX));
++        a_.OpContinue();
++      } else {
++        a_.OpBreak();
++      }
++      a_.OpEndIf();
++    }
++  }
++
++  for (u32 i = 0; i < written_registers.size(); ++i) {
++    a_.OpMov(dxbc::Dest::R(written_registers[i]), dxbc::Src::R(saved_temps + i));
++  }
++  a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_), dxbc::Src::R(saved_temps + saved_count - 1));
++  PopSystemTemp(saved_count);
++}
++
+ void DXBCShaderTranslator::ProcessExecInstructionBegin(const ParsedExecInstruction& instr) {
+   if (instr.type != ParsedExecInstruction::Type::kUnconditional ||
+       cf_exec_bool_constant_ != kCfExecBoolConstantNone || cf_exec_predicated_) {
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.h b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+index 96b2194..86674f1 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator.h
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
+@@ -22,6 +22,7 @@
+ #include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include "gpu/xenos/pipeline/shader/position_transform_tracker.h"
+ #include "gpu/xenos/pipeline/shader/translator.h"
++#include "gpu/xenos/pipeline/shader/zero_exit.h"
+ #include <rex/math.h>
+ #include <rex/string/text.h>
+ #include "gpu/xenos/host/graphics_provider.h"
+@@ -608,6 +609,10 @@ class DXBCShaderTranslator : public ShaderTranslator {
+ 
+   void ProcessVertexFetchInstruction(const ParsedVertexFetchInstruction& instr) override;
+   void ProcessTextureFetchInstruction(const ParsedTextureFetchInstruction& instr) override;
++  void ProcessInstructionBegin(u32 address) override;
++
++  /** Leaves the shader with zero in all colors if a value they are multiplied by is zero. */
++  void EmitZeroExits(const ZeroExitPlan& plan);
+ 
+   /** Converts these components of a plain gamma texture's result from gamma to linear. */
+   void ConvertPlainGammaResult(u32 components);
+@@ -1181,6 +1186,7 @@ class DXBCShaderTranslator : public ShaderTranslator {
+   bool cf_exec_predicated_;
+   bool cf_exec_predicate_condition_;
+   bool cf_instruction_predicate_if_open_;
++  std::optional<ZeroExitPlan> zero_exit_plan_;
+   bool cf_instruction_predicate_condition_;
+   /**
+    * Set by a `setp` in the current exec, after which the instruction level predicate can differ
+diff --git a/src/gpu/xenos/pipeline/shader/translator.cpp b/src/gpu/xenos/pipeline/shader/translator.cpp
+index 3cb7bc0..e6dbca8 100644
+--- a/src/gpu/xenos/pipeline/shader/translator.cpp
++++ b/src/gpu/xenos/pipeline/shader/translator.cpp
+@@ -830,6 +830,7 @@ void ShaderTranslator::TranslateExecInstructions(const ParsedExecInstruction& in
+   for (u32 instr_offset = instr.instruction_address;
+        instr_offset < instr.instruction_address + instr.instruction_count;
+        ++instr_offset, sequence >>= 2) {
++    ProcessInstructionBegin(instr_offset);
+     const u32* op_ptr = ucode_dwords + size_t{instr_offset} * 3;
+     if (sequence & 0b01) {
+       auto& op = *reinterpret_cast<const FetchInstruction*>(op_ptr);
+diff --git a/src/gpu/xenos/pipeline/shader/translator.h b/src/gpu/xenos/pipeline/shader/translator.h
+index c6b25fa..5fdb21d 100644
+--- a/src/gpu/xenos/pipeline/shader/translator.h
++++ b/src/gpu/xenos/pipeline/shader/translator.h
+@@ -114,6 +114,8 @@ class REX_GPU_XENOS_API ShaderTranslator : public rex::NonCopyable {
+    * @param memexport_em_potentially_written_before Must be handled by `kill` so exports of eM#
+    * written in earlier execs and the current exec are done before the invocation becomes inactive.
+    */
++  /** Called before each fetch or ALU instruction with its address in the microcode. */
++  virtual void ProcessInstructionBegin(u32 /*address*/) {}
+   virtual void ProcessALUInstruction(const ParsedALUInstruction& /*instr*/,
+                                      u8 /*memexport_em_potentially_written_before*/) {}
+ 
+diff --git a/src/gpu/xenos/pipeline/shader/zero_exit.h b/src/gpu/xenos/pipeline/shader/zero_exit.h
+new file mode 100644
+index 0000000..a12b708
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/shader/zero_exit.h
+@@ -0,0 +1,555 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <iterator>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include <rex/types.h>
++#include <rex/xenos/ucode.h>
++
++#include "gpu/xenos/pipeline/shader/shader.h"
++
++namespace rex::gpu {
++
++/**
++ * Finds values in a pixel shader that make all of its colors zero when they are zero, and the
++ * instructions they depend on.
++ *
++ * The lights of the title cover the whole screen, but multiply everything they add by how far a
++ * pixel is from the light and whether it is in its cone. +-0 * anything is +0 on the console, NaN
++ * included, so nothing else has to be known to leave such a pixel.
++ */
++class ZeroExitPlan {
++ public:
++  struct Check {
++    /** Index in GetInstructions of the last instruction before the check. */
++    u32 instruction;
++    /** Register to check, or kPreviousScalar. */
++    u32 register_index;
++    u32 component;
++  };
++  static constexpr u32 kPreviousScalar = UINT32_MAX;
++  static constexpr u32 kMaxChecks = 3;
++  /** Leaving must save at least this many instructions, and more than the checks depend on. */
++  static constexpr u32 kMinSkippedInstructions = 12;
++
++  /** Address of the instruction to insert the others before. */
++  u32 GetInsertAddress() const { return insert_address_; }
++  /** The instructions the checks need, in order. */
++  const std::vector<ParsedALUInstruction>& GetInstructions() const { return instructions_; }
++  /** In the order of the instructions. */
++  const std::vector<Check>& GetChecks() const { return checks_; }
++
++  static std::optional<ZeroExitPlan> Create(const Shader& shader) {
++    std::vector<Instruction> code;
++    if (shader.GetType() != xenos::ShaderType::kPixel || shader.DoesKillPixels() ||
++        shader.IsDepthWritten() || shader.GetMemExportEMWritten() ||
++        shader.HasRegisterDynamicAddressing() || !shader.GetWritesColorTargets() ||
++        !shader.GetLabelAddresses().empty() || !GetCode(shader, code)) {
++      return std::nullopt;
++    }
++    // Pixels that left have no values for the gradients of their neighbors.
++    u32 first = 0;
++    for (u32 i = 0; i < code.size(); ++i) {
++      if (code[i].is_fetch && NeedsGradients(code[i].fetch)) {
++        first = i + 1;
++      }
++    }
++    if (first >= code.size() || code[first].is_in_predicated_exec) {
++      return std::nullopt;
++    }
++    struct Candidate {
++      Check check;
++      std::vector<u32> slice;
++    };
++    std::vector<Candidate> candidates;
++    for (u32 i = first; i < code.size(); ++i) {
++      if (code[i].is_fetch || code[i].alu.is_predicated) {
++        continue;
++      }
++      const auto add = [&](u32 register_index, u32 component) {
++        const Check check = {i, register_index, component};
++        std::vector<u32> slice;
++        if (Propagate(code, first, check, [](u32, const Components&) {}) &&
++            GetSlice(code, first, check, slice)) {
++          candidates.push_back({check, std::move(slice)});
++        }
++      };
++      const ParsedALUInstruction& alu = code[i].alu;
++      for (u32 j = 0; j < 4; ++j) {
++        if (alu.vector_and_constant_result.storage_target == InstructionStorageTarget::kRegister &&
++            (alu.vector_and_constant_result.GetUsedWriteMask() & (1 << j)) &&
++            alu.vector_and_constant_result.components[j] <= SwizzleSource::kW) {
++          add(alu.vector_and_constant_result.storage_index, j);
++        }
++      }
++      if (alu.scalar_opcode != xenos::ucode::AluScalarOpcode::kRetainPrev) {
++        add(kPreviousScalar, 0);
++      }
++    }
++    std::stable_sort(
++        candidates.begin(), candidates.end(),
++        [](const Candidate& a, const Candidate& b) { return a.slice.size() < b.slice.size(); });
++    std::vector<Check> checks;
++    std::vector<u32> slice;
++    for (const Candidate& candidate : candidates) {
++      if (checks.size() >= kMaxChecks) {
++        break;
++      }
++      std::vector<u32> merged;
++      std::set_union(slice.begin(), slice.end(), candidate.slice.begin(), candidate.slice.end(),
++                     std::back_inserter(merged));
++      const u32 skipped = static_cast<u32>(code.size()) - first - static_cast<u32>(merged.size());
++      if (skipped < kMinSkippedInstructions || skipped <= merged.size() ||
++          std::any_of(
++              checks.begin(), checks.end(),
++              [&](const Check& taken) { return IsImplied(code, first, taken, candidate.check); })) {
++        continue;
++      }
++      checks.push_back(candidate.check);
++      slice = std::move(merged);
++    }
++    if (checks.empty()) {
++      return std::nullopt;
++    }
++    ZeroExitPlan plan;
++    plan.insert_address_ = code[first].address;
++    for (const u32 index : slice) {
++      plan.instructions_.push_back(code[index].alu);
++    }
++    std::sort(checks.begin(), checks.end(),
++              [](const Check& a, const Check& b) { return a.instruction < b.instruction; });
++    for (Check check : checks) {
++      check.instruction = static_cast<u32>(
++          std::lower_bound(slice.begin(), slice.end(), check.instruction) - slice.begin());
++      plan.checks_.push_back(check);
++    }
++    return plan;
++  }
++
++ private:
++  using AluVectorOpcode = xenos::ucode::AluVectorOpcode;
++  using AluScalarOpcode = xenos::ucode::AluScalarOpcode;
++
++  struct Instruction {
++    u32 address;
++    bool is_fetch;
++    bool is_in_predicated_exec;
++    ParsedALUInstruction alu;
++    ParsedTextureFetchInstruction fetch;
++  };
++
++  /** One bit per register component, and one for the previous scalar. */
++  struct Components {
++    std::array<u8, 64> registers = {};
++    bool previous_scalar = false;
++
++    bool Get(const InstructionOperand& operand, u32 index) const {
++      const SwizzleSource component = operand.GetComponent(index);
++      return operand.storage_source == InstructionStorageSource::kRegister &&
++             component <= SwizzleSource::kW &&
++             ((registers[operand.storage_index] >> static_cast<u32>(component)) & 1);
++    }
++    void Add(const InstructionOperand& operand, u32 index) {
++      const SwizzleSource component = operand.GetComponent(index);
++      if (operand.storage_source == InstructionStorageSource::kRegister &&
++          component <= SwizzleSource::kW) {
++        registers[operand.storage_index] |= u8(1) << static_cast<u32>(component);
++      }
++    }
++    void Intersect(const Components& other) {
++      for (size_t i = 0; i < registers.size(); ++i) {
++        registers[i] &= other.registers[i];
++      }
++      previous_scalar = previous_scalar && other.previous_scalar;
++    }
++    bool IsEmpty() const {
++      return !previous_scalar &&
++             std::all_of(registers.begin(), registers.end(), [](u8 mask) { return !mask; });
++    }
++  };
++
++  /** Returns false if the control flow is more than one list of instructions. */
++  static bool GetCode(const Shader& shader, std::vector<Instruction>& code) {
++    using xenos::ucode::ControlFlowOpcode;
++    const u32* dwords = shader.GetUcodeData().data();
++    for (u32 i = 0; i < shader.GetCFPairIndexBound(); ++i) {
++      xenos::ucode::ControlFlowInstruction pair[2];
++      xenos::ucode::UnpackControlFlowInstructions(dwords + size_t{i} * 3, pair);
++      for (u32 j = 0; j < 2; ++j) {
++        ParsedExecInstruction exec;
++        switch (pair[j].GetOpcode()) {
++          case ControlFlowOpcode::kNop:
++          case ControlFlowOpcode::kAlloc:
++            continue;
++          case ControlFlowOpcode::kExec:
++          case ControlFlowOpcode::kExecEnd:
++            ParseControlFlowExec(pair[j].exec, i * 2 + j, exec);
++            break;
++          case ControlFlowOpcode::kCondExecPred:
++            ParseControlFlowCondExecPred(pair[j].cond_exec_pred, i * 2 + j, exec);
++            break;
++          default:
++            return false;
++        }
++        const bool is_predicated = exec.type == ParsedExecInstruction::Type::kPredicated;
++        u32 sequence = exec.sequence;
++        for (u32 k = 0; k < exec.instruction_count; ++k, sequence >>= 2) {
++          Instruction& instruction = code.emplace_back();
++          instruction.address = exec.instruction_address + k;
++          instruction.is_fetch = (sequence & 0b01) != 0;
++          const u32* op = dwords + size_t{instruction.address} * 3;
++          if (instruction.is_fetch) {
++            const auto& fetch = *reinterpret_cast<const xenos::ucode::FetchInstruction*>(op);
++            if (fetch.GetOpcode() == xenos::ucode::FetchOpcode::kVertexFetch) {
++              return false;
++            }
++            ParseTextureFetchInstruction(fetch.GetTextureFetch(), instruction.fetch);
++          } else {
++            ParseAluInstruction(*reinterpret_cast<const xenos::ucode::AluInstruction*>(op),
++                                shader.GetType(), instruction.alu);
++          }
++          instruction.is_in_predicated_exec = is_predicated;
++          if (is_predicated) {
++            // The predicate of the exec is the same for each of its instructions.
++            if (!instruction.is_fetch && WritesPredicate(instruction.alu)) {
++              return false;
++            }
++            bool& instruction_is_predicated = instruction.is_fetch ? instruction.fetch.is_predicated
++                                                                   : instruction.alu.is_predicated;
++            bool& condition = instruction.is_fetch ? instruction.fetch.predicate_condition
++                                                   : instruction.alu.predicate_condition;
++            if (instruction_is_predicated && condition != exec.condition) {
++              return false;
++            }
++            instruction_is_predicated = true;
++            condition = exec.condition;
++          }
++        }
++        if (exec.is_end) {
++          return !code.empty();
++        }
++      }
++    }
++    return false;
++  }
++
++  static bool NeedsGradients(const ParsedTextureFetchInstruction& fetch) {
++    using xenos::ucode::FetchOpcode;
++    switch (fetch.opcode) {
++      case FetchOpcode::kTextureFetch:
++        return fetch.attributes.use_computed_lod && !fetch.attributes.use_register_gradients;
++      case FetchOpcode::kGetTextureWeights:
++        return false;
++      default:
++        return true;
++    }
++  }
++
++  static bool IsRelative(const InstructionOperand& operand) {
++    return operand.storage_addressing_mode != InstructionStorageAddressingMode::kAbsolute;
++  }
++
++  /** Whether a component of the vector result is zero, given the components that are. */
++  static bool IsVectorResultZero(const ParsedALUInstruction& alu, const Components& zero, u32 i) {
++    const auto is_zero = [&](u32 operand, u32 component) {
++      return zero.Get(alu.vector_operands[operand], component);
++    };
++    const auto is_dot_zero = [&](u32 count) {
++      for (u32 j = 0; j < count; ++j) {
++        if (!is_zero(0, j) && !is_zero(1, j)) {
++          return false;
++        }
++      }
++      return true;
++    };
++    switch (alu.vector_opcode) {
++      case AluVectorOpcode::kAdd:
++      case AluVectorOpcode::kMax:
++      case AluVectorOpcode::kMin:
++        return is_zero(0, i) && is_zero(1, i);
++      case AluVectorOpcode::kMul:
++        return is_zero(0, i) || is_zero(1, i);
++      case AluVectorOpcode::kMad:
++        return (is_zero(0, i) || is_zero(1, i)) && is_zero(2, i);
++      case AluVectorOpcode::kCndEq:
++      case AluVectorOpcode::kCndGe:
++      case AluVectorOpcode::kCndGt:
++        return is_zero(1, i) && is_zero(2, i);
++      case AluVectorOpcode::kDp4:
++        return is_dot_zero(4);
++      case AluVectorOpcode::kDp3:
++        return is_dot_zero(3);
++      case AluVectorOpcode::kDp2Add:
++        return is_dot_zero(2) && is_zero(2, 0);
++      default:
++        return false;
++    }
++  }
++
++  static bool IsScalarResultZero(const ParsedALUInstruction& alu, const Components& zero) {
++    const bool a = zero.Get(alu.scalar_operands[0], 0);
++    const bool b = zero.Get(alu.scalar_operands[0], 1);
++    switch (alu.scalar_opcode) {
++      case AluScalarOpcode::kAdds:
++      case AluScalarOpcode::kSubs:
++      case AluScalarOpcode::kMaxs:
++      case AluScalarOpcode::kMins:
++        return a && b;
++      case AluScalarOpcode::kMuls:
++        return a || b;
++      case AluScalarOpcode::kAddsPrev:
++      case AluScalarOpcode::kSubsPrev:
++        return a && zero.previous_scalar;
++      case AluScalarOpcode::kMulsPrev:
++        return a || zero.previous_scalar;
++      case AluScalarOpcode::kSqrt:
++        return a;
++      case AluScalarOpcode::kMulsc0:
++      case AluScalarOpcode::kMulsc1:
++        return a || zero.Get(alu.scalar_operands[1], 0);
++      case AluScalarOpcode::kAddsc0:
++      case AluScalarOpcode::kAddsc1:
++      case AluScalarOpcode::kSubsc0:
++      case AluScalarOpcode::kSubsc1:
++        return a && zero.Get(alu.scalar_operands[1], 0);
++      default:
++        return false;
++    }
++  }
++
++  /**
++   * Follows what is zero from the first instruction to the end if the value of the check is.
++   *
++   * @param visitor Called with the index of each instruction and what is zero after it.
++   * @return Whether all colors are zero at the end. They are zero before they are written.
++   */
++  template <typename Visitor>
++  static bool Propagate(const std::vector<Instruction>& code, u32 first, const Check& check,
++                        const Visitor& visitor) {
++    for (u32 i = 0; i < first; ++i) {
++      if (!code[i].is_fetch && (IsExport(code[i].alu.vector_and_constant_result) ||
++                                IsExport(code[i].alu.scalar_result))) {
++        return false;
++      }
++    }
++    // What is zero if the predicate is false, and if it is true.
++    std::array<State, 2> states;
++    for (u32 i = first; i < code.size(); ++i) {
++      if (code[i].is_fetch) {
++        if (code[i].fetch.opcode != xenos::ucode::FetchOpcode::kTextureFetch &&
++            code[i].fetch.opcode != xenos::ucode::FetchOpcode::kGetTextureWeights) {
++          return false;
++        }
++        const InstructionResult& result = code[i].fetch.result;
++        if (result.storage_target == InstructionStorageTarget::kRegister) {
++          for (State& state : states) {
++            state.zero.registers[result.storage_index] &= ~result.GetUsedWriteMask();
++          }
++        }
++      } else {
++        const ParsedALUInstruction& alu = code[i].alu;
++        for (u32 j = 0; j < states.size(); ++j) {
++          if (!alu.is_predicated || alu.predicate_condition == (j != 0)) {
++            Execute(alu, i == check.instruction ? &check : nullptr, states[j]);
++          }
++        }
++        if (WritesPredicate(alu)) {
++          states[0].Intersect(states[1]);
++          states[1] = states[0];
++        }
++      }
++      Components zero = states[0].zero;
++      zero.Intersect(states[1].zero);
++      visitor(i, zero);
++    }
++    return states[0].AreColorsZero() && states[1].AreColorsZero();
++  }
++
++  struct State {
++    Components zero;
++    std::array<u8, 4> colors = {0b1111, 0b1111, 0b1111, 0b1111};
++
++    void Intersect(const State& other) {
++      zero.Intersect(other.zero);
++      for (u32 i = 0; i < colors.size(); ++i) {
++        colors[i] &= other.colors[i];
++      }
++    }
++    bool AreColorsZero() const {
++      return std::all_of(colors.begin(), colors.end(), [](u8 color) { return color == 0b1111; });
++    }
++  };
++
++  static void Execute(const ParsedALUInstruction& alu, const Check* check, State& state) {
++    Components& zero = state.zero;
++    u32 vector_zero = 0;
++    for (u32 i = 0; i < 4; ++i) {
++      vector_zero |= static_cast<u32>(IsVectorResultZero(alu, zero, i)) << i;
++    }
++    const bool keeps_scalar = alu.scalar_opcode == AluScalarOpcode::kRetainPrev;
++    bool scalar_zero = keeps_scalar ? zero.previous_scalar : IsScalarResultZero(alu, zero);
++    if (check && check->register_index == kPreviousScalar) {
++      scalar_zero = true;
++    }
++    const auto store = [&state](const InstructionResult& result, u32 value_zero) {
++      u8* target;
++      if (result.storage_target == InstructionStorageTarget::kRegister) {
++        target = &state.zero.registers[result.storage_index];
++      } else if (result.storage_target == InstructionStorageTarget::kColor) {
++        target = &state.colors[result.storage_index];
++      } else {
++        return;
++      }
++      for (u32 i = 0; i < 4; ++i) {
++        if (!(result.GetUsedWriteMask() & (1 << i))) {
++          continue;
++        }
++        const SwizzleSource component = result.components[i];
++        const bool is_zero = component <= SwizzleSource::kW
++                                 ? ((value_zero >> static_cast<u32>(component)) & 1) != 0
++                                 : component == SwizzleSource::k0;
++        *target = static_cast<u8>((*target & ~(1u << i)) | (static_cast<u32>(is_zero) << i));
++      }
++    };
++    store(alu.vector_and_constant_result, vector_zero);
++    store(alu.scalar_result, scalar_zero ? 0b1111 : 0);
++    zero.previous_scalar = scalar_zero;
++    if (check && check->register_index != kPreviousScalar) {
++      zero.registers[check->register_index] |= static_cast<u8>(1u << check->component);
++    }
++  }
++
++  static bool WritesPredicate(const ParsedALUInstruction& alu) {
++    return xenos::ucode::GetAluVectorOpcodeTraits(alu.vector_opcode).changed_state ||
++           (alu.scalar_opcode >= AluScalarOpcode::kSetpEq &&
++            alu.scalar_opcode <= AluScalarOpcode::kSetpRstr);
++  }
++
++  static bool IsExport(const InstructionResult& result) {
++    return result.storage_target != InstructionStorageTarget::kNone &&
++           result.storage_target != InstructionStorageTarget::kRegister;
++  }
++
++  /** Whether the other check can't succeed if the first one does not. */
++  static bool IsImplied(const std::vector<Instruction>& code, u32 first, const Check& check,
++                        const Check& other) {
++    bool is_implied = false;
++    Propagate(code, first, check, [&](u32 index, const Components& zero) {
++      if (index == other.instruction) {
++        is_implied = other.register_index == kPreviousScalar
++                         ? zero.previous_scalar
++                         : ((zero.registers[other.register_index] >> other.component) & 1) != 0;
++      }
++    });
++    return is_implied;
++  }
++
++  /** Finds the instructions from the first one that the value of the check depends on. */
++  static bool GetSlice(const std::vector<Instruction>& code, u32 first, const Check& check,
++                       std::vector<u32>& slice) {
++    Components live;
++    if (check.register_index == kPreviousScalar) {
++      live.previous_scalar = true;
++    } else {
++      live.registers[check.register_index] = u8(1) << check.component;
++    }
++    for (u32 i = check.instruction + 1; i-- > first && !live.IsEmpty();) {
++      if (code[i].is_fetch) {
++        const InstructionResult& result = code[i].fetch.result;
++        if (result.storage_target == InstructionStorageTarget::kRegister &&
++            (live.registers[result.storage_index] & result.GetUsedWriteMask())) {
++          return false;
++        }
++        continue;
++      }
++      const ParsedALUInstruction& alu = code[i].alu;
++      const InstructionResult& vector = alu.vector_and_constant_result;
++      const InstructionResult& scalar = alu.scalar_result;
++      const auto get_live = [&live](const InstructionResult& result) -> u32 {
++        return result.storage_target == InstructionStorageTarget::kRegister
++                   ? live.registers[result.storage_index] & result.GetUsedWriteMask()
++                   : 0;
++      };
++      const u32 vector_live = get_live(vector);
++      const u32 scalar_live = get_live(scalar);
++      const bool changes_scalar = alu.scalar_opcode != AluScalarOpcode::kRetainPrev;
++      if (!vector_live && !scalar_live && !(changes_scalar && live.previous_scalar)) {
++        continue;
++      }
++      const bool needs_scalar = scalar_live || (changes_scalar && live.previous_scalar);
++      // The predicate and the address register are restored after the checks, like the registers.
++      if (alu.is_predicated || IsExport(vector) || IsExport(scalar) ||
++          (vector_live &&
++           xenos::ucode::GetAluVectorOpcodeTraits(alu.vector_opcode).changed_state) ||
++          (needs_scalar && (alu.scalar_opcode == AluScalarOpcode::kMaxAs ||
++                            alu.scalar_opcode == AluScalarOpcode::kMaxAsf ||
++                            (alu.scalar_opcode >= AluScalarOpcode::kSetpEq &&
++                             alu.scalar_opcode <= AluScalarOpcode::kKillsOne)))) {
++        return false;
++      }
++      u32 vector_components = 0;
++      for (u32 j = 0; j < 4; ++j) {
++        if ((vector_live & (1 << j)) && vector.components[j] <= SwizzleSource::kW) {
++          vector_components |= 1 << static_cast<u32>(vector.components[j]);
++        }
++      }
++      if (vector.storage_target == InstructionStorageTarget::kRegister) {
++        live.registers[vector.storage_index] &= ~vector.GetUsedWriteMask();
++      }
++      if (scalar.storage_target == InstructionStorageTarget::kRegister) {
++        live.registers[scalar.storage_index] &= ~scalar.GetUsedWriteMask();
++      }
++      if (changes_scalar) {
++        live.previous_scalar = false;
++      }
++      if (vector_components) {
++        for (u32 j = 0; j < alu.vector_operand_count; ++j) {
++          if (IsRelative(alu.vector_operands[j])) {
++            return false;
++          }
++          const u32 needed = xenos::ucode::GetAluVectorOpNeededSourceComponents(
++              alu.vector_opcode, j + 1, vector_components);
++          for (u32 k = 0; k < 4; ++k) {
++            if (needed & (1 << k)) {
++              live.Add(alu.vector_operands[j], k);
++            }
++          }
++        }
++      }
++      if (needs_scalar) {
++        for (u32 j = 0; j < alu.scalar_operand_count; ++j) {
++          if (IsRelative(alu.scalar_operands[j])) {
++            return false;
++          }
++          for (u32 k = 0; k < alu.scalar_operands[j].component_count; ++k) {
++            live.Add(alu.scalar_operands[j], k);
++          }
++        }
++        switch (alu.scalar_opcode) {
++          case AluScalarOpcode::kAddsPrev:
++          case AluScalarOpcode::kMulsPrev:
++          case AluScalarOpcode::kMulsPrev2:
++          case AluScalarOpcode::kSubsPrev:
++          case AluScalarOpcode::kRetainPrev:
++            live.previous_scalar = true;
++            break;
++          default:
++            break;
++        }
++      }
++      slice.push_back(i);
++    }
++    std::reverse(slice.begin(), slice.end());
++    return true;
++  }
++
++  u32 insert_address_ = 0;
++  std::vector<ParsedALUInstruction> instructions_;
++  std::vector<Check> checks_;
++};
++
++}  // namespace rex::gpu
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index d88d3f3..ecd6e95 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -157,6 +157,9 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, resolve_copy_bands, true,
+               "Direct3D 12, with resolution scaling: copy a scene buffer that is resolved in bands "
+               "straight into its texture, and write its memory only when something else needs it");
++  REX_SETTING(bool, leave_unlit_pixels, true,
++              "Direct3D 12: first check whether a light reaches a pixel, and skip the rest of its "
++              "shader if it does not, as the result is black then");
+   REX_SETTING(bool, texture_3d_to_2d, true, "Sample 3D textures as 2D textures");
+   REX_SETTING(bool, gpu_pass_timing, false,
+               "Direct3D 12: every 120 frames, log how long the GPU spent in each kind of pass and "

@@ -156,3 +156,4 @@
 0252-d3d12-time-busy-frames.windows.patch                    windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0253-d3d12-specialized-effect-shaders.windows.patch          windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0254-d3d12-resolve-copy-bands.windows.patch                  windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0255-d3d12-leave-unlit-pixels.windows.patch                  windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific

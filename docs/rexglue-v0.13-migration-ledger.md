@@ -21,7 +21,7 @@
 - **Original inventory**: `158` patches (`133` Windows, `119` Linux).
 - **v0.13.1 inventory at cutover**: `128` patches (`109` Windows, `94` Linux): the `115` carried from v0.10 with their
   original numbers, plus `13` patches added afterwards (see [Added patches](#added-patches)).
-- **Active series today**: `157` patch files (`87` shared, `50` Windows only, `20` Linux only), so `137` patches apply on
+- **Active series today**: `158` patch files (`87` shared, `51` Windows only, `20` Linux only), so `138` patches apply on
   Windows and `107` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
 - **Selector**: `patches/rexglue-sdk-stack.env` (`ACTIVE_SDK_STACK`), read by `tools/rexruntime-patch.ps1`
   (`Get-RexglueStackName`) and by `tools/rexglue-stack.sh`.
@@ -253,6 +253,7 @@ ledger test matches patches by name, not by number.
 | `0252-d3d12-time-busy-frames.windows.patch` | windows | Iron Man 2 | While `gpu.xenos.frame_spike_log` records, the passes of frames that keep the graphics card busy for unusually long are timed |
 | `0253-d3d12-specialized-effect-shaders.windows.patch` | windows | Iron Man 2 | `gpu.xenos.specialized_effect_shaders` (on): the shaders of fire, smoke and other effects are built for the kind of their textures, with the same results, instead of checking it in every sample |
 | `0254-d3d12-resolve-copy-bands.windows.patch` | windows | Iron Man 2 | `gpu.xenos.resolve_copy_bands` (on): scene buffers resolved in bands are copied straight into their textures, and the memory of a resolve is written only for the rows that something else needs |
+| `0255-d3d12-leave-unlit-pixels.windows.patch` | windows | Iron Man 2 | `gpu.xenos.leave_unlit_pixels` (on): the shaders of lights first check whether the light reaches a pixel and end there if it does not, with the same results |
 
 ## Decisions per patch
 

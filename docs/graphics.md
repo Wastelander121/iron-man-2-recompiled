@@ -50,6 +50,8 @@ On Direct3D 12 the shaders of fire, smoke and other effects are built for the ki
 
 The scene buffers, which the title copies in three bands, also go straight into their textures on Direct3D 12 (patch `0254`). `--gpu.xenos.resolve_copy_bands=false` restores the detour for a comparison.
 
+The shaders of lights first check whether the light reaches a pixel, and skip the rest if it does not (Direct3D 12, patch `0255`). The picture is the same. `--gpu.xenos.leave_unlit_pixels=false` turns that off for a comparison.
+
 `--gpu.xenos.frame_capture=<path>` writes the registers and resolved images of one frame every six seconds to files, for analysis (patch `0242`, Direct3D 12).
 
 The runtime keeps the internal render scale and spatial upscaling patches (`0178` to `0180`, `0201` to `0204`) at their defaults: the port does not set them, and saved values from earlier versions are removed from the settings file.
