@@ -38,7 +38,7 @@ The shadow maps of the game hold signed values, which the runtime lost when it c
 
 Shadow maps are drawn at 1024x1024 times the render resolution, then blurred over a fixed width that hides the added detail. **Shadow resolution** in the launcher (`gpu.xenos.shadow_resolution`, 1, 2 or 4) narrows the blur (patches `0244` to `0246`). The render resolution limits it: 4x at a render resolution of 3x gives 3x, and at 1x it has no effect. The number of texture reads stays the same.
 
-`frame-spike-log.bat` starts the game with `gpu.xenos.frame_spike_log`, which records whether a slow frame waited for the game, the graphics card, the display or the system (patch `0248`). When the graphics card is the cause, the log of the game lists what it spent the time on (patch `0252`).
+Start the game with --gpu.xenos.frame_spike_log=<file> to record whether a slow frame waited for the game, the graphics card, the display or the system (patch `0248`). When the graphics card is the cause, the log of the game lists what it spent the time on (patch `0252`).
 
 The limits of the texture cache grow with the render resolution by 96 MB for each multiple of the original picture (patch `0249`), as the images of the game itself take 838 MB at 3x.
 
