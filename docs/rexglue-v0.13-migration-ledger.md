@@ -21,8 +21,8 @@
 - **Original inventory**: `158` patches (`133` Windows, `119` Linux).
 - **v0.13.1 inventory at cutover**: `128` patches (`109` Windows, `94` Linux): the `115` carried from v0.10 with their
   original numbers, plus `13` patches added afterwards (see [Added patches](#added-patches)).
-- **Active series today**: `158` patch files (`87` shared, `51` Windows only, `20` Linux only), so `138` patches apply on
-  Windows and `107` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
+- **Active series today**: `162` patch files (`87` shared, `54` Windows only, `21` Linux only), so `141` patches apply on
+  Windows and `108` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
 - **Selector**: `patches/rexglue-sdk-stack.env` (`ACTIVE_SDK_STACK`), read by `tools/rexruntime-patch.ps1`
   (`Get-RexglueStackName`) and by `tools/rexglue-stack.sh`.
 
@@ -254,6 +254,10 @@ ledger test matches patches by name, not by number.
 | `0253-d3d12-specialized-effect-shaders.windows.patch` | windows | Iron Man 2 | `gpu.xenos.specialized_effect_shaders` (on): the shaders of fire, smoke and other effects are built for the kind of their textures, with the same results, instead of checking it in every sample |
 | `0254-d3d12-resolve-copy-bands.windows.patch` | windows | Iron Man 2 | `gpu.xenos.resolve_copy_bands` (on): scene buffers resolved in bands are copied straight into their textures, and the memory of a resolve is written only for the rows that something else needs |
 | `0255-d3d12-leave-unlit-pixels.windows.patch` | windows | Iron Man 2 | `gpu.xenos.leave_unlit_pixels` (on): the shaders of lights first check whether the light reaches a pixel and end there if it does not, with the same results |
+| `0256-d3d12-keep-deferred-resolve-textures.windows.patch` | windows | any title | A texture that a deferred resolve is written to memory from is marked as used, so it is not destroyed while the GPU reads it |
+| `0257-vulkan-keep-deferred-resolve-textures.linux.patch` | linux | any title | The same for Vulkan |
+| `0258-d3d12-crash-pass-names.windows.patch` | windows | any title | The state of the GPU is logged when the presenter finds the device lost; `gpu.d3d12.crash_pass_names` (off) adds the names of the unfinished passes |
+| `0259-d3d12-release-readback-buffers-after-use.windows.patch` | windows | any title | Readback buffers are released after the GPU finished with them, not while it may still copy to them, which hung it; `readback_resolve_unsampled` skips parts of atlases |
 
 ## Decisions per patch
 

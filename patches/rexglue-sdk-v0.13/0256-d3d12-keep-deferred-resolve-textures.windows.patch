@@ -1,0 +1,23 @@
+Keep a texture alive while its deferred resolve is written to memory.
+
+A resolve that was copied straight into a texture is written to the memory of the title later, by a compute shader that
+reads the texture. The texture was protected from the texture cache until then, but not marked as used by the submission
+with that shader. If the title had not used the texture in the meantime and the texture cache was over its limit, the
+texture was destroyed while the GPU could still read it, which can hang the GPU.
+
+The texture is marked as used now, like in all other places that use one.
+
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 3781694..6c8cadf 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1539,6 +1539,9 @@ bool D3D12TextureCache::LoadHostTextureRegions(Texture& texture) {
+ ID3D12Resource* D3D12TextureCache::UseTextureForComputeRead(DeferredResolveTexture texture) {
+   auto& d3d12_texture =
+       *static_cast<D3D12Texture*>(static_cast<Texture*>(const_cast<void*>(texture)));
++  // Otherwise the texture may be destroyed while the GPU reads it, as the title may not have used it
++  // for some frames.
++  d3d12_texture.MarkAsUsed();
+   constexpr D3D12_RESOURCE_STATES kReadState =
+       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+   command_processor_.PushTransitionBarrier(d3d12_texture.GetResource(),

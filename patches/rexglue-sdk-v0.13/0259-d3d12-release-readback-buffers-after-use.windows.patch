@@ -1,0 +1,182 @@
+Direct3D 12: release readback buffers only after the GPU is done with them.
+
+The buffers that resolves and memory exports are read back with were released at once when they had not been used for 60
+frames or when there were more than 256 of them. In the second case any of them could go, also one the GPU was still
+copying to, which hung it ("page fault" of a freed allocation at a buffer copy).
+
+They are released once the GPU has finished the current submission now, and the ones not used for the longest time go
+first.
+
+What made so many of them was readback_resolve_unsampled. It is for the small copy of the scene the title measures the
+exposure with, but also took the small parts of large atlases, which are at many addresses. Those are skipped now, and
+the first copy to a new address no longer waits for the GPU.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index dc8c17d..5d59532 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -3017,18 +3017,32 @@ bool D3D12CommandProcessor::IssueCopy() {
+                                      written_address, written_length)) {
+     return false;
+   }
++  bool is_unsampled = false;
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+     // What no texture covers is only for the CPU. The title takes a 1/16 size copy of the scene.
+     constexpr u32 kMaxUnsampledLength = 32 << 10;
+-    if (!GetXenosSettings().readback_resolve_unsampled.Get() || !written_length ||
++    // If a row of tiles alone is longer, this is a part of a larger image, such as one light in an
++    // atlas. Those are at many addresses, and the CPU does not read them.
++    const u32 bits_per_pixel =
++        xenos::FormatInfo::Get(
++            static_cast<u32>(register_file_->Get<xenos::reg::RB_COPY_DEST_INFO>().copy_dest_format))
++            ->bits_per_pixel;
++    const u32 tile_row_length =
++        (u32(register_file_->Get<xenos::reg::RB_COPY_DEST_PITCH>().copy_dest_pitch) *
++         xenos::kTextureTileWidthHeight * bits_per_pixel) >>
++        3;
++    if (tile_row_length > kMaxUnsampledLength ||
++        !GetXenosSettings().readback_resolve_unsampled.Get() || !written_length ||
+         written_length > kMaxUnsampledLength || render_target_cache_->IsLastResolveDeferred() ||
+         texture_cache_->IsRangeInUsedTexture(written_address, written_length)) {
+       return true;
+     }
+     // A frame late, so nothing waits for the GPU.
+     readback_mode = ReadbackResolveMode::kFast;
++    is_unsampled = true;
+   }
+-  const bool read_back = ReadBackResolve(written_address, written_length, readback_mode);
++  const bool read_back =
++      ReadBackResolve(written_address, written_length, readback_mode, !is_unsampled);
+   if (frame_capture_.IsRecording() && written_length) {
+     frame_capture_.Resolve(written_address, written_length, &register_file_->values[0],
+                            GetPhysicalForRead(physical_memory_, written_address, written_length));
+@@ -3037,7 +3051,7 @@ bool D3D12CommandProcessor::IssueCopy() {
+ }
+ 
+ bool D3D12CommandProcessor::ReadBackResolve(u32 written_address, u32 written_length,
+-                                            ReadbackResolveMode readback_mode) {
++                                            ReadbackResolveMode readback_mode, bool may_wait) {
+   if (!written_length) {
+     return true;
+   }
+@@ -3070,10 +3084,11 @@ bool D3D12CommandProcessor::ReadBackResolve(u32 written_address, u32 written_len
+         rb.buffers[write_index]->Unmap(0, nullptr);
+         rb.mapped_data[write_index] = nullptr;
+       }
+-      rb.buffers[write_index]->Release();
++      resources_for_deletion_.emplace_back(submission_current_, rb.buffers[write_index]);
+     }
+     rb.buffers[write_index] = buffer;
+     rb.sizes[write_index] = size;
++    rb.submission_written[write_index] = 0;
+     D3D12_RANGE read_range = {0, size};
+     if (FAILED(buffer->Map(0, &read_range, &rb.mapped_data[write_index]))) {
+       REXGPU_ERROR("Failed to persistently map resolve readback buffer");
+@@ -3216,6 +3231,11 @@ bool D3D12CommandProcessor::ReadBackResolve(u32 written_address, u32 written_len
+                                                written_address, written_length);
+   }
+ 
++  if (!rb.submission_written[write_index]) {
++    // Of the first copy. Later ones only replace the data of an older frame.
++    rb.submission_written[write_index] = submission_current_;
++  }
++
+   bool use_delayed_sync =
+       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
+   u32 read_index = write_index;
+@@ -3226,6 +3246,12 @@ bool D3D12CommandProcessor::ReadBackResolve(u32 written_address, u32 written_len
+   }
+ 
+   bool is_cache_miss = false;
++  if (!may_wait && (!rb.submission_written[read_index] ||
++                    rb.submission_written[read_index] > submission_completed_)) {
++    // Nothing has arrived yet.
++    rb.current_index = read_index;
++    return true;
++  }
+   if (use_delayed_sync && (!rb.buffers[read_index] || written_length > rb.sizes[read_index] ||
+                            !rb.mapped_data[read_index])) {
+     is_cache_miss = true;
+@@ -5150,35 +5176,38 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
+ }
+ 
+ void D3D12CommandProcessor::EvictOldReadbackBuffers(
+-    std::unordered_map<u64, ReadbackBuffer>& buffer_map) const {
++    std::unordered_map<u64, ReadbackBuffer>& buffer_map) {
+   if (buffer_map.empty()) {
+     return;
+   }
+   const u64 eviction_frame_floor = (frame_current_ > kReadbackBufferEvictionAgeFrames)
+                                        ? (frame_current_ - kReadbackBufferEvictionAgeFrames)
+                                        : 0;
+-  for (auto it = buffer_map.begin(); it != buffer_map.end();) {
+-    ReadbackBuffer& readback = it->second;
+-    bool evict =
+-        buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
+-    if (!evict) {
+-      ++it;
+-      continue;
+-    }
++  const auto evict = [&](auto it) {
++    const ReadbackBuffer& readback = it->second;
+     for (u32 i = 0; i < 2; ++i) {
+-      if (readback.buffers[i]) {
+-        if (readback.mapped_data[i]) {
+-          readback.buffers[i]->Unmap(0, nullptr);
+-        }
+-        readback.buffers[i]->Release();
++      if (!readback.buffers[i]) {
++        continue;
+       }
+-      readback.buffers[i] = nullptr;
+-      readback.mapped_data[i] = nullptr;
+-      readback.sizes[i] = 0;
+-      readback.submission_written[i] = 0;
+-      readback.written_size[i] = 0;
++      if (readback.mapped_data[i]) {
++        readback.buffers[i]->Unmap(0, nullptr);
++      }
++      // The GPU may still write to it.
++      resources_for_deletion_.emplace_back(submission_current_, readback.buffers[i]);
+     }
+-    it = buffer_map.erase(it);
++    return buffer_map.erase(it);
++  };
++  for (auto it = buffer_map.begin(); it != buffer_map.end();) {
++    if (it->second.last_used_frame < eviction_frame_floor) {
++      it = evict(it);
++    } else {
++      ++it;
++    }
++  }
++  while (buffer_map.size() > kMaxReadbackBuffers) {
++    evict(std::min_element(buffer_map.begin(), buffer_map.end(), [](const auto& a, const auto& b) {
++      return a.second.last_used_frame < b.second.last_used_frame;
++    }));
+   }
+ }
+ 
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index 697e7e0..47216b6 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -423,7 +423,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+   bool UpdateBindings(const D3D12Shader* vertex_shader, const D3D12Shader* pixel_shader,
+                       ID3D12RootSignature* root_signature, bool shared_memory_is_uav);
+   /** Copies the memory written by the last resolve back to the guest. */
+-  bool ReadBackResolve(u32 written_address, u32 written_length, ReadbackResolveMode readback_mode);
++  bool ReadBackResolve(u32 written_address, u32 written_length, ReadbackResolveMode readback_mode,
++                       bool may_wait);
+   void RecordDrawForFlickerLog(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader,
+                                u32 index_count,
+                                xenos::reg::RB_DEPTHCONTROL normalized_depth_control);
+@@ -441,7 +442,8 @@ class D3D12CommandProcessor : public CommandProcessor {
+     u32 current_index = 0;
+     u64 last_used_frame = 0;
+   };
+-  void EvictOldReadbackBuffers(std::unordered_map<u64, ReadbackBuffer>& buffer_map) const;
++  /** The buffers are released once the GPU is done with them. */
++  void EvictOldReadbackBuffers(std::unordered_map<u64, ReadbackBuffer>& buffer_map);
+ 
+   bool InitializeOcclusionQueryResources();
+   void ShutdownOcclusionQueryResources();

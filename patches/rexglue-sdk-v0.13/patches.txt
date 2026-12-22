@@ -157,3 +157,7 @@
 0253-d3d12-specialized-effect-shaders.windows.patch          windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0254-d3d12-resolve-copy-bands.windows.patch                  windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
 0255-d3d12-leave-unlit-pixels.windows.patch                  windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0256-d3d12-keep-deferred-resolve-textures.windows.patch      windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0257-vulkan-keep-deferred-resolve-textures.linux.patch       linux          rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 vulkan-specific
+0258-d3d12-crash-pass-names.windows.patch                    windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific
+0259-d3d12-release-readback-buffers-after-use.windows.patch  windows        rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 d3d12-specific

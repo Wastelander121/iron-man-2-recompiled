@@ -1,0 +1,23 @@
+Keep a texture alive while its deferred resolve is written to memory.
+
+A resolve that was copied straight into a texture is written to the memory of the title later, by a compute shader that
+reads the texture. The texture was protected from the texture cache until then, but not marked as used by the submission
+with that shader. If the title had not used the texture in the meantime and the texture cache was over its limit, the
+texture was destroyed while the GPU could still read it, which can hang the GPU.
+
+The texture is marked as used now, like in all other places that use one.
+
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index 1d6591f..ca2fcfb 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -1003,6 +1003,9 @@ u32 VulkanTextureCache::PrepareResolveTextureCopies(const draw_state::ResolveTex
+ VkImageView VulkanTextureCache::UseTextureForComputeRead(DeferredResolveTexture texture) {
+   auto& vulkan_texture =
+       *static_cast<VulkanTexture*>(static_cast<Texture*>(const_cast<void*>(texture)));
++  // Otherwise the texture may be destroyed while the GPU reads it, as the title may not have used it
++  // for some frames.
++  vulkan_texture.MarkAsUsed();
+   VkPipelineStageFlags dst_stage_mask;
+   VkAccessFlags dst_access_mask;
+   VkImageLayout new_layout;

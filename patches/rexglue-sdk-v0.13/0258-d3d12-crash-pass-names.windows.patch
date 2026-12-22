@@ -1,0 +1,413 @@
+Log what the GPU was doing when the device is lost.
+
+When the presenter was the first to find the device lost, the breadcrumbs and the page fault of the device were not
+logged, so the log only told that the GPU hung. The presenter logs them now like the command processor.
+
+The new setting gpu.d3d12.crash_pass_names (off) gives each GPU pass a marker in its command list and keeps the names of
+the passes of the last submissions, with their shaders. The breadcrumbs contain the markers, so the log tells which
+passes did not finish. It also names textures, which the log lists if the GPU accessed memory that does not exist.
+
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+index 19c78a8..dc8c17d 100644
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -870,9 +870,12 @@ bool D3D12CommandProcessor::SetupContext() {
+     REXGPU_FAIL(false, "Failed to initialize base command processor context");
+   }
+   UpdateDebugMarkersEnabled();
++  crash_pass_names_.SetEnabled(GetD3D12Settings().crash_pass_names.Get());
+ 
+   const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
+   ID3D12Device* device = provider.GetDevice();
++  GetD3D12Provider().SetDeviceLossLogger(
++      [this, device](HRESULT reason) { LogDeviceRemovalDiagnostics(device, reason); });
+ 
+   fence_completion_event_ = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+   if (fence_completion_event_ == nullptr) {
+@@ -1601,6 +1604,7 @@ bool D3D12CommandProcessor::SetupContext() {
+ 
+ void D3D12CommandProcessor::ShutdownContext() {
+   window_title_state_.store(0, std::memory_order_release);
++  GetD3D12Provider().SetDeviceLossLogger(nullptr);
+   if (!IsDeviceLost()) {
+     AwaitAsyncSubmissions();
+     AwaitAllQueueOperationsCompletion();
+@@ -2685,13 +2689,13 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
+                     u32(pixel_shader_modification.pixel.plain_textures),
+                     u32(pixel_shader_modification.pixel.gamma_textures),
+                     u32(pixel_shader_modification.pixel.flat_textures)),
+-        std::format("color {:08X} {:08X} {:08X} {:08X} mask {:04X} blend {:08X} depth "
++        std::format("vs {:016X} color {:08X} {:08X} {:08X} {:08X} mask {:04X} blend {:08X} depth "
+                     "{:08X} control {:08X} scissor {:08X}-{:08X}",
+-                    reg(xenos::Register::RB_COLOR_INFO), reg(xenos::Register::RB_COLOR1_INFO),
+-                    reg(xenos::Register::RB_COLOR2_INFO), reg(xenos::Register::RB_COLOR3_INFO),
+-                    normalized_color_mask, reg(xenos::Register::RB_BLENDCONTROL0),
+-                    reg(xenos::Register::RB_DEPTH_INFO), normalized_depth_control.value,
+-                    reg(xenos::Register::PA_SC_WINDOW_SCISSOR_TL),
++                    vertex_shader->GetUcodeDataHash(), reg(xenos::Register::RB_COLOR_INFO),
++                    reg(xenos::Register::RB_COLOR1_INFO), reg(xenos::Register::RB_COLOR2_INFO),
++                    reg(xenos::Register::RB_COLOR3_INFO), normalized_color_mask,
++                    reg(xenos::Register::RB_BLENDCONTROL0), reg(xenos::Register::RB_DEPTH_INFO),
++                    normalized_depth_control.value, reg(xenos::Register::PA_SC_WINDOW_SCISSOR_TL),
+                     reg(xenos::Register::PA_SC_WINDOW_SCISSOR_BR)));
+   };
+ 
+@@ -3381,6 +3385,8 @@ void D3D12CommandProcessor::CheckSubmissionFence(u64 await_submission) {
+ 
+ static const char* D3D12BreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) {
+   switch (op) {
++    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER:
++      return "pass start";
+     case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED:
+       return "draw";
+     case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED:
+@@ -3414,6 +3420,43 @@ static const char* D3D12BreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) {
+   }
+ }
+ 
++void D3D12CommandProcessor::LogUnfinishedPasses(const D3D12_AUTO_BREADCRUMB_NODE& node, u32 done) {
++  if (!crash_pass_names_.IsEnabled() || !node.pCommandHistory) {
++    return;
++  }
++  const auto is_marker = [&](u32 op) {
++    return node.pCommandHistory[op] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
++  };
++  // The history holds the last ops of long lists only.
++  constexpr u32 kMaxHistory = 65536;
++  if (node.BreadcrumbCount > kMaxHistory) {
++    REXGPU_ERROR("DRED passes unknown, the list is too long");
++    return;
++  }
++  size_t pass_count = 0;
++  for (u32 op = 0; op < node.BreadcrumbCount; ++op) {
++    pass_count += is_marker(op);
++  }
++  // The GPU works on some ops after the last finished one at the same time.
++  constexpr u32 kOpsBefore = 12;
++  constexpr u32 kOpsAfter = 40;
++  const u32 first_op = done > kOpsBefore ? done - kOpsBefore : 0;
++  const u32 end_op = std::min(node.BreadcrumbCount, done + kOpsAfter);
++  for (const CrashPassNames::Submission& submission : crash_pass_names_.Find(pass_count)) {
++    REXGPU_ERROR("DRED passes if this is submission {} ({} passes):", submission.index, pass_count);
++    size_t pass = 0;
++    for (u32 op = 0; op < end_op; ++op) {
++      pass += is_marker(op);
++      if (op < first_op) {
++        continue;
++      }
++      REXGPU_ERROR("DRED {} op {} {}: {}", op < done ? "finished" : "unfinished", op,
++                   D3D12BreadcrumbOpName(node.pCommandHistory[op]),
++                   pass ? submission.names[pass - 1] : "before the first pass");
++    }
++  }
++}
++
+ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason) {
+   const char* reason_str = "Unknown";
+   switch (reason) {
+@@ -3465,6 +3508,7 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+       REXGPU_ERROR("DRED list '{}' on queue '{}': completed {}/{} ops, next: {} ({})", list_name,
+                    queue_name, done, node->BreadcrumbCount, next_op,
+                    node->pCommandHistory ? static_cast<int>(node->pCommandHistory[done]) : -1);
++      LogUnfinishedPasses(*node, done);
+     }
+     REXGPU_ERROR("DRED unfinished command lists: {}", unfinished);
+   }
+@@ -3472,11 +3516,16 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
+   D3D12_DRED_PAGE_FAULT_OUTPUT page_fault = {};
+   if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&page_fault)) && page_fault.PageFaultVA != 0) {
+     REXGPU_ERROR("DRED page fault at VA 0x{:016X}", page_fault.PageFaultVA);
+-    int shown = 0;
+     auto log_allocs = [&](const D3D12_DRED_ALLOCATION_NODE* node, const char* kind) {
+-      for (; node && shown < 8; node = node->pNext, ++shown) {
+-        REXGPU_ERROR("DRED {} allocation: '{}' (type {})", kind,
+-                     node->ObjectNameA ? node->ObjectNameA : "unnamed",
++      for (int shown = 0; node && shown < 16; node = node->pNext, ++shown) {
++        std::string name = node->ObjectNameA ? node->ObjectNameA : "unnamed";
++        if (!node->ObjectNameA && node->ObjectNameW) {
++          name.clear();
++          for (const wchar_t* c = node->ObjectNameW; *c; ++c) {
++            name += *c < 0x80 ? static_cast<char>(*c) : '?';
++          }
++        }
++        REXGPU_ERROR("DRED {} allocation: '{}' (type {})", kind, name,
+                      static_cast<int>(node->AllocationType));
+       }
+     };
+@@ -3694,6 +3743,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
+     } else {
+       MarkGpuPass(GpuPassTimer::Kind::kGap);
+     }
++    crash_pass_names_.EndSubmission(submission_current_);
+ 
+     ID3D12CommandQueue* direct_queue = provider.GetDirectQueue();
+ 
+diff --git a/src/gpu/xenos/d3d12/command_processor.h b/src/gpu/xenos/d3d12/command_processor.h
+index 61cbb0d..697e7e0 100644
+--- a/src/gpu/xenos/d3d12/command_processor.h
++++ b/src/gpu/xenos/d3d12/command_processor.h
+@@ -30,6 +30,7 @@
+ #include "gpu/xenos/frame_capture.h"
+ #include "gpu/xenos/frame_spike_log.h"
+ #include "gpu/xenos/device_loss.h"
++#include "gpu/xenos/d3d12/crash_pass_names.h"
+ #include "gpu/xenos/d3d12/deferred_command_list.h"
+ #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
+ #include "gpu/xenos/d3d12/gpu_pass_timer.h"
+@@ -80,10 +81,17 @@ class D3D12CommandProcessor : public CommandProcessor {
+ 
+   /** Marks the start of a pass for gpu_pass_timing. */
+   void MarkGpuPass(GpuPassTimer::Kind kind, std::string name = {}, std::string detail = {}) {
++    if (crash_pass_names_.IsEnabled()) {
++      crash_pass_names_.Mark(deferred_command_list_,
++                             std::format("{} {} {}", GpuPassTimer::KindName(kind), name, detail));
++    }
+     gpu_pass_timer_.Mark(deferred_command_list_, kind, std::move(name), std::move(detail));
+   }
+   /** Whether the current frame is timed, so names are only built when they are used. */
+-  bool IsTimingGpuPasses() const { return gpu_pass_timer_.IsRecording(); }
++  bool IsTimingGpuPasses() const {
++    return gpu_pass_timer_.IsRecording() || crash_pass_names_.IsEnabled();
++  }
++  bool IsNamingCrashPasses() const { return crash_pass_names_.IsEnabled(); }
+ 
+   FrameSpikeLog& GetFrameSpikeLog() { return frame_spike_log_; }
+ 
+@@ -372,6 +380,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+     return !IsDeviceLost() && submission_completed_ + 1 >= submission_current_;
+   }
+   void LogDeviceRemovalDiagnostics(ID3D12Device* device, HRESULT reason);
++  void LogUnfinishedPasses(const D3D12_AUTO_BREADCRUMB_NODE& node, u32 done);
+   bool ReportD3D12Failure(GpuFaultOperation op, const char* site, HRESULT hr);
+   // Waits for fence_completion_event_; false, with the failure reported, if the fence did not complete.
+   bool AwaitFenceEvent(const char* site);
+@@ -678,6 +687,7 @@ class D3D12CommandProcessor : public CommandProcessor {
+   std::unordered_map<u64, ReadbackBuffer> memexport_readback_buffers_;
+ 
+   GpuPassTimer gpu_pass_timer_;
++  CrashPassNames crash_pass_names_;
+   DrawFlickerLog draw_flicker_log_;
+   FrameCapture frame_capture_;
+ 
+diff --git a/src/gpu/xenos/d3d12/crash_pass_names.h b/src/gpu/xenos/d3d12/crash_pass_names.h
+new file mode 100644
+index 0000000..49963ee
+--- /dev/null
++++ b/src/gpu/xenos/d3d12/crash_pass_names.h
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include <array>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "gpu/xenos/d3d12/deferred_command_list.h"
++#include <rex/types.h>
++
++namespace rex::gpu::d3d12 {
++
++/**
++ * Opt-in names of GPU passes (crash_pass_names). Each pass gets a marker in its command list, and as
++ * the breadcrumbs of a lost device list the markers too, their number tells which pass it was in.
++ */
++class CrashPassNames {
++ public:
++  struct Submission {
++    u64 index = 0;
++    std::vector<std::string> names;
++  };
++
++  void SetEnabled(bool enabled) { enabled_ = enabled; }
++  bool IsEnabled() const { return enabled_; }
++
++  void Mark(DeferredCommandList& command_list, std::string name) {
++    command_list.InsertDebugMarker("pass");
++    names_.push_back(std::move(name));
++  }
++
++  /** Must be called before the command list is executed. */
++  void EndSubmission(u64 index) {
++    if (!enabled_) {
++      return;
++    }
++    std::lock_guard lock(mutex_);
++    Submission& submission = submissions_[index % submissions_.size()];
++    submission.index = index;
++    std::swap(submission.names, names_);
++    names_.clear();
++  }
++
++  /** The kept submissions with this number of passes, from any thread. */
++  std::vector<Submission> Find(size_t pass_count) const {
++    std::vector<Submission> found;
++    std::lock_guard lock(mutex_);
++    for (const Submission& submission : submissions_) {
++      if (submission.index && submission.names.size() == pass_count) {
++        found.push_back(submission);
++      }
++    }
++    return found;
++  }
++
++ private:
++  static constexpr size_t kKeptSubmissions = 32;
++
++  bool enabled_ = false;
++  std::vector<std::string> names_;
++  mutable std::mutex mutex_;
++  std::array<Submission, kKeptSubmissions> submissions_;
++};
++
++}  // namespace rex::gpu::d3d12
+diff --git a/src/gpu/xenos/d3d12/gpu_pass_timer.h b/src/gpu/xenos/d3d12/gpu_pass_timer.h
+index d67cffe..e87433e 100644
+--- a/src/gpu/xenos/d3d12/gpu_pass_timer.h
++++ b/src/gpu/xenos/d3d12/gpu_pass_timer.h
+@@ -36,6 +36,25 @@ class GpuPassTimer {
+ 
+   bool IsRecording() const { return recording_; }
+ 
++  static const char* KindName(Kind kind) {
++    switch (kind) {
++      case Kind::kDraw:
++        return "draw";
++      case Kind::kTransfer:
++        return "render target transfer";
++      case Kind::kDump:
++        return "render target dump";
++      case Kind::kResolve:
++        return "resolve";
++      case Kind::kTextureLoad:
++        return "texture load";
++      case Kind::kPresent:
++        return "present";
++      default:
++        return "idle between submissions";
++    }
++  }
++
+   /** Starts a pass; its time ends at the next different one. `detail` is only in the ordered log.
+    */
+   void Mark(DeferredCommandList& command_list, Kind kind, std::string name = {},
+@@ -123,25 +142,6 @@ class GpuPassTimer {
+     }
+   };
+ 
+-  static const char* KindName(Kind kind) {
+-    switch (kind) {
+-      case Kind::kDraw:
+-        return "draw";
+-      case Kind::kTransfer:
+-        return "render target transfer";
+-      case Kind::kDump:
+-        return "render target dump";
+-      case Kind::kResolve:
+-        return "resolve";
+-      case Kind::kTextureLoad:
+-        return "texture load";
+-      case Kind::kPresent:
+-        return "present";
+-      default:
+-        return "idle between submissions";
+-    }
+-  }
+-
+   bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, D3D12_HEAP_FLAGS heap_flags) {
+     D3D12_QUERY_HEAP_DESC heap_desc = {};
+     heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index 6c8cadf..99652f3 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1763,6 +1763,14 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
+                                              resource_state, nullptr, IID_PPV_ARGS(&resource)))) {
+     return nullptr;
+   }
++  if (command_processor_.IsNamingCrashPasses()) {
++    // Memory faults of the GPU are logged with the names of the resources near them.
++    const std::string name =
++        std::format("texture {:08X} {}x{}x{} {}{}", u32(key.base_page) << 12, key.GetWidth(),
++                    key.GetHeight(), key.GetDepthOrArraySize(),
++                    xenos::FormatInfo::Get(key.format)->name, key.scaled_resolve ? " scaled" : "");
++    resource->SetName(std::wstring(name.begin(), name.end()).c_str());
++  }
+   command_processor_.GetFrameSpikeLog().CountTexture(
+       true, "{:08X} {}x{}x{} {}{}", u32(key.base_page) << 12, key.GetWidth(), key.GetHeight(),
+       key.GetDepthOrArraySize(), xenos::FormatInfo::Get(key.format)->name,
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+index 57d602e..04f79f1 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -862,7 +862,10 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
+           rex::gpu::GpuBackend::kD3D12, rex::gpu::GpuFaultOperation::kSwapchainPresent,
+           "D3D12Presenter::Present", static_cast<i32>(present_result),
+           static_cast<i32>(FAILED(reason) ? reason : present_result),
+-          [](const rex::gpu::GpuFaultRecord&) {}, [](const rex::gpu::GpuFaultRecord&) {});
++          [&](const rex::gpu::GpuFaultRecord&) {
++            provider_.LogDeviceLoss(FAILED(reason) ? reason : present_result);
++          },
++          [](const rex::gpu::GpuFaultRecord&) {});
+       return present_result == DXGI_ERROR_DEVICE_REMOVED ? PaintResult::kGPULostExternally
+                                                          : PaintResult::kGPULostResponsible;
+     }
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_provider.h b/src/gpu/xenos/host/d3d12/d3d12_provider.h
+index a6fb399..ea4d7f3 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_provider.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_provider.h
+@@ -11,7 +11,10 @@
+ 
+ #pragma once
+ 
++#include <functional>
+ #include <memory>
++#include <mutex>
++#include <utility>
+ #include <rex/settings_registry.h>
+ 
+ #include "gpu/xenos/host/d3d12/d3d12_api.h"
+@@ -50,6 +53,18 @@ class D3D12Provider : public GraphicsProvider {
+   /** Returns null when PIX is not attached. */
+   IDXGraphicsAnalysis* GetGraphicsAnalysis() const { return graphics_analysis_; }
+   ID3D12Device* GetDevice() const { return device_; }
++  /** Sets what logs the state of the GPU when the presenter is the first to find the device lost.
++   */
++  void SetDeviceLossLogger(std::function<void(HRESULT reason)> logger) {
++    std::lock_guard lock(device_loss_logger_mutex_);
++    device_loss_logger_ = std::move(logger);
++  }
++  void LogDeviceLoss(HRESULT reason) const {
++    std::lock_guard lock(device_loss_logger_mutex_);
++    if (device_loss_logger_) {
++      device_loss_logger_(reason);
++    }
++  }
+   ID3D12CommandQueue* GetDirectQueue() const { return direct_queue_; }
+ 
+   u32 GetDescriptorSize(D3D12_DESCRIPTOR_HEAP_TYPE type) const { return descriptor_sizes_[type]; }
+@@ -127,6 +142,9 @@ class D3D12Provider : public GraphicsProvider {
+  private:
+   const D3D12Settings* settings_ = nullptr;
+ 
++  mutable std::mutex device_loss_logger_mutex_;
++  std::function<void(HRESULT reason)> device_loss_logger_;
++
+   static bool EnableIncreaseBasePriorityPrivilege();
+   bool Initialize(i32 adapter_index);
+ 
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_settings.h b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+index ee8c22a..3a0a45c 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_settings.h
++++ b/src/gpu/xenos/host/d3d12/d3d12_settings.h
+@@ -85,6 +85,10 @@ class D3D12Settings : public SettingOwner {
+   REX_SETTING(bool, crash_tracking, true,
+               "Enable D3D12 DRED breadcrumbs and page-fault tracking before device creation",
+               kInitOnly);
++  REX_SETTING(bool, crash_pass_names, false,
++              "Name every GPU pass, so the log of a lost device tells which one did not finish. "
++              "Costs CPU time",
++              kInitOnly);
+   REX_SETTING(i32, queue_priority, 1,
+               "Graphics command queue priority, 0 for normal, 1 for high, 2 for realtime",
+               Range{0, 2});
