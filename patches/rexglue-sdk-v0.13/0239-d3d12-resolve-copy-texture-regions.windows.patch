@@ -1,0 +1,495 @@
+Direct3D 12: update parts of textures without loading them again (gpu.xenos.resolve_copy_texture_regions).
+
+A resolve was copied straight into a texture only if it covered all of it. The title keeps its distant objects in two
+1024x4096 textures and changes small tiles of them, and resolves its scene buffers in three bands, so with resolution
+scaling whole textures were loaded from the resolved memory every frame. A resolve into a part of a loaded texture is now
+also copied into that part. The memory is still written.
+
+The title also samples its scene copy with one more mip level at a time while it creates them, which made five textures
+that each loaded the same base level. The base level is now copied from a loaded texture that differs only in its mips.
+
+GPU pass timing says for each resolve why it was not copied into a texture.
+
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.cpp b/src/gpu/xenos/d3d12/render_target_cache.cpp
+index 8d048eb..cced886 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.cpp
++++ b/src/gpu/xenos/d3d12/render_target_cache.cpp
+@@ -1205,8 +1205,17 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+           texture_copy_result == ResolveTextureCopyResult::kEligible
+               ? texture_cache.PrepareResolveTextureCopies(texture_copy)
+               : 0;
++      if (command_processor_.IsTimingGpuPasses()) {
++        resolve_timing_detail_ =
++            std::format("{}x{} to {:08X} pitch {} format {}, {}, {} textures",
++                        resolve_info.coordinate_info.width_div_8 * 8, resolve_info.height_div_8 * 8,
++                        u32(resolve_info.copy_dest_base),
++                        resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 * 32,
++                        u32(resolve_info.copy_dest_info.copy_dest_format),
++                        GetResolveTextureCopyResultName(texture_copy_result), texture_copy_count);
++      }
+       TextureCache::DeferredResolveTexture deferred_texture =
+-          texture_copy_count == 1 &&
++          texture_copy_count == 1 && !texture_cache.IsResolveCopyRegion(0) &&
+                   CanDeferResolveWriteback(texture_copy, texture_cache,
+                                            texture_cache.GetResolveCopyTexture(0))
+               ? texture_cache.GetResolveCopyTexture(0)
+@@ -1225,6 +1234,9 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
+       }
+ 
+       if (copied) {
++        if (texture_copy_count && !deferred_texture) {
++          texture_copy_count = texture_cache.RemoveOutdatedResolveCopyRegions();
++        }
+         texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                           resolve_info.copy_dest_extent_length);
+         if (texture_copy_count) {
+@@ -5117,7 +5129,8 @@ bool D3D12RenderTargetCache::DispatchResolveCopy(D3D12SharedMemory* shared_memor
+       resolve_copy_pipelines_[static_cast<size_t>(writes.copy_shader)]);
+   if (command_processor_.IsTimingGpuPasses()) {
+     command_processor_.MarkGpuPass(GpuPassTimer::Kind::kResolve,
+-                                   std::format("copy shader {}", copy_shader_info.debug_name));
++                                   std::format("copy shader {}", copy_shader_info.debug_name),
++                                   std::exchange(resolve_timing_detail_, {}));
+   }
+   command_processor_.SubmitBarriers();
+   command_list.D3DDispatch(writes.group_count_x, writes.group_count_y, 1);
+diff --git a/src/gpu/xenos/d3d12/render_target_cache.h b/src/gpu/xenos/d3d12/render_target_cache.h
+index f7eab5b..4e2fbaa 100644
+--- a/src/gpu/xenos/d3d12/render_target_cache.h
++++ b/src/gpu/xenos/d3d12/render_target_cache.h
+@@ -18,6 +18,7 @@
+ #include <deque>
+ #include <functional>
+ #include <memory>
++#include <string>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -806,6 +807,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
+       dump_pipelines_;
+   ID3D12RootSignature* direct_resolve_root_signature_color_ = nullptr;
+   ID3D12RootSignature* direct_resolve_root_signature_depth_ = nullptr;
++  /** Describes the resolve being done, for GPU pass timing. */
++  std::string resolve_timing_detail_;
+   std::unordered_map<DirectResolvePipelineKey, ID3D12PipelineState*,
+                      DirectResolvePipelineKey::Hasher>
+       direct_resolve_pipelines_;
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+index c9ea062..45d5133 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@ -1342,12 +1342,37 @@ u32 D3D12TextureCache::PrepareResolveTextureCopies(const draw_state::ResolveText
+     if (GetLoadShaderIndex(found[i]->GetKey()) == kLoadShaderIndex32bpb &&
+         static_cast<D3D12Texture*>(found[i])->GetResourceState() !=
+             D3D12_RESOURCE_STATE_COPY_DEST) {
++      resolve_copy_offsets_[resolve_copy_texture_count_] = {};
++      resolve_copy_textures_[resolve_copy_texture_count_++] = found[i];
++    }
++  }
++  resolve_copy_whole_texture_count_ = resolve_copy_texture_count_;
++  draw_state::ResolveTextureCopyOffset found_offsets[kMaxResolveTextureCopies];
++  found_count = FindResolveCopyRegionTargets(
++      copy, found, found_offsets, kMaxResolveTextureCopies - resolve_copy_texture_count_);
++  for (u32 i = 0; i < found_count; ++i) {
++    if (GetLoadShaderIndex(found[i]->GetKey()) == kLoadShaderIndex32bpb &&
++        static_cast<D3D12Texture*>(found[i])->GetResourceState() !=
++            D3D12_RESOURCE_STATE_COPY_DEST) {
++      resolve_copy_offsets_[resolve_copy_texture_count_] = found_offsets[i];
+       resolve_copy_textures_[resolve_copy_texture_count_++] = found[i];
+     }
+   }
+   return resolve_copy_texture_count_;
+ }
+ 
++u32 D3D12TextureCache::RemoveOutdatedResolveCopyRegions() {
++  u32 count = resolve_copy_whole_texture_count_;
++  for (u32 i = count; i < resolve_copy_texture_count_; ++i) {
++    if (!resolve_copy_textures_[i]->GetOutdatedMask()) {
++      resolve_copy_offsets_[count] = resolve_copy_offsets_[i];
++      resolve_copy_textures_[count++] = resolve_copy_textures_[i];
++    }
++  }
++  resolve_copy_texture_count_ = count;
++  return count;
++}
++
+ ID3D12Resource* D3D12TextureCache::UseTextureForComputeRead(DeferredResolveTexture texture) {
+   auto& d3d12_texture =
+       *static_cast<D3D12Texture*>(static_cast<Texture*>(const_cast<void*>(texture)));
+@@ -1360,6 +1385,8 @@ ID3D12Resource* D3D12TextureCache::UseTextureForComputeRead(DeferredResolveTextu
+ 
+ void D3D12TextureCache::PerformResolveTextureCopies(const draw_state::ResolveTextureCopy& copy,
+                                                     ID3D12Resource* source) {
++  constexpr D3D12_RESOURCE_STATES kShaderReadState =
++      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+   for (u32 i = 0; i < resolve_copy_texture_count_; ++i) {
+     D3D12Texture& texture = *static_cast<D3D12Texture*>(resolve_copy_textures_[i]);
+     command_processor_.PushTransitionBarrier(
+@@ -1379,9 +1406,10 @@ void D3D12TextureCache::PerformResolveTextureCopies(const draw_state::ResolveTex
+     D3D12Texture& texture = *static_cast<D3D12Texture*>(resolve_copy_textures_[i]);
+     const TextureKey& key = texture.GetKey();
+     draw_state::ResolveTextureCopyRegion regions[draw_state::kMaxResolveTextureCopyRegions];
++    const draw_state::ResolveTextureCopyOffset& offset = resolve_copy_offsets_[i];
+     u32 region_count = draw_state::GetResolveTextureCopyRegions(
+-        copy, key.GetWidth() * GetDrawResolutionScaleX(),
+-        key.GetHeight() * GetDrawResolutionScaleY(), regions);
++        copy, std::min(copy.width, key.GetWidth() - offset.x) * GetDrawResolutionScaleX(),
++        std::min(copy.height, key.GetHeight() - offset.y) * GetDrawResolutionScaleY(), regions);
+     location_dest.pResource = texture.GetResource();
+     for (u32 j = 0; j < region_count; ++j) {
+       const draw_state::ResolveTextureCopyRegion& region = regions[j];
+@@ -1392,12 +1420,19 @@ void D3D12TextureCache::PerformResolveTextureCopies(const draw_state::ResolveTex
+       box.right = region.source_x + region.width;
+       box.bottom = region.source_y + region.height;
+       box.back = 1;
+-      command_list.D3DCopyTextureRegion(&location_dest, region.dest_x, region.dest_y, 0,
+-                                        &location_source, &box);
++      command_list.D3DCopyTextureRegion(
++          &location_dest, offset.x * GetDrawResolutionScaleX() + region.dest_x,
++          offset.y * GetDrawResolutionScaleY() + region.dest_y, 0, &location_source, &box);
+     }
+     EndResolveCopyIntoTexture(texture, copy.red_blue_swapped);
++    if (IsResolveCopyRegion(i)) {
++      // The next resolve may change the same texture, and copies to it must stay in order.
++      command_processor_.PushTransitionBarrier(
++          texture.GetResource(), texture.SetResourceState(kShaderReadState), kShaderReadState);
++    }
+   }
+   resolve_copy_texture_count_ = 0;
++  resolve_copy_whole_texture_count_ = 0;
+ }
+ 
+ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
+@@ -1543,11 +1578,61 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
+   return std::make_unique<D3D12Texture>(*this, key, resource.Get(), resource_state);
+ }
+ 
++void D3D12TextureCache::CopyTextureBase(D3D12Texture& texture, D3D12Texture& source) {
++  if (command_processor_.IsTimingGpuPasses()) {
++    const TextureKey& key = texture.GetKey();
++    command_processor_.MarkGpuPass(
++        GpuPassTimer::Kind::kTextureLoad,
++        std::format("{}x{}x{} {} base copied between textures", key.GetWidth(), key.GetHeight(),
++                    key.GetDepthOrArraySize(), xenos::FormatInfo::Get(key.format)->name));
++  }
++  command_processor_.PushTransitionBarrier(
++      source.GetResource(), source.SetResourceState(D3D12_RESOURCE_STATE_COPY_SOURCE),
++      D3D12_RESOURCE_STATE_COPY_SOURCE);
++  command_processor_.PushTransitionBarrier(texture.GetResource(),
++                                           texture.SetResourceState(D3D12_RESOURCE_STATE_COPY_DEST),
++                                           D3D12_RESOURCE_STATE_COPY_DEST);
++  command_processor_.SubmitBarriers();
++  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
++  D3D12_TEXTURE_COPY_LOCATION location_source, location_dest;
++  location_source.pResource = source.GetResource();
++  location_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  location_source.SubresourceIndex = 0;
++  location_dest.pResource = texture.GetResource();
++  location_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++  location_dest.SubresourceIndex = 0;
++  const u32 depth_or_array_size = texture.GetKey().GetDepthOrArraySize();
++  const u32 layers =
++      texture.GetKey().dimension == xenos::DataDimension::k3D ? 1 : depth_or_array_size;
++  for (u32 layer = 0; layer < layers; ++layer) {
++    command_list.D3DCopyTextureRegion(&location_dest, 0, 0, 0, &location_source, nullptr);
++    location_source.SubresourceIndex += source.GetKey().mip_max_level + 1;
++    location_dest.SubresourceIndex += texture.GetKey().mip_max_level + 1;
++  }
++  source.MarkAsUsed();
++  texture.MarkAsUsed();
++  // The source may be bound to the same draw, or to a later one that does not check its state.
++  constexpr D3D12_RESOURCE_STATES kShaderReadState =
++      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++  command_processor_.PushTransitionBarrier(
++      source.GetResource(), source.SetResourceState(kShaderReadState), kShaderReadState);
++}
++
+ bool D3D12TextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture, bool load_base,
+                                                               bool load_mips) {
+   D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
+   TextureKey texture_key = d3d12_texture.GetKey();
+ 
++  if (load_base) {
++    if (Texture* source = FindTextureWithSameBase(texture)) {
++      CopyTextureBase(d3d12_texture, *static_cast<D3D12Texture*>(source));
++      if (!load_mips) {
++        return true;
++      }
++      load_base = false;
++    }
++  }
++
+   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+ 
+diff --git a/src/gpu/xenos/d3d12/texture_cache.h b/src/gpu/xenos/d3d12/texture_cache.h
+index 80db2fd..e31e8fe 100644
+--- a/src/gpu/xenos/d3d12/texture_cache.h
++++ b/src/gpu/xenos/d3d12/texture_cache.h
+@@ -215,11 +215,18 @@ class D3D12TextureCache final : public TextureCache {
+                                      u32* height_unscaled_out = nullptr);
+ 
+   u32 PrepareResolveTextureCopies(const draw_state::ResolveTextureCopy& copy);
++  /**
++   * Leaves out the textures to change in part that something else has changed since they were
++   * found, as the rest of them must be loaded. Returns the number of textures left to copy to.
++   */
++  u32 RemoveOutdatedResolveCopyRegions();
+   void PerformResolveTextureCopies(const draw_state::ResolveTextureCopy& copy,
+                                    ID3D12Resource* source);
+   DeferredResolveTexture GetResolveCopyTexture(u32 index) const {
+     return resolve_copy_textures_[index];
+   }
++  /** Whether the resolve changes only a part of the texture. */
++  bool IsResolveCopyRegion(u32 index) const { return index >= resolve_copy_whole_texture_count_; }
+   ID3D12Resource* UseTextureForComputeRead(DeferredResolveTexture texture);
+ 
+  protected:
+@@ -334,6 +341,9 @@ class D3D12TextureCache final : public TextureCache {
+     D3D12_CPU_DESCRIPTOR_HANDLE heap_start_;
+   };
+ 
++  /** Copies the base level of a texture that differs only in its mip levels. */
++  void CopyTextureBase(D3D12Texture& texture, D3D12Texture& source);
++
+   struct D3D12TextureBinding {
+     u32 descriptor_index;
+     u32 descriptor_index_signed;
+@@ -485,7 +495,10 @@ class D3D12TextureCache final : public TextureCache {
+   std::array<D3D12TextureBinding, xenos::kTextureFetchConstantCount> d3d12_texture_bindings_;
+ 
+   static constexpr u32 kMaxResolveTextureCopies = 4;
++  /** The textures replaced as a whole first, then the ones changed in part. */
+   Texture* resolve_copy_textures_[kMaxResolveTextureCopies] = {};
++  draw_state::ResolveTextureCopyOffset resolve_copy_offsets_[kMaxResolveTextureCopies];
++  u32 resolve_copy_whole_texture_count_ = 0;
+   u32 resolve_copy_texture_count_ = 0;
+ 
+   enum : u8 {
+diff --git a/src/gpu/xenos/draw_state.h b/src/gpu/xenos/draw_state.h
+index f41b0c7..d1495e2 100644
+--- a/src/gpu/xenos/draw_state.h
++++ b/src/gpu/xenos/draw_state.h
+@@ -619,6 +619,38 @@ struct ResolveTextureCopyRegion {
+ };
+ inline constexpr u32 kMaxResolveTextureCopyRegions = 16;
+ 
++/** Where in a texture the destination of a ResolveTextureCopy is, in guest texels. */
++struct ResolveTextureCopyOffset {
++  u32 x = 0;
++  u32 y = 0;
++};
++
++/**
++ * Finds a resolve destination inside a 2D tiled texture with 32 bits per texel. Every 32x32 texels
++ * take 4 KB, in rows of the pitch.
++ *
++ * @param copy The resolve. Its pitch must be the pitch of the texture.
++ * @param texture_base Physical address of the texture, aligned to 4 KB.
++ * @param width Width of the texture in texels.
++ * @param height Height of the texture in texels.
++ * @param offset_out Receives the offset.
++ * @return False if no visible texel is written, or if a row of the resolve does not fit in the
++ * pitch.
++ */
++inline bool GetResolveTextureCopyOffset(const ResolveTextureCopy& copy, u32 texture_base, u32 width,
++                                        u32 height, ResolveTextureCopyOffset& offset_out) {
++  const u32 dest_base = copy.dest_base & 0x1FFFFFFF;
++  const u32 pitch_tiles = copy.dest_pitch_texels >> xenos::kTextureTileWidthHeightLog2;
++  if (!pitch_tiles || dest_base < texture_base || ((dest_base | texture_base) & 0xFFF)) {
++    return false;
++  }
++  const u32 tile = (dest_base - texture_base) >> 12;
++  offset_out.x = (tile % pitch_tiles) << xenos::kTextureTileWidthHeightLog2;
++  offset_out.y = (tile / pitch_tiles) << xenos::kTextureTileWidthHeightLog2;
++  return offset_out.x < width && offset_out.y < height &&
++         offset_out.x + copy.width <= copy.dest_pitch_texels;
++}
++
+ inline u32 GetResolveTextureCopyRegions(const ResolveTextureCopy& copy, u32 width, u32 height,
+                                         ResolveTextureCopyRegion* regions) {
+   u32 fill_x = copy.fill_x, fill_y = copy.fill_y;
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.h b/src/gpu/xenos/pipeline/render_target/cache.h
+index 5beb04d..a72bb62 100644
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -522,6 +522,12 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
+     kOffset,
+     kAliasing,
+   };
++  /** Why a resolve is not copied into textures, for diagnostics. */
++  static constexpr const char* GetResolveTextureCopyResultName(ResolveTextureCopyResult result) {
++    constexpr const char* kNames[] = {"eligible", "disabled", "depth",   "multisampled",
++                                      "format",   "offset",   "aliasing"};
++    return kNames[static_cast<size_t>(result)];
++  }
+   ResolveTextureCopyResult PlanResolveTextureCopy(const draw_state::ResolveRequest& resolve_info,
+                                                   draw_state::ResolveTextureCopy& copy_out,
+                                                   RenderTarget*& source_out);
+diff --git a/src/gpu/xenos/pipeline/texture/cache.cpp b/src/gpu/xenos/pipeline/texture/cache.cpp
+index f639760..bd62bf6 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.cpp
++++ b/src/gpu/xenos/pipeline/texture/cache.cpp
+@@ -136,6 +136,7 @@ void TextureCache::CompletedSubmissionUpdated(u64 completed_submission_index) {
+           break;
+         }
+       }
++      std::erase(resolve_region_textures_, texture);
+       textures_.erase(found_texture_it);
+     }
+   }
+@@ -491,6 +492,84 @@ u32 TextureCache::FindResolveCopyTargets(const draw_state::ResolveTextureCopy& c
+   return count;
+ }
+ 
++bool TextureCache::CanTakeResolveRegions(const TextureKey& key) {
++  return key.scaled_resolve && key.base_page && key.tiled &&
++         key.dimension == xenos::DataDimension::k2DOrStacked && !key.depth_or_array_size_minus_1 &&
++         !key.mip_max_level && !key.signed_separate &&
++         xenos::FormatInfo::Get(key.format)->bits_per_pixel == 32;
++}
++
++u32 TextureCache::FindResolveCopyRegionTargets(const draw_state::ResolveTextureCopy& copy,
++                                               Texture** targets_out,
++                                               draw_state::ResolveTextureCopyOffset* offsets_out,
++                                               u32 max_targets) {
++  if (!IsDrawResolutionScaled() || !settings_.resolve_copy_texture_regions.Get()) {
++    return 0;
++  }
++  u32 count = 0;
++  for (Texture* texture : resolve_region_textures_) {
++    if (count >= max_targets) {
++      break;
++    }
++    const TextureKey& key = texture->GetKey();
++    if (key.format != copy.format || key.endianness != copy.endian ||
++        (static_cast<u32>(key.pitch) << xenos::kTextureTileWidthHeightLog2) !=
++            copy.dest_pitch_texels) {
++      continue;
++    }
++    draw_state::ResolveTextureCopyOffset offset;
++    if (!draw_state::GetResolveTextureCopyOffset(copy, key.base_page << 12, key.GetWidth(),
++                                                 key.GetHeight(), offset)) {
++      continue;
++    }
++    if (!offset.x && !offset.y && key.GetWidth() <= copy.width && key.GetHeight() <= copy.height) {
++      // The whole texture, for FindResolveCopyTargets.
++      continue;
++    }
++    // The rest of the texture stays, so it must be loaded and have the same channel order.
++    if (texture->GetOutdatedMask() || texture->IsContentRedBlueSwapped() != copy.red_blue_swapped ||
++        texture->GetGuestMipsSize() || !texture->GetGuestLayout().packed_level ||
++        (key.GetWidth() - offset.x) * GetDrawResolutionScaleX() <= copy.fill_x ||
++        (key.GetHeight() - offset.y) * GetDrawResolutionScaleY() <= copy.fill_y ||
++        IsSignedVersionSeparateForFormat(key)) {
++      continue;
++    }
++    offsets_out[count] = offset;
++    targets_out[count++] = texture;
++  }
++  return count;
++}
++
++TextureCache::Texture* TextureCache::FindTextureWithSameBase(const Texture& texture) {
++  if (!settings_.resolve_copy_texture_regions.Get()) {
++    return nullptr;
++  }
++  TextureKey base_key = texture.GetKey();
++  if (!base_key.scaled_resolve || !base_key.base_page) {
++    return nullptr;
++  }
++  const auto without_mips = [](TextureKey key) {
++    key.mip_page = 0;
++    key.mip_max_level = 0;
++    key.packed_mips = 0;
++    return key;
++  };
++  base_key = without_mips(base_key);
++  auto [page_first, page_last] =
++      textures_by_base_page_.equal_range(static_cast<u32>(base_key.base_page));
++  for (auto page_it = page_first; page_it != page_last; ++page_it) {
++    Texture* other = page_it->second;
++    // The base of a small texture can be in the packed tail, elsewhere in memory.
++    if (other != &texture && !(other->GetOutdatedMask() & Texture::kOutdatedBitBase) &&
++        other->GetGuestBaseSize() && !other->IsContentRedBlueSwapped() &&
++        other->GetGuestLayout().packed_level && texture.GetGuestLayout().packed_level &&
++        without_mips(other->GetKey()) == base_key) {
++      return other;
++    }
++  }
++  return nullptr;
++}
++
+ void TextureCache::EndResolveCopyIntoTexture(Texture& texture, bool red_blue_swapped) {
+   texture.SetContentRedBlueSwapped(red_blue_swapped);
+   texture.MarkAsUsed();
+@@ -666,6 +745,7 @@ void TextureCache::WatchCallback(void* context, [[maybe_unused]] void* data, u64
+ void TextureCache::DestroyAllTextures(bool from_destructor) {
+   ResetTextureBindings(from_destructor);
+   textures_by_base_page_.clear();
++  resolve_region_textures_.clear();
+   textures_.clear();
+   REX_PROFILE_PLOT("gpu/texture_cache/textures", 0);
+ }
+@@ -808,6 +888,9 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+     REX_ASSERT(new_texture->GetKey() == key);
+     texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
+     textures_by_base_page_.emplace(static_cast<u32>(key.base_page), texture);
++    if (CanTakeResolveRegions(key)) {
++      resolve_region_textures_.push_back(texture);
++    }
+   }
+   REX_PROFILE_PLOT("gpu/texture_cache/textures", textures_.size());
+   texture->LogAction("Created");
+diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
+index 31d7948..a0c352c 100644
+--- a/src/gpu/xenos/pipeline/texture/cache.h
++++ b/src/gpu/xenos/pipeline/texture/cache.h
+@@ -492,6 +492,21 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+   u32 FindResolveCopyTargets(const draw_state::ResolveTextureCopy& copy, Texture** targets_out,
+                              u32 max_targets);
++  /**
++   * Finds loaded textures the resolve changes only a part of, so it can be copied into them.
++   *
++   * @param copy The resolve.
++   * @param targets_out Receives the textures.
++   * @param offsets_out Receives the places of the resolve in them.
++   * @param max_targets Number of elements in both arrays.
++   * @return The number of textures.
++   */
++  u32 FindResolveCopyRegionTargets(const draw_state::ResolveTextureCopy& copy,
++                                   Texture** targets_out,
++                                   draw_state::ResolveTextureCopyOffset* offsets_out,
++                                   u32 max_targets);
++  /** Returns a loaded texture with the same base level that differs only in the mip levels. */
++  Texture* FindTextureWithSameBase(const Texture& texture);
+   void EndResolveCopyIntoTexture(Texture& texture, bool red_blue_swapped);
+ 
+   std::function<void(u32 start, u32 length)> scaled_resolve_read_callback_;
+@@ -560,6 +575,10 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
+ 
+   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
+   std::unordered_multimap<u32, Texture*> textures_by_base_page_;
++  /** Scaled textures that resolves can change a part of. */
++  std::vector<Texture*> resolve_region_textures_;
++
++  static bool CanTakeResolveRegions(const TextureKey& key);
+ 
+   u64 textures_total_host_memory_usage_ = 0;
+ 
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 33ec629..05950fe 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -131,6 +131,10 @@ class XenosSettings : public SettingOwner {
+   REX_SETTING(bool, resolve_copy_into_textures, true,
+               "Copy resolved single-sampled render targets straight into the textures that "
+               "sample the result instead of loading them again from the resolved memory");
++  REX_SETTING(bool, resolve_copy_texture_regions, true,
++              "Direct3D 12, with resolution scaling: when a resolve covers only a part of a loaded "
++              "texture, copy that part, and copy the base level between textures that differ only "
++              "in their mip levels, instead of loading whole textures again");
+   REX_SETTING(bool, resolve_defer_writeback, true,
+               "With resolution scaling, write the memory of a resolve copied into the one "
+               "texture sampling it only when something else needs that memory");

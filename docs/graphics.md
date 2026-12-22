@@ -30,6 +30,8 @@ The game resets the stencil before every light through a 4x view of the depth bu
 
 The depth of vertices is calculated with extra precision on Direct3D 12 (patch `0238`). The game rounds it in steps that its depth range magnifies with distance, so rubble and other surfaces that nearly touch the ground flickered at their edges while the camera moved. `--gpu.xenos.precise_vertex_depth=false` restores the original rounding for a comparison.
 
+Above 1x, parts of textures the game draws again are updated in place on Direct3D 12 (patch `0239`). This applies to its sheets of distant objects, scene buffers and scene copy, which were loaded as a whole every frame. `--gpu.xenos.resolve_copy_texture_regions=false` loads them again for a comparison.
+
 The runtime keeps the internal render scale and spatial upscaling patches (`0178` to `0180`, `0201` to `0204`) at their defaults: the port does not set them, and saved values from earlier versions are removed from the settings file.
 
 ## Ultrawide and render target diagnostics
