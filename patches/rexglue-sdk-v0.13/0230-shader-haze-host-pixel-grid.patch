@@ -1,0 +1,133 @@
+Heat haze keeps the render resolution above 1x.
+
+The title's haze quads (thrusters, exhausts, explosions) displace the pixel position by a normal map, round it down with
+floor and read the finished scene again at that whole 1280x720 pixel. With a scaled draw resolution every host pixel of a
+guest pixel then read one scene texel, so the scene behind the haze, the player's armor included, dropped to 1x. The
+translators now round to the center of the host pixel in these shaders, in DXBC and SPIR-V; 1x is unchanged. Each material
+carries its own build of the shader with another hash, so they are found by the two instructions they share: floor of
+r0.xy followed by its multiplication by the inverse screen size (c57). Shared.
+
+diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+index 20153f8..e8524e6 100644
+--- a/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <rex/assert.h>
+ #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
++#include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include <rex/bit.h>
+ 
+ namespace rex::gpu {
+@@ -143,6 +144,21 @@ void DXBCShaderTranslator::ProcessVectorAluOperation(const ParsedALUInstruction&
+       a_.OpRoundZ(per_component_dest, operands[0]);
+       break;
+     case AluVectorOpcode::kFloor:
++      if (IsPixelShader() && used_result_components == 0b0011 &&
++          (host_scale_quarters_x_ != 4 || host_scale_quarters_y_ != 4) &&
++          RoundsScenePositionToPixel(GetCurrentShader().GetUcodeData())) {
++        // Round to the center of the host pixel instead of the corner of the guest pixel.
++        const f32 scale_x = static_cast<f32>(host_scale_quarters_x_) * 0.25f;
++        const f32 scale_y = static_cast<f32>(host_scale_quarters_y_) * 0.25f;
++        a_.OpMul(per_component_dest, operands[0], dxbc::Src::LF(scale_x, scale_y, 1.0f, 1.0f));
++        a_.OpAdd(per_component_dest, dxbc::Src::R(system_temp_result_),
++                 dxbc::Src::LF(kHostPixelRoundingBias));
++        a_.OpRoundNI(per_component_dest, dxbc::Src::R(system_temp_result_));
++        a_.OpAdd(per_component_dest, dxbc::Src::R(system_temp_result_), dxbc::Src::LF(0.5f));
++        a_.OpMul(per_component_dest, dxbc::Src::R(system_temp_result_),
++                 dxbc::Src::LF(1.0f / scale_x, 1.0f / scale_y, 1.0f, 1.0f));
++        break;
++      }
+       a_.OpRoundNI(per_component_dest, operands[0]);
+       break;
+ 
+diff --git a/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+index 192e1c7..2af0ee7 100644
+--- a/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
++++ b/src/gpu/xenos/pipeline/shader/guest_pixel_grid.h
+@@ -1,5 +1,9 @@
+ #pragma once
+ 
++#include <cstddef>
++#include <iterator>
++#include <span>
++
+ #include <rex/types.h>
+ #include <rex/xenos/state.h>
+ 
+@@ -21,4 +25,28 @@ constexpr bool IsSampleSwizzleShader(u64 ucode_data_hash) {
+          ucode_data_hash == 0xA457483E8AABADCAull;    // screen swizzle, color
+ }
+ 
++// The title's heat haze shaders displace the pixel position, round it down to a whole pixel and read
++// the scene again there: floor r0.xy, r0.xy, then mul r1.xy, r0.xy, c57.xy with the inverse screen
++// size in c57. With a scaled draw resolution the rounding repeats one value over every guest pixel.
++// Every material has its own build with another hash, so the two instructions identify them.
++constexpr bool RoundsScenePositionToPixel(std::span<const u32> ucode_dwords) {
++  constexpr u32 kFloorThenScale[] = {0xC8030000u, 0x00B00000u, 0xEA000000u,
++                                     0xC8030001u, 0x00B0B000u, 0xA1003900u};
++  constexpr size_t kLength = std::size(kFloorThenScale);
++  for (size_t start = 0; start + kLength <= ucode_dwords.size(); start += 3) {
++    size_t matched = 0;
++    while (matched < kLength && ucode_dwords[start + matched] == kFloorThenScale[matched]) {
++      ++matched;
++    }
++    if (matched == kLength) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// PsParamGen is a whole host pixel divided by the scale, so multiplying it back may land just below that
++// pixel; the bias keeps the rounding from choosing the previous one.
++inline constexpr f32 kHostPixelRoundingBias = 1.0f / 64.0f;
++
+ }  // namespace rex::gpu
+diff --git a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+index 6044e1f..310f8e0 100644
+--- a/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
++++ b/src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp
+@@ -17,6 +17,7 @@
+ #include <SPIRV/GLSL.std.450.h>
+ 
+ #include <rex/assert.h>
++#include "gpu/xenos/pipeline/shader/guest_pixel_grid.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+ #include <rex/bit.h>
+ 
+@@ -361,6 +362,34 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
+     case xenos::ucode::AluVectorOpcode::kFrc:
+     case xenos::ucode::AluVectorOpcode::kTrunc:
+     case xenos::ucode::AluVectorOpcode::kFloor:
++      if (instr.vector_opcode == xenos::ucode::AluVectorOpcode::kFloor && IsPixelShader() &&
++          used_result_components == 0b0011 &&
++          (host_scale_quarters_x_ != 4 || host_scale_quarters_y_ != 4) &&
++          RoundsScenePositionToPixel(GetCurrentShader().GetUcodeData())) {
++        // Round to the center of the host pixel instead of the corner of the guest pixel.
++        const f32 scale_x = static_cast<f32>(host_scale_quarters_x_) * 0.25f;
++        const f32 scale_y = static_cast<f32>(host_scale_quarters_y_) * 0.25f;
++        auto make_float2 = [&](f32 x, f32 y) {
++          id_vector_temp_.clear();
++          id_vector_temp_.push_back(builder_->makeFloatConstant(x));
++          id_vector_temp_.push_back(builder_->makeFloatConstant(y));
++          return builder_->makeCompositeConstant(result_type, id_vector_temp_);
++        };
++        spv::Id position = builder_->CreateNoContractionBinOp(
++            spv::OpFMul, result_type,
++            GetOperandComponents(operand_storage[0], instr.vector_operands[0],
++                                 used_result_components),
++            make_float2(scale_x, scale_y));
++        position = builder_->CreateNoContractionBinOp(
++            spv::OpFAdd, result_type, position,
++            make_float2(kHostPixelRoundingBias, kHostPixelRoundingBias));
++        position = builder_->CreateUnaryBuiltinCall(result_type, ext_inst_glsl_std_450_,
++                                                    GLSLstd450Floor, position);
++        position = builder_->CreateNoContractionBinOp(spv::OpFAdd, result_type, position,
++                                                      make_float2(0.5f, 0.5f));
++        return builder_->CreateNoContractionBinOp(spv::OpFMul, result_type, position,
++                                                  make_float2(1.0f / scale_x, 1.0f / scale_y));
++      }
+       return builder_->CreateUnaryBuiltinCall(
+           result_type, ext_inst_glsl_std_450_,
+           static_cast<GLSLstd450>(kOps[static_cast<size_t>(instr.vector_opcode)]),

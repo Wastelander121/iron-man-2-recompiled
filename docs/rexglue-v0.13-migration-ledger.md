@@ -21,8 +21,8 @@
 - **Original inventory**: `158` patches (`133` Windows, `119` Linux).
 - **v0.13.1 inventory at cutover**: `128` patches (`109` Windows, `94` Linux): the `115` carried from v0.10 with their
   original numbers, plus `13` patches added afterwards (see [Added patches](#added-patches)).
-- **Active series today**: `134` patch files (`81` shared, `34` Windows only, `19` Linux only), so `115` patches apply on
-  Windows and `100` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
+- **Active series today**: `135` patch files (`82` shared, `34` Windows only, `19` Linux only), so `116` patches apply on
+  Windows and `101` on Linux (`tools\test.ps1 -Group LinuxVulkanParity` prints both counts).
 - **Selector**: `patches/rexglue-sdk-stack.env` (`ACTIVE_SDK_STACK`), read by `tools/rexruntime-patch.ps1`
   (`Get-RexglueStackName`) and by `tools/rexglue-stack.sh`.
 
@@ -230,6 +230,7 @@ ledger test matches patches by name, not by number.
 | `0227-graphics-interrupts-during-title-stop.patch` | windows,linux | Iron Man 2 | `RaiseGraphicsInterrupt` dropped every interrupt once the title was terminating, so the guest interrupt handler that releases the title's GPU-side `WAIT_REG_MEM` waits never ran while its guest threads stopped; interrupts now flow until the guest threads stop or are forced to stop and close at system detach, with test hooks in `test_access.h` |
 | `0228-command-processor-shutdown-cancellation.patch` | windows,linux | Iron Man 2 | A `WAIT_REG_MEM` ended by the command processor stop marks the packet cancelled and the primary and indirect buffer loops report it as a cancellation through `ClassifyPacketOutcome`; a packet that fails while the processor runs is still an error |
 | `0229-xma-control-register.patch` | windows,linux | Iron Man 2 | XMA register `0601` becomes `kControl`, classified with the kick, lock and clear registers, stored and read back, with no decoder action; unnamed and unhandled registers still warn |
+| `0230-shader-haze-host-pixel-grid.patch` | windows,linux | Iron Man 2 | The heat haze shaders displace the pixel position, `floor` it and read the finished scene again there, so above 1x every guest pixel behind the haze repeated one scene texel and the armor dropped to 1280x720 in flight. The translators round to the center of the host pixel instead; 1x is unchanged. The shaders are found by their `floor` and inverse screen size instructions, because every material has its own hash. DXBC and SPIR-V |
 
 ## Decisions per patch
 

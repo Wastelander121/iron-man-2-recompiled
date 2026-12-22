@@ -193,7 +193,7 @@ It also runs the Worker's full Node suite (receipts, messages, confirmation, dum
 
 Without a window, graphics device or Linux, only in temporary folders, tests the parity of the Linux/Vulkan path:
 
-- the Linux (100) and Windows (115) patch series applied in order on the SDK baseline;
+- the Linux (101) and Windows (116) patch series applied in order on the SDK baseline;
 - the Vulkan patches for occlusion query pairing, unchanged and bulk constant writes, and the index buffer memo;
 - the exact 2-10-10-10 render target format on Vulkan (falling back to 8 bits when the driver does not accept it);
 - the driver pipeline cache (GPU, driver and title identity, CRC-32, refusal of truncated, corrupted or foreign-GPU files, atomic write, and a location outside the AppImage and the saves);

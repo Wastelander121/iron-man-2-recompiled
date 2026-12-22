@@ -20,6 +20,8 @@ The game draws fire, explosions, shots, thrusters, smoke and other particles int
 
 The game's two screen swizzle pixel shaders reorder each group of four pixels to match how the console stores those samples. The port keeps a pixel's samples together, so the shaders receive the position of the group's first pixel and the reorder does nothing, at every render resolution (patch `0223`, replacing `0216`). Without it, the effects were scrambled at 1x and read across the groups above 1x, which drew vertical stripes in fire and other screen effects.
 
+The heat haze of thrusters and exhausts shifts the finished picture by whole pixels of the original 1280×720. Above 1x it shifts by whole rendered pixels instead (patch `0230`), so what is behind the haze, including the armor in flight, keeps the render resolution.
+
 The runtime keeps the internal render scale and spatial upscaling patches (`0178` to `0180`, `0201` to `0204`) at their defaults: the port does not set them, and saved values from earlier versions are removed from the settings file.
 
 ## Ultrawide and render target diagnostics

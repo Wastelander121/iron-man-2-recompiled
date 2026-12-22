@@ -133,3 +133,4 @@
 0227-graphics-interrupts-during-title-stop.patch             windows,linux  rexkernel                                iron-man-2 shared
 0228-command-processor-shutdown-cancellation.patch           windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared
 0229-xma-control-register.patch                              windows,linux  rexkernel                                iron-man-2 shared
+0230-shader-haze-host-pixel-grid.patch                       windows,linux  rexgpu-xenos-null,rexgpu-xenos-vulkan,rexgpu-xenos-d3d12 iron-man-2 shared

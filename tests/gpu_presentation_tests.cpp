@@ -264,6 +264,44 @@ void TestGuestPixelGrid() {
 #endif
 }
 
+// The heat haze shaders round the displaced pixel position down to a whole pixel before reading the scene again.
+constexpr uint32_t kHazeFloorThenScale[] = {
+    0xC8030000u, 0x00B0B000u, 0xE0008200u,  // add r0.xy, r0.xy, r2.xy
+    0xC8030000u, 0x00B00000u, 0xEA000000u,  // floor r0.xy, r0.xy
+    0xC8030001u, 0x00B0B000u, 0xA1003900u,  // mul r1.xy, r0.xy, c57.xy
+};
+
+void TestHazeHostPixelGrid() {
+  using rex::gpu::RoundsScenePositionToPixel;
+  const std::span<const uint32_t> haze(kHazeFloorThenScale);
+  CHECK(RoundsScenePositionToPixel(haze));
+  CHECK(RoundsScenePositionToPixel(haze.subspan(3)));
+  CHECK(!RoundsScenePositionToPixel(haze.first(6)));
+  CHECK(!RoundsScenePositionToPixel(haze.subspan(6)));
+  CHECK(!RoundsScenePositionToPixel({}));
+
+  // Without displacement every host pixel reads itself; the guest rounding read one texel per guest pixel.
+  for (int scale = 2; scale <= 4; ++scale) {
+    const float host_scale = float(scale);
+    int mismatches = 0;
+    int guest_mismatches = 0;
+    for (int host = 0; host < 1280 * scale; ++host) {
+      const float guest_position = float(host) * (4.0f / float(scale * 4));
+      const float rounded =
+          (std::floor(guest_position * host_scale + rex::gpu::kHostPixelRoundingBias) + 0.5f) * (1.0f / host_scale);
+      mismatches += int(std::floor(rounded * host_scale)) != host;
+      guest_mismatches += int(std::floor(std::floor(guest_position) * host_scale)) != host;
+    }
+    CHECK(mismatches == 0);
+    CHECK(guest_mismatches > 0);
+  }
+
+  for (const char* path : {"src/gpu/xenos/pipeline/shader/dxbc_translator_alu.cpp",
+                           "src/gpu/xenos/pipeline/shader/spirv_translator_alu.cpp"}) {
+    CHECK(ReadSource(path).find("RoundsScenePositionToPixel(GetCurrentShader().GetUcodeData())") != std::string::npos);
+  }
+}
+
 // The development-only frame profile, frame capture and automatic diagnostics are gone from the runtime and the host;
 // render target diagnostics stay an opt-in support setting.
 void TestTemporaryDiagnosticsRemoved() {
@@ -556,6 +594,7 @@ int main() {
   TestTextureMipLayoutAndIndexBufferMemo();
   TestTemporaryDiagnosticsRemoved();
   TestGuestPixelGrid();
+  TestHazeHostPixelGrid();
 #ifdef _WIN32
   TestSyntheticImage();
 #endif
